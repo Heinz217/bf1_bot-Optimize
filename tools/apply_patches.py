@@ -9,32 +9,59 @@ Paths default to:
 Patch entry: {"rva":"0x11CE54","expect":"F3 44 ...","bytes":"F3 44 ...","why":"..."}
 '??' wildcards allowed in expect (skip compare) and in bytes (keep original byte).
 """
-import json, sys, struct, os
+import argparse, json, os, struct, sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMG = os.path.join(BASE, "bin", "dinput8_unpacked.bin")
-TEMPLATE = os.path.join(BASE, "bin", "dinput8_code.pe")
+DEFAULT_IMG = os.path.join(BASE, "bin", "dinput8_unpacked.bin")
+DEFAULT_TEMPLATE = os.path.join(BASE, "bin", "dinput8_code.pe")
+DEFAULT_OUTDIR = os.path.join(BASE, "build")
 
 def parse(s, allow_wild=True):
     out = []
     for tok in s.replace(",", " ").split():
         if tok == "??":
+            if not allow_wild:
+                raise ValueError("wildcards not allowed")
             out.append(None)
         else:
             out.append(int(tok, 16))
     return out
 
-def main():
-    pj = sys.argv[1]
-    prefix = "patched"
-    if "--out-prefix" in sys.argv:
-        prefix = sys.argv[sys.argv.index("--out-prefix") + 1]
-    img = bytearray(open(IMG, "rb").read())
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Apply RVA byte patches to the unpacked BF1BOT image and rebuild an IDA-loadable PE."
+    )
+    ap.add_argument("patches_json", help="Path to patches JSON file (e.g. patches/all.json)")
+    ap.add_argument("--out-prefix", default="patched", help="Output filename prefix (default: patched)")
+    ap.add_argument(
+        "--image",
+        default=os.environ.get("BF1BOT_IMAGE") or DEFAULT_IMG,
+        help="Path to unpacked memory image (env: BF1BOT_IMAGE)",
+    )
+    ap.add_argument(
+        "--template",
+        default=os.environ.get("BF1BOT_TEMPLATE_PE") or DEFAULT_TEMPLATE,
+        help="Path to template PE (env: BF1BOT_TEMPLATE_PE)",
+    )
+    ap.add_argument(
+        "--out-dir",
+        default=os.environ.get("BF1BOT_OUT_DIR") or DEFAULT_OUTDIR,
+        help="Output directory (env: BF1BOT_OUT_DIR)",
+    )
+    args = ap.parse_args(argv)
+
+    for label, path in (("patches", args.patches_json), ("image", args.image), ("template PE", args.template)):
+        if not os.path.isfile(path):
+            sys.exit(f"error: {label} not found: {path}")
+
+    with open(args.image, "rb") as f:
+        img = bytearray(f.read())
     # pad so that scratch RVAs (e.g. 0x71CC000) can be addressed; the enormous
     # zero region of section 3 is committed at runtime, so writing there is valid.
     if len(img) < 0x7200000:
         img.extend(b"\x00" * (0x7200000 - len(img)))
-    spec = json.load(open(pj, encoding="utf-8"))
+    with open(args.patches_json, encoding="utf-8") as f:
+        spec = json.load(f)
     ok = 0; bad = 0
     for p in spec.get("patches", []):
         rva = int(p["rva"], 16)
@@ -42,6 +69,8 @@ def main():
         new = parse(p.get("bytes", ""))
         if len(exp) != len(new) or not new:
             print(f"BAD LENGTH 0x{rva:X} expect={len(exp)} bytes={len(new)}"); bad += 1; continue
+        if rva < 0 or rva + len(new) > len(img):
+            print(f"OUT OF RANGE 0x{rva:X} len={len(new)} image={len(img)}"); bad += 1; continue
         cur = bytes(img[rva:rva+len(new)])
         mism = [i for i in range(len(new)) if exp[i] is not None and cur[i] != exp[i]]
         if mism:
@@ -53,10 +82,13 @@ def main():
     print(f"applied {ok}, failed {bad}")
     if bad:
         sys.exit(1)
-    outimg = os.path.join(OUTDIR, f"{prefix}_image.bin")
-    open(outimg, "wb").write(bytes(img))
+    os.makedirs(args.out_dir, exist_ok=True)
+    outimg = os.path.join(args.out_dir, f"{args.out_prefix}_image.bin")
+    with open(outimg, "wb") as f:
+        f.write(bytes(img))
     # Rebuild the two analysis sections, including the mapped text tail.
-    disk = open(TEMPLATE, "rb").read()
+    with open(args.template, "rb") as f:
+        disk = f.read()
     pe = struct.unpack_from("<I", disk, 0x3c)[0]
     nsec = struct.unpack_from("<H", disk, pe+6)[0]
     optsize = struct.unpack_from("<H", disk, pe+20)[0]
@@ -91,8 +123,10 @@ def main():
         out[o:o+8] = name.ljust(8, b"\x00")
         struct.pack_into("<IIII", out, o+8, vs, va, rawsize, newoff)
         struct.pack_into("<I", out, o+36, ch)
-    outpe = os.path.join(OUTDIR, f"{prefix}_code.pe")
-    open(outpe, "wb").write(bytes(out))
+    outpe = os.path.join(args.out_dir, f"{args.out_prefix}_code.pe")
+    with open(outpe, "wb") as f:
+        f.write(bytes(out))
     print("wrote", outpe, len(out), "and", outimg)
 
-main()
+if __name__ == "__main__":
+    main()

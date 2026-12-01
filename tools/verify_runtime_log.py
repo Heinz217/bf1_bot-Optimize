@@ -1,11 +1,12 @@
 """BF1BOT offline acceptance. No argument: newest runtime_<pid>.log."""
+import os
 import re
 import sys
 from collections import Counter
 from pathlib import Path
 from statistics import median
 
-REPORTS = Path(os.environ.get("BF1_REPORTS_DIR", Path.cwd() / "reports"))
+REPORTS = Path(os.environ["BF1_REPORTS_DIR"]) if os.environ.get("BF1_REPORTS_DIR") else Path.cwd() / "reports"
 BASE = dict(grenade_prepare=53, grenade_native_throw_input=43, heal=159, ammo=16,
             flare=83, revive=2305, vehicle_crew_plan=10)
 V3_ROWS = 78
@@ -246,6 +247,21 @@ def main(path):
             print("同 PID 代理：未找到本次完整通过的 watchdog 记录")
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]) if len(sys.argv)>1 else max(
-        REPORTS.glob("runtime_[0-9]*.log"), key=lambda p:p.stat().st_mtime_ns))
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print("Usage: verify_runtime_log.py [path/to/runtime_<pid>.log]")
+        print("Without arguments, reads the newest runtime_<pid>.log from $BF1_REPORTS_DIR or ./reports.")
+        sys.exit(0)
+    if len(sys.argv) > 1:
+        target = Path(sys.argv[1])
+        if not target.is_file():
+            sys.exit(f"error: runtime log not found: {target}")
+    else:
+        logs = list(REPORTS.glob("runtime_[0-9]*.log"))
+        if not logs:
+            sys.exit(
+                f"error: no runtime_<pid>.log found in {REPORTS} "
+                "(pass a log file path or set BF1_REPORTS_DIR)"
+            )
+        target = max(logs, key=lambda p: p.stat().st_mtime_ns)
+    main(target)
 
