@@ -1,254 +1,240 @@
-# BF1BOT 人机 AI 行为补丁工程（v3.4 / 107 条热补丁 + 原生自动标记）
+# BF1BOT AI Patch — 战地 1 离线人机行为优化（v3.5-r2 / 113 条热补丁）
 
-> 针对《战地 1》离线人机模组 **BF1BOT_3779779 Pre-Alpha v0.3**（作者 Misaka_Mikoto_01，闭源）的**运行期热补丁**工程。
-> 本仓库只包含：补丁定义、补丁注入代理源码、分析脚本与文档。
-> **不包含**游戏本体、模组闭源 DLL、内存镜像、IDA 数据库或任何编译产物；使用者需自备正版游戏与模组。
+![version](https://img.shields.io/badge/version-v3.5--r2-blue) ![patches](https://img.shields.io/badge/patches-113-green) ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 
----
-
-## 1. 原理（一分钟版）
-
-模组的 dinput8.dll 是 Themida 加壳的原生 C++（人机 AI 全在里面），加载时会在自身模块内解密出可读的 x64 代码（RVA 0x1000–0x228000）。
-本工程用一个**同名代理 DLL** 顶替它：
-
-1. 把原模组 DLL 改名为 bf1bot.dll；
-2. 自写 dinput8.dll 在 DllMain 里 LoadLibrary 它（完成脱壳）；
-3. 按 bf1bot_patches.txt 在 **模块基址 + RVA** 处做**等长字节写**（不新增节、不改函数长度、不动栈布局）；
-4. **v3.3 起额外**：校验模组 3 处 CALL（`bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的原始字节后，安装 3 条进程内 RX 中继（RIP 间接 JMP，不动 RSP/寄存器），实现友军人机的**原生自动标记**；
-5. 起 watchdog 复查 15 秒，检测 107 条热补丁与 3 条标记钩子是否被还原并记入日志（发现还原时仅记录告警，不强改运行中代码）；
-6. 导出原始 6 个 dinput8 导出并转发到 System32\dinput8.dll。
-
-因此：**不修改游戏与模组的任何原始文件**，补丁可按模块开关、可整包回退；自动标记通过 `bf1bot_spot.ini` 独立开关。
+> **本项目不打包原版 Misaka 模组，仅提供热补丁与开源代理源码。**
+> 使用前请自行安装原版 **BF1BOT_3779779 Pre-Alpha v0.3**（作者 Misaka_Mikoto_01）。
+> 仓库内**不含**游戏本体、原版约 7.5 MB 的闭源 dinput8.dll、任何 DLL/EXE/ZIP 或 IDA 数据库。
 
 ---
 
-## 2. 当前进度（v3.4）
+## 1. 这是什么
 
-### 2.1 107 条热补丁（补丁表，v3.4）
+给《战地 1》离线人机模组打的一套**运行期 AI 行为热补丁 + 代理加载器**：
 
-| 区块 | 条数 | 作用 |
+- **113 条热补丁**：只改模组内存里的机器码（等长字节写），不修改任何原始文件；
+- **3 组代理钩子**：原生自动标记 3 条、载具 2 条、v3.5 行为 6 条，全部先做 EXPECT 校验，任一不符就整组不装；
+- **可整块开关**：补丁表按模块分块，配置走 ini，随时可回退到原版行为；
+- **本地 Web 配置台**：不想手工改文件的话，双击 `launch_gui.bat` 用网页界面调参与部署。
+
+适合：想让人机更像真人（会标记、会补位、会翻墙、投掷更果断）的单机/离线玩家。
+
+---
+
+## 2. 核心优化一览
+
+### 2.1 AI 行为热补丁（113 条，按模块）
+
+| 模块 | 条数 | 效果 |
 |---|---:|---|
-| v2 基础 | 32 | 手雷频率（8 条：上限 40 m、保留原 14 m 下限防自雷、接触时长 0.8/0.4 s、目标数 >=1、冷却 20 tick）、医疗/弹药主动投放（9 条：血量 <95%、半径 15 m、竖直差 4 m、备弹 <=40、冷却 6 s、去除 heal -40 评分偏置）、载具补位（15 条：去 MarkV/A7V 白名单并排除巨兽/空模型名、座位上限 8、经原生玩家表校验本地人类司机与驾驶位占用、扩展日志） |
+| v2 基础 | 32 | 手雷（8）：上限 40 m、保留原生 14 m 下限防自雷、接触 0.8/0.4 s、目标 ≥1、冷却 20 tick；医疗/弹药（9）：血量 <95%、半径 15 m、上下层容差 4 m、备弹 ≤40、冷却 6 s、修正 heal/ammo 同帧竞争；载具补位（15）：去 MarkV/A7V 白名单、排除巨兽/空模型名、座位上限 8、识别"你本人是司机"并校验驾驶位 |
 | 自动上车 | 10 | 存活人机就近补位、上车流程与占用确认 |
-| 削弱迫击炮 | 10 | 迫击炮部署/补弹节流与队伍上限 |
-| 飞机反 AA | 6 | 非驾驶席对地面 AA 的索敌与射击倾向 |
-| 动态部署 | 10 | 进攻/防守部署点选择与前线距离约束 |
-| 定点武器 | 11 | 固定机枪/AA/野战炮的接近与上座 |
-| 主动标记 | 0 | 预留（补丁表内不启用，改由 v3.3 代理层实现，见 2.2） |
-| 前线推进修复 | 9 | 进攻小队把"已完全归己方"的旧目标当作有效目标（原函数 E4190 一带） |
-| 卡死脱困 / 绕障 | 9 | 停滞判定加速、侧移脱困、翻越/绕行 |
-| 翻越阈值优化 | 10 | **v3.4 新增**：动态压低探测线（低位移 0.33 s 即探测 0.42 m 高度）、候选高度窗口 0.35/3.05 → **0.28/2.85 m**、成功翻越冷却 27 → **39 tick**、探测重试 12–17 → **8–13 tick**、低位移判定阈值 0.020 m |
-| **合计** | **107** | |
+| 削弱迫击炮 | 10 | 迫击炮部署/补弹节流、每队上限 1 门、失败与无弹重试加长 |
+| 飞机反 AA | 6 | 非驾驶席（炮手）优先索敌地面防空炮并开火 |
+| 动态部署 | 10 | 进攻/防守部署点选择、前线距离约束 |
+| 定点武器 | 11 | 固定机枪 / AA / 野战炮的接近与上座 |
+| 前线推进修复 | 9 | 修正进攻小队把"已完全归己方"的旧目标当有效目标导致的前线停滞 |
+| 卡死脱困 / 绕障 | 9 | 停滞判定加速（1.0→0.65 s）、±90°/±135° 侧移脱困、翻越/绕行 |
+| 翻越阈值优化 | 10 | 遇矮墙不再傻蹭 1.8 s：低位移 0.33 s 即压低探测线（0.42 m）、候选高度 0.28–2.85 m、翻越冷却 27→39 tick 防动作被打断 |
+| **v3.5 进点投掷节奏** | 4 | 进点时**更早**投掷：2 人以上聚集的接触等待默认 220 ms（原 400）、投掷后冷却默认 55%（原 100%），可用 bf1bot_tweaks.ini 调 |
+| **v3.5-r2 弃车冷却** | 2 | 司机无路线进展时的弃车冷却 2700→300 tick、日志口径 90→10 s，避免人机刚上车就弃车 |
 
-### 2.2 v3.3 新增：人机原生自动标记（代理层，独立于补丁表）
+> 合计 32+10+10+6+10+11+9+9+10+4+2 = **113 条**（与 patches/bf1bot_patches.txt 逐行一致）。
 
-- **行为**：友军人机在自身原生视线（LOS）内发现敌人时，调用**服务端原生** ActiveSpot(ServerSpottingTargetComponent*, ServerPlayer*)，
-  由游戏自己的 ClientSpottingTargetComponent 渲染出**3D 红标 + 小地图红点**（代理不画图、不改 HUD 设置、不模拟网络消息）。
-- **距离上限**：步兵 **175 m**、载具 **425 m**、占用中的防空炮 **500 m**；不扩大原生 80 m 候选门，沿用原生射界与遮挡。
-- **节流**：每 bot 6 s、同目标 7.5 s；AA 有独立名额。
-- **开关与热配**：bf1bot_spot.ini（除 `enable_auto_spot` 外，新版 `proxy.c` 还支持可选热配距离与冷却上限；使用自定义距离/冷却时需重新编译 `dinput8.dll`）
+### 2.2 代理层特性（不计入补丁条数）
 
-      [bf1bot]
-      enable_auto_spot=1
-      ; 以下均为可选覆盖项，省略则沿用 v3.3 默认值：
-      ; spot_infantry_range_m=175    ; 30..350
-      ; spot_vehicle_range_m=425     ; 50..800
-      ; spot_aa_range_m=500          ; 50..1000
-      ; spot_bot_cooldown_ms=6000    ; 1000..30000
-      ; spot_target_cooldown_ms=7500 ; 1000..30000
-
-  没有该文件、或 `enable_auto_spot` 不为 1 → 自动标记关闭（107 条补丁仍全部生效）。
-- **实现**：3 条可选 CALL（模组 `bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的 EXPECT 任一不符就**不装任何一条**；中继只做 RIP 间接 JMP。
-
-### 2.3 v3.4 新增：低障碍翻越阈值优化（10 条，独立模块开关）
-
-- **问题**：人机推进遇矮墙/沙袋/战壕边缘时，要等卡死计时器累计约 1.8 s 才回退到"绕路"，翻越触发明显犹豫。
-- **做法（全部为原地立即数 / disp32 重定向 / 单条跳板，不改共享浮点）**：
-  - 常规前进路线（正向输入 >=0.20）上，连续低位移 >=0.33 s 即**动态压低探测线**：以脚下 +0.42 m 的高度探测，命中低障碍就请求原生翻越，不再等卡死计时；
-  - 原生候选窗口放宽：下限 0.35 → **0.28 m**，上限 3.05 → **2.85 m**（覆盖战壕边缘/沙袋，同时挡住 3 m 级整面墙）；
-  - 成功翻越冷却 27 → **39 tick**，保证动作完整执行、不被卡死侧移抢断；探测重试 12–17 → **8–13 tick**；
-  - 低位移采样阈值 0.020 m、复原即清零计时（避免原地抽搐误判）；失败节流、落点黑名单、45 tick 待执行窗口、每 tick 4 次请求预算**全部保留**。
-- **尾区占用**：新增代码 0x227E20（112 B）+ 私有常量 0x227E7C（20 B），位于 0x227E1C–0x228000 空档内，不碰 0x227300–0x227E1B。
-- **开关**：补丁表末尾 `# [模块] 翻越阈值优化` 分块，10 条数据行整块加 `#` 即可关闭（跳板与常量必须一起开关）。
-
-**验证状态**
-
-| 项目 | 结果 |
-|---|---|
-| apply_patches.py（107 条） | applied 107, failed 0 |
-| IDA 前后 PE 核验 | 10 处原地全指令边界、5 个跳板、93 条尾区指令通过 |
-| 宿主进程 watchdog | v3.3/v3.4：ok=107 fail=0，无 REVERTED；启用 INI 后 spot hooks intact=3 total=3 |
-| v3.4 翻越模块 | 107/107 EXPECT 全匹配；IDA 复核原版/v3.3/v3.4 三份 PE 的字节、指令、跳转与私有浮点；17 个合成 x64 情形核对探测分支、连续低位移、几何边界与寄存器状态 |
-| C 合成测试 | 172 m 可见敌兵标记成功、176 m 拒绝；敌我/死亡/跨图/节流/统计归零均通过 |
-| **实机验收** | **v3.3 已通过**（2026-12-01 实测：友军轰炸机视角下，视线内敌兵/载具/占用 AA 同时出现 3D 红标与小地图红点，不按 Q、不用信号弹） |
-| 证据文件 | [docs/逆向与验证-v3.3.md](docs/逆向与验证-v3.3.md)、[docs/IDA-staged.txt](docs/IDA-staged.txt)、[docs/IDA-stock.txt](docs/IDA-stock.txt)、[docs/日志-根因-验证.md](docs/日志-根因-验证.md) |
+| 特性 | 说明 | 开关 |
+|---|---|---|
+| **人机原生自动标记**（v3.3） | 友军人机在自身视线（LOS）内发现敌人时，调用**服务端原生 ActiveSpot**，由游戏自己渲染 3D 红标 + 小地图红点。上限：步兵 **175 m**、载具 **425 m**、占用中的防空炮 **500 m**；每 bot 6 s、同目标 7.5 s，不刷屏。代理不画图、不改 HUD 设置 | bf1bot_spot.ini 的 enable_auto_spot |
+| **载具主动靠近 + 补位**（v3.5） | 人机主动走向缓慢移动的友军载具，补上空余乘客位；2 条 vehicle 钩子 | [vehicles] enable_passenger_approach |
+| **司机接管 / 载具脱困 / 前线修复**（v3.5） | 司机位空缺时接管、卡住载具脱困、行动模式前线重推，6 条 v35 钩子 | [vehicles] enable_driver_takeover / enable_vehicle_unstuck、[operations] enable_ops_frontline_fix |
 
 ---
 
-## 3. 目录结构
+## 3. 安装（推荐一键，2 分钟）
+
+### 3.1 前置
+
+1. 已按官方教程装好原版 **BF1BOT v0.3**，游戏目录里能看到 BF1OFFLINE.exe 和原版**约 7.5 MB** 的 dinput8.dll。
+2. 进游戏确认原版能正常运行（聊天框输入 !setbot N 能刷出人机）。
+
+### 3.2 一键安装（推荐）
+
+1. 完全退出游戏（包括 BF1OFFLINE.exe 和它带出来的黑色控制台窗口）。
+2. 到本仓库 **[Releases](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases)** 下载最新压缩包，**完整解压**到任意文件夹（不要在压缩包预览窗口里直接双击）。
+3. 双击 **一键安装.bat**：
+   - 自动识别游戏目录（找不到会弹窗让你选 BF1OFFLINE.exe）；
+   - 自动把原版 7.5 MB 的 dinput8.dll 安全改名为 bf1bot.dll，并把旧补丁备份到 bf1bot_patch_backup_<时间>；
+   - 复制 4 个核心文件并做 SHA-256 校验；
+   - 升级时保留你改过的 bf1bot_spot.ini / bf1bot_tweaks.ini。
+4. 启动 BF1OFFLINE.exe 即可。
+
+### 3.3 手动安装（高级玩家 / 自定义编译）
+
+1. 退出游戏，进入游戏根目录（示例：<战地1游戏根目录>）。
+2. 把原版约 7.5 MB 的 dinput8.dll **改名**为 bf1bot.dll（不能删，也不能拿 60 KB 的代理 DLL 当它）。
+3. 把 4 个文件复制进游戏根目录：
+   - dinput8.dll（本补丁的代理，约 60 KB）
+   - bf1bot_patches.txt（113 条补丁表）
+   - bf1bot_spot.ini（自动标记开关）
+   - bf1bot_tweaks.ini（投掷节奏 / 载具接近等设置）
+4. 启动游戏。
+
+### 3.4 确认生效
+
+打开游戏根目录的 bf1bot_patch.log，应看到：
+
+    patch summary: ok=113 fail=0 skipped=0
+    spot_hooks installed=3
+    vehicle_hooks watchdog intact=2 total=2
+    v35_hooks watchdog intact=6 total=6
+    watchdog end: applied=113 failed=0 total=113
+    spot_engine ready native_active=0x153DC00
+    v35_stats takeover=… seat_promote=… veh_unstuck=… ops_spawn_override=… ops_repush=…
+
+出现 MISMATCH / REVERTED / spot_hooks disabled 说明文件放错或版本不匹配。
+
+---
+
+## 4. 本地 Web 配置台（GUI，推荐先试）
+
+仓库内置一套**零第三方依赖**的本地网页配置台（Python 标准库后端 + 纯 HTML/CSS/JS 前端），只监听本机回环地址，不对外网开放。
+
+**启动方式**：双击仓库根目录的 `launch_gui.bat`，或在终端执行：
+
+    cd <仓库目录>
+    python gui\server.py --port 18765
+
+启动后自动打开浏览器（默认 http://127.0.0.1:18765）。
+
+**能做什么**：11 个补丁模块的表单化开关与参数调优（手雷距离/接触反应、支援阈值、载具补位、迫击炮上限、飞机反 AA、前线推进、卡死脱困、翻越阈值、自动标记距离与冷却等）、4 套预设、`.text` 尾区占用可视化、安全部署（自动备份 `<游戏目录>\.bf1bot_gui_backups\<时间>`）与一键回滚、对局遥测验收、以及脱敏诊断日志面板。完整说明见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
+
+> **版本提示（重要）**：GUI 当前以 **v3.4 的 107 条基线**（`gui/baseline_v34.json`）为准，而本仓库的补丁表已是 **v3.5-r2 的 113 条**（多 4 条进点投掷节奏 + 2 条弃车冷却）。
+> - 只用 GUI **调参数/看占用/看日志**：没问题；
+> - 用 GUI 点**部署**：会写入 107 条表，**丢掉 v3.5 的 6 条增量**。
+> - 想保留 v3.5 全量：用 Releases 的一键安装，或只把 `patches/bf1bot_patches.txt` 手动复制进游戏目录。
+
+---
+## 5. 配置调参
+
+### 4.1 bf1bot_spot.ini — 人机自动标记
+
+| 键 | 默认 | 取值 | 说明 |
+|---|---:|---|---|
+| [bf1bot] enable_auto_spot | 1 | 0 / 1 | 1 = 开启原生自动标记；0 或删除文件 = 关闭（113 条补丁仍生效） |
+
+### 4.2 bf1bot_tweaks.ini — 玩法节奏 / 载具
+
+| 分节 | 键 | 默认 | 范围 | 说明 |
+|---|---|---:|---|---|
+| [grenades] | base_cooldown_pct | 55 | 25–200 | 投掷后基础冷却 = 原版 450 tick 的百分比；100 等于 v3.4.2 原节奏，调高更保守 |
+| [grenades] | dense_contact_ms | 220 | 100–1500 | 目标 ≥2 人聚集时的最小接触等待（毫秒）；400 为原值 |
+| [vehicles] | enable_passenger_approach | 1 | 0 / 1 | 1 = 人机主动靠近慢速友军载具补乘客位；0 = 只保留原生 5 m 登车 |
+| [vehicles] | enable_driver_takeover | 1 | 0 / 1 | 1 = 驾驶位空缺时人机接管 |
+| [vehicles] | driver_takeover_delay_ms | 2500 | 1500–7000 | 司机位空出多久后接管 |
+| [vehicles] | enable_vehicle_unstuck | 1 | 0 / 1 | 1 = 载具卡住时执行脱困 |
+| [operations] | enable_ops_frontline_fix | 1 | 0 / 1 | 1 = 行动模式前线推进修复 |
+
+> 写错的值会被忽略并回退默认（日志里会有一条说明），改完 ini **重启游戏**生效。
+
+### 4.3 关闭补丁表里的某个模块
+
+bf1bot_patches.txt 是纯文本，按 "# ---- 名称 (N) ----" 或 "# [模块] 名称" 分块：
+
+- 关闭整块：把该分块下**所有**以 0x 开头的行行首加 #，重启游戏；
+- **切勿只注释跳板入口或代码洞穴的一半**——会跳进全 0 内存直接崩溃；只有相互独立的单点数值行才可单独注释。
+
+---
+
+## 7. 卸载与回退
+
+- **一键卸载**：退出游戏后双击 **一键卸载还原.bat**，它会清理补丁文件并把 bf1bot.dll 改回原版 dinput8.dll。
+- **手动回退**：删除代理 dinput8.dll、bf1bot_patches.txt、两个 ini 与 bf1bot_patch.log，再把 bf1bot.dll 改回 dinput8.dll。
+- 只想去掉某一项功能：见 4.1–4.3，不用重装。
+
+---
+
+## 8. 常见问题（FAQ）
+
+**Q1：双击游戏没反应 / 闪退。**
+先看 bf1bot_patch.log：MISMATCH 说明补丁表与模组版本不匹配；REVERTED 说明补丁被覆盖。确认游戏目录里的 bf1bot.dll 是原版模组改名而来（约 7.5 MB）；缺失时代理会弹中文提示并回退系统 DirectInput，游戏仍能进但没有人机补丁。
+
+**Q2：Windows 安全中心 / 杀毒报毒。**
+本补丁是"代理注入 + 内存字节修改"，启发式扫描容易误报。把解压目录与游戏根目录加入信任；介意的话可以先看 release/scripts/install.ps1（纯 PowerShell，可读）。
+
+**Q3：游戏目录含中文或特殊符号。**
+v3.4.2 起代理全面使用宽字符路径，支持中文目录；但《战地 1》本体对中文路径仍可能挑剔，**建议尽量用纯英文路径**（例如 D:\Games\Battlefield 1）。
+
+**Q4：忘了改原版 dinput8.dll 名字。**
+一键安装会自动识别"bf1bot.dll 是轻量代理而 dinput8.dll 是原版模组"并自动修正；手动安装请务必先改名，否则代理会覆盖原模组、人机直接失效。
+
+**Q5：日志在哪？**
+优先游戏根目录 bf1bot_patch.log；游戏目录只读时自动写到 %TEMP%\BF1BOT-<PID>-patch.log。
+
+**Q6：人机不给我打红标。**
+确认 bf1bot_spot.ini 的 enable_auto_spot=1；看日志 spot_stats total=… 是否 >0；再核对该局原生的 Enable3dSpotting / EnableMinimapSpotting（补丁**不改** HUD 设置）。
+
+**Q7：人机不上我的载具。**
+确认你与他们在同一队、载具还有空位、且不是战争巨兽；看 v35_stats seat_promote= 是否在增长。距离过远或你高速行驶时，人机不会追。
+
+**Q8：GUI 里显示 107 条，但仓库是 113 条，会冲突吗？**
+不会报错。GUI 基于 v3.4 的 107 条基线做编译与预览；但它的「部署」会写入 107 条表。想保留 v3.5 的 113 条全量，请不要用 GUI 部署补丁表，改用 Releases 一键安装或手动复制 `patches/bf1bot_patches.txt`。
+
+---
+
+## 9. 仓库结构
 
     bf1bot-ai-patch/
     ├─ LICENSE                MIT 开源许可证
-    ├─ launch_gui.ps1 / .bat  ★ 一键启动本地 Web GUI 配置台（零第三方依赖）
-    ├─ gui/                   可视化配置台（Python 标准库后端 + 纯 HTML/CSS/JS 前端）
-    │  ├─ server.py           本机回环 HTTP + JSON API 服务（127.0.0.1:18765）
-    │  ├─ engine.py           107 条补丁（11 模块）编译、校验、部署/备份回滚与日志解析引擎
-    │  ├─ logging_sys.py      脱敏全链路诊断日志系统（落盘至程序目录 bf1bot_logs/，不入库）
-    │  ├─ baseline_v34.json   不可变 v3.4 标准基线快照（保障 107 条逐字节还原）
-    │  ├─ presets/            4 套内置战术预设（自定义预设存于 presets/user/，不入库）
-    │  └─ static/             暗色战地风前端（index.html / styles.css / app.js）
-    ├─ proxy/                 补丁注入代理（C 源码）
-    │  ├─ proxy.c             加载 bf1bot.dll + 补丁表 + v3.3 自动标记钩子与 INI 热配 + watchdog + 导出转发
-    │  ├─ dinput8.def         导出表（6 个标准 dinput8 导出）
-    │  └─ build.ps1           MSYS2 gcc 编译脚本
-    ├─ patches/               补丁定义、配置与分析报告
-    │  ├─ bf1bot_patches.txt  ★ v3.4 全量 107 条（RVA | EXPECT | BYTES | WHY）
-    │  ├─ bf1bot_spot.ini     ★ v3.3 自动标记开关与可选距离/冷却热配
-    │  ├─ all.json            同上的 JSON 版本（107 条，供 apply_patches.py 使用）
-    │  ├─ v32.s               v3.2 新增代码/跳板的汇编清单
-    │  ├─ grenades.md         手雷子系统分析
-    │  ├─ support.md          医疗/弹药子系统分析
-    │  └─ crew.md             载具补位子系统分析
-    ├─ tools/
-    │  ├─ apply_patches.py    应用补丁到解密镜像并重建 IDA 可读 PE
-    │  ├─ verify_runtime_log.py  解析游戏遥测日志、对比基线、输出验收指标（含 v3.4 翻越响应）
-    │  ├─ verify_ida.py       在 IDA 中核验补丁后的指令边界
-    │  ├─ verify_spot_ida.py  v3.3：核验 3 处 CALL 与 RX 中继
-    │  ├─ build.py            从模块化定义生成 bf1bot_patches.txt
-    │  └─ test_paths.py       Unicorn 模拟下的路径/状态自测
-    ├─ tests/
-    │  ├─ test_gui_backend.py 后端 107 条补丁编译、往返解析、部署回滚与 HTTP API 单元测试
-    │  └─ test_logging_sys.py 脱敏日志轮转、追踪号串联、根因归类与隐私红线单元测试
-    ├─ dumpwork/              脱壳与内存取证工具（仅 .c 源码）
-    │  ├─ host.c              宿主进程：只 LoadLibrary 模组 DLL
-    │  ├─ host3.c             测试宿主：加载代理并 dump .text 校验
-    │  ├─ test_spot.c         v3.3：自动标记与 INI 配置的合成测试宿主
-    │  ├─ probe.c             验证"解密时机/稳定性"
-    │  └─ dumpmem.c           外部内存扫描 dumper（枚举模块 + 搜标记串）
-    └─ docs/
-       ├─ GUI使用说明.md      ★ Web GUI 配置台完整用法与参数表
-       ├─ 实施流程.md         从零到可运行补丁的完整方法论复盘
-       ├─ 部署说明.md         安装/验收/回退步骤（v3.3）
-       ├─ 逆向与验证-v3.3.md  v3.3 逆向证据与验证记录
-       ├─ 日志-根因-验证.md   v3.2 现场证据、根因分析、验收数据
-       ├─ IDA-original.txt    原始指令边界（IDA 导出）
-       ├─ IDA-patched.txt     补丁后指令边界（IDA 导出）
-       ├─ IDA-v3.4-baseline.txt / IDA-v3.4-patched.txt / IDA-v3.4-stock.txt  v3.4 翻越模块指令边界
-       ├─ host-v3.4.txt       v3.4 宿主验证输出
-       ├─ IDA-staged.txt      v3.3 中继/暂存区导出
-       ├─ IDA-stock.txt       v3.3 原始 CALL 字节导出
-       └─ CHANGELOG.md        版本变更记录
+    ├─ launch_gui.bat / .ps1  ★ 一键启动本地 Web 配置台
+    ├─ gui/                   本地 Web 配置台（server.py / engine.py / logging_sys.py / static / presets）
+    ├─ tests/                 GUI 后端与脱敏日志单元测试
+    ├─ proxy/                 代理加载器（C + 汇编）
+    │  ├─ proxy.c             加载 bf1bot.dll、打补丁、3 组钩子、watchdog、导出转发
+    │  ├─ repair.S            v3.5 行为钩子的汇编 trampoline
+    │  ├─ dinput8.def         6 个标准 dinput8 导出
+    │  ├─ build.ps1           MSYS2 UCRT64 编译 + 导入/导出校验
+    │  └─ tests/              修复场景的 C 自测
+    ├─ patches/               补丁与配置
+    │  ├─ bf1bot_patches.txt  ★ 113 条（RVA | EXPECT | BYTES | WHY）
+    │  ├─ bf1bot_spot.ini     自动标记开关
+    │  ├─ bf1bot_tweaks.ini   投掷节奏 / 载具设置
+    │  ├─ all.json            补丁表 JSON（给脚本用）
+    │  └─ *.md                各子系统逆向分析
+    ├─ release/               发布包内容与一键脚本
+    │  ├─ 一键安装.bat / 一键卸载还原.bat
+    │  ├─ scripts/install.ps1 / uninstall.ps1
+    │  └─ 安装与回退说明.txt
+    ├─ tools/                 校验与打包脚本（Python）
+    ├─ dumpwork/              脱壳与内存取证工具（仅 .c）
+    ├─ docs/                  变更记录、逆向证据、部署说明
+    └─ .github/               Issue 模板
 
 ---
 
-## 3.5 可视化配置台（本地 Web GUI，推荐）
+## 10. 开发者：自行编译代理
 
-不想手动编辑十六进制补丁表或 INI？可直接启动内置的本地 Web GUI（零第三方依赖，仅监听 `127.0.0.1`）：
+依赖：Windows x64 + [MSYS2](https://www.msys2.org/) UCRT64（本地实测 gcc 16.2.0 / x86_64-w64-mingw32）。
 
-    # 双击 launch_gui.bat，或在终端执行：
-    python gui\server.py
-
-支持 11 个原子模块（107 条补丁）整体开关、武器/装备权限面板（一键禁迫击炮、定点重机枪开关、手雷/支援/载具/脱困/v3.4 翻越阈值优化/自动标记参数实时调优）、4 套内置预设与自定义预设、`.text` 代码洞穴占用可视化、一键安全部署/自动备份回滚、对局遥测验收，以及落盘至 `bf1bot_logs/` 的全链路脱敏诊断日志面板。详见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
-
----
-
-## 4. 编译 proxy/dinput8.dll
-
-依赖：Windows x64 + MSYS2（ucrt64 工具链，本地实测 gcc 16.2.0 / x86_64-w64-mingw32）。
-
-在 proxy/ 目录下执行**一行命令**：
-
-    & "C:\msys64\ucrt64\bin\gcc.exe" -O2 -shared -o dinput8.dll proxy.c dinput8.def -static-libgcc -lole32
-
-或直接跑脚本：
-
+    cd proxy
     powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-> v3.3 源码按上述命令编译产物为 **52,961 B**（与发布包同尺寸；因编译器/链接器差异不保证逐字节一致）。
-> 仓库**不包含** DLL，编译产物已被 .gitignore 忽略。
+build.ps1 会用 -static -static-libgcc -mcrtdll=ucrtbase 编译 proxy.c + repair.S + dinput8.def，
+并用 objdump 校验**只依赖 KERNEL32.dll 与 ucrtbase.dll**、导出 6 个标准 dinput8 函数，任一不符直接报错。
+产物 proxy/dinput8.dll 约 60 KB（已被 .gitignore 忽略，不入库）。
 
 ---
 
-## 5. 安装（v3.4）
+## 11. 隐私与安全
 
-### 5.1 从 GitHub Releases 下载安装（推荐）
-
-1. 先按官方流程装好原版 BF1BOT v0.3（进入游戏根目录，原模组自带 7.5 MB 的 dinput8.dll）。
-2. 下载 Release 附件 BF1BOT-AI-Patch-v3.4.zip，解压得到 4 个文件：dinput8.dll、bf1bot_patches.txt、bf1bot_spot.ini、安装与回退说明.txt。
-3. 把游戏根目录**原版 7.5 MB 的 dinput8.dll 改名**为 bf1bot.dll（这是模组本体，不能删）。
-4. 把压缩包里的 dinput8.dll、bf1bot_patches.txt、bf1bot_spot.ini 复制进游戏根目录，直接运行 BF1OFFLINE.exe。
-5. 看游戏根目录 bf1bot_patch.log：`patch summary: ok=107 fail=0`、`spot_hooks installed=3`、`spot_engine ready`。
-
-### 5.2 手工部署（自定义编译 / 只换补丁表）
-
-1. 完全退出 BF1OFFLINE。
-2. 备份游戏根目录（默认 <BF1_GAME_DIR>）的 dinput8.dll 与 bf1bot_patches.txt。
-3. 把**三个文件**复制到游戏根目录：
-   - dinput8.dll（本仓库 proxy/ 编译产物，代理）
-   - bf1bot_patches.txt（patches/ 下 v3.4 全量 107 条）
-   - bf1bot_spot.ini（patches/ 下，默认 enable_auto_spot=1）
-   > **从 v3.3 升到 v3.4：若未启用新增的自定义标记距离/冷却项，代理 DLL 未变，只需替换 bf1bot_patches.txt（97 → 107 条）**；全新安装或需自定义自动标记距离/冷却时请使用最新编译的三件套。
-4. 原模组 bf1bot.dll、2042LSX.dll、游戏 EXE、导航资源**都不动**。
-5. 正常启动（BF1OFFLINE.exe），检查游戏目录 bf1bot_patch.log：
-   - proxy attach ... build 3 / v3.3
-   - patch summary: ok=107 fail=0、watchdog end: applied=107 failed=0 total=107
-   - spot_engine ready、spot_hooks watchdog intact=3 total=3
-   - 不应出现 MISMATCH / REVERTED / spot_hooks disabled
-6. 关闭自动标记：把 bf1bot_spot.ini 的 enable_auto_spot=1 改成 0（或删除该文件），重启游戏；107 条补丁不受影响。
-
-**回退**：恢复原 `dinput8.dll` 与 `bf1bot_patches.txt`，删除 `bf1bot_spot.ini` 即可完全回到官方模组行为；如需关闭补丁表内某项功能，请按分组注释**整块**加 `#` 或删除（切勿只关闭跳板入口或代码洞穴的一部分，否则会跳入全 0 区域导致崩溃；仅相互独立的单点数值补丁可单行关闭）。
+- 仓库只含源码 / 配置 / 文档：无 DLL、EXE、ZIP、镜像、日志，无账号、邮箱、密钥或本机绝对路径（文档统一用 <战地1游戏根目录> 之类占位符）。
+- 补丁表每条都有 EXPECT 原始字节，版本不符时会拒绝写入而不是盲目修改。
+- 代理启动时会校验 bf1bot.dll 与 3 组钩子的原始字节；watchdog 只记录告警，不在运行期强行改写代码。
 
 ---
 
-## 6. 验收脚本用法
+## 12. 致谢与免责
 
-    # 方式 A：环境变量指定日志目录
-    set BF1_REPORTS_DIR=<BF1_GAME_DIR>\reports
-    python tools\verify_runtime_log.py
-
-    # 方式 B：直接指定某一份日志
-    python tools\verify_runtime_log.py <BF1_GAME_DIR>\reports\runtime_12345.log
-
-自动标记的验收看 bf1bot_patch.log（同一 PID）：
-
-    $p='<BF1_GAME_DIR>\bf1bot_patch.log'
-    $m=Select-String -LiteralPath $p -Pattern 'pid=(\d+)\].*build 3 / v3\.3' | Select-Object -Last 1
-    if($m){ Select-String -LiteralPath $p -Pattern ('pid='+$m.Matches[0].Groups[1].Value+'\].*(spot_hooks|spot_engine|spot_stats)') | ForEach-Object Line }
-
-spot_stats ... total>0 表示服务器组件真的进入/刷新了 Active 状态（不只是调用了函数）；同时看 infantry / vehicle / aa 分项。
-注意：HUD 不可见但服务器有计数时，请核对该局原生的 Enable3dSpotting / EnableMinimapSpotting —— 补丁不改这两个设置。
-
-tools/apply_patches.py（开发者用）需要本地自行准备两份**不入库**的文件：
-
-- bin/dinput8_unpacked.bin：用 dumpwork/ 工具自行从内存 dump 的解密镜像；
-- bin/dinput8_code.pe：由该镜像重建的 IDA 可读 PE。
-
-    python tools\apply_patches.py patches\all.json --out-prefix v34
-
----
-
-## 7. 本地路径与隐私说明
-
-- 文档中出现的 <BF1_GAME_DIR>、<WORKDIR>、<REPO_DIR>、<USER> 均为**占位符**，请替换为你自己的实际路径。
-- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir；build.py / verify_ida.py / verify_spot_ida.py / test_paths.py 均以仓库根目录为基准并支持命令行参数与对应环境变量覆盖。
-- 仓库内**不含**任何账号、密钥、Cookie 或 API Key；提交前可用
-  git grep -nIE "api[_-]?key|secret|token|password|@qq|C:\\Users" 自查。
-
----
-
-## 8. 无需运行游戏即可参与的周边任务
-
-1. **补丁表 CI 校验**：把 `tests/test_gui_backend.py` 校验、等长/RVA 重叠检测与 MinGW 编译代理接入 GitHub Actions，自动打包发布产物（zip 不入库，仅 CI artifact）。
-2. **多局对比与趋势图增强**：在 `verify_runtime_log.py` 与 GUI 验收页增加多局/跨版本对比、时间序列图与异常告警。
-3. **跨平台分析工具**：把 `dumpwork/` 的 Windows API 取证逻辑抽象成 Python（`ReadProcessMemory` → ptrace/lldb 适配）。
-4. **文档英文化 / 教程**：把 [docs/实施流程.md](docs/实施流程.md) 与 [docs/GUI使用说明.md](docs/GUI使用说明.md) 翻成英文，或做成图文教程。
-5. **武器规则扩展包**：完成闭源模组单兵主/副武器筛选路径逆向后，可按 `patches/extensions/*.json` 格式直接接入 GUI 预留扩展槽位。
-
----
-
-## 9. 开源许可、合规与免责
-
-- **开源协议**：本仓库原创源码、补丁定义、Web GUI、诊断日志系统、分析脚本与文档采用 **[MIT License](LICENSE)** 开源（仅涵盖本仓库原创内容，不涉及游戏本体或第三方闭源模组的版权）。
-- 本工程仅用于**单机/离线**人机模组的行为调优研究，不涉及联机、绕过反作弊或商业内容分发。
-- 不提供、不分发游戏本体或模组闭源文件；请自行通过合法途径获取游戏与模组。
-- 使用本补丁可能导致存档异常、游戏崩溃或账号风险，请自行评估并先备份。
+- 原版模组：**BF1BOT_3779779 Pre-Alpha v0.3** by **Misaka_Mikoto_01**（本项目不含其任何文件）。
+- 本项目仅用于单机/离线人机行为研究，不涉及联机、反作弊绕过或商业分发。
+- 使用前请备份存档；因使用本补丁导致的存档异常、崩溃或账号风险由使用者自行承担。

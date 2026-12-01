@@ -2,6 +2,30 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.5-r2 — 2026-12-01（113 条；新增「进点投掷节奏」4 条 +「弃车冷却」2 条）
+
+- **补丁构成**：107 条（v3.4）→ **113 条** = 107 + 4 条「v3.5 进点投掷节奏」+ 2 条「v3.5-r2 弃车冷却」。
+- **进点投掷节奏（4 条，可在 bf1bot_tweaks.ini 调）**：
+  - 2 人以上聚集时的接触等待改为可配置（0x227E90 跳板 + 0x227EB0 常量 + 0x11D2DD 场景分支），默认 220 ms（原 400 ms）；
+  - 投掷后基础冷却改按百分比缩放（0x11D6B3 add rax,450 → 按 base_cooldown_pct 计算），默认 55%（原 100%）；
+  - 保留原生每 bot 抖动、弹量/视线/两次弹道检查与失败节流。
+- **弃车冷却（2 条）**：司机无路线进展的失败路线 2700 → 300 tick（0x966F0）、对应日志口径 90 → 10 s（0x96733）；运输投送与成功路线不动。
+- **代理层 v3.5 行为（不计入补丁条数）**：
+  - 载具主动靠近补位：2 条 vehicle 钩子（enable_passenger_approach，默认 1）；
+  - 司机接管 / 载具脱困 / 行动前线修复：6 条 v35 钩子（enable_driver_takeover、driver_takeover_delay_ms=2500、enable_vehicle_unstuck、enable_ops_frontline_fix）；
+  - 每 30 秒输出 v35_stats（takeover / seat_promote / veh_unstuck / ops_spawn_override / ops_repush）。
+- **新增配置**：patches/bf1bot_tweaks.ini（[grenades] base_cooldown_pct=55、dense_contact_ms=220；[vehicles] 4 项；[operations] 1 项），无文件时全部按默认生效。
+- **新增发布脚本**：release/一键安装.bat、一键卸载还原.bat、scripts/install.ps1、scripts/uninstall.ps1（自动识别游戏目录、备份旧补丁、SHA-256 校验、保留用户 ini）。
+- **验证**：宿主加载 patch summary ok=113 fail=0；watchdog 无 REVERTED；spot 3/3、vehicle 2/2、v35 6/6；IDA 复核 113 条 EXPECT 与 3 组钩子原指令。
+
+## v3.4.2 — 2026-12-01（代理加载器跨机器兼容性修复，补丁表不变）
+
+- **依赖收敛**：代理改为静态链接，仅依赖 Windows 原生 KERNEL32.dll 与 ucrtbase.dll，不再需要 MSYS2 或任何运行库；build.ps1 用 objdump 强制校验导入表与 6 个导出。
+- **路径与目录**：全面改用宽字符路径，支持中文安装目录、任意快捷方式工作目录启动。
+- **日志回退**：游戏目录只读时，自动把补丁日志写到 %TEMP%\BF1BOT-<PID>-patch.log。
+- **安全回退**：缺失 bf1bot.dll 或误放"套娃"时，安全回退系统 DirectInput 并弹出清晰中文提示，不会让游戏直接打不开。
+- **发布流程**：新增一键安装/卸载脚本（见 v3.5），安装时对代理与补丁表做 SHA-256 校验、旧补丁自动备份到 bf1bot_patch_backup_<时间>。
+
 ## v3.4 — 2026-12-01（107 条；新增「翻越阈值优化」10 条 + 本地 Web GUI 配置台）
 
 - **低障碍翻越阈值优化（10 条）**：
