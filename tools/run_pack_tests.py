@@ -1,0 +1,144 @@
+"""Exercise the actual release ZIP against isolated fake game directories on Windows."""
+import argparse
+import os
+import re
+import struct
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+INSTALL = "一键安装.bat"
+UNINSTALL = "一键卸载还原.bat"
+FILES = "dinput8.dll", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini"
+ORIGINAL = bytearray(7_498_780)
+struct.pack_into("<H", ORIGINAL, 0, 0x5A4D)
+struct.pack_into("<I", ORIGINAL, 0x3C, 0x80)
+struct.pack_into("<IH", ORIGINAL, 0x80, 0x4550, 0x8664)
+struct.pack_into("<HH", ORIGINAL, 0x96, 0x2000, 0x20B)
+struct.pack_into("<I", ORIGINAL, 0xD0, 0x7100000)
+ORIGINAL = bytes(ORIGINAL)
+PS = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+
+
+def run(args, cwd, code, message):
+    env = os.environ.copy()
+    env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
+    env["PSModulePath"] = str(PS.parent / "Modules")
+    p = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=35, text=True, encoding="utf-8", errors="replace")
+    assert p.returncode == code and message in p.stdout, p.stdout
+
+
+def bat(package, name, code, message, in_game=False):
+    game_arg = " -GameDir .." if in_game else ""
+    run([os.environ["COMSPEC"], "/d", "/c", f"{name} -NonInteractive{game_arg}"],
+        package, code, message)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("zip_path", type=Path)
+    args = parser.parse_args()
+    names = {INSTALL, UNINSTALL, "安装与回退说明.txt", "scripts/install.ps1",
+             "scripts/uninstall.ps1", *("files/" + x for x in FILES)}
+
+    with ZipFile(args.zip_path) as z, TemporaryDirectory(prefix="bf1bot-pack-") as workspace:
+        root = Path(workspace)
+        package = z.namelist()[0].split("/")[0]
+        assert re.fullmatch(r"BF1BOT-AI-Patch-[0-9A-Za-z.\-]+", package), package
+        assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
+        assert z.testzip() is None
+        for member in z.infolist():
+            data = z.read(member)
+            assert member.file_size < 500_000, member.filename
+            for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+                text = data.decode(encoding, errors="ignore")
+                assert not re.search(r"(?i)([a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)", text), member.filename
+        z.extractall(root)
+        unpacked = root / package
+        src = {name: (unpacked / "files" / name).read_bytes() for name in FILES}
+        assert sum(line.startswith(b"0x") for line in src["bf1bot_patches.txt"].splitlines()) == 113
+
+        def game(name):
+            path = root / name
+            path.mkdir()
+            (path / "BF1OFFLINE.exe").touch()
+            return path
+
+        def install(path, code=0, message="安装成功"):
+            run([str(PS), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(unpacked / "scripts/install.ps1"), "-NonInteractive", "-GameDir", str(path)],
+                unpacked, code, message)
+
+        def check_installed(path, overrides=None):
+            assert (path / "bf1bot.dll").read_bytes() == ORIGINAL
+            for name, data in (src | (overrides or {})).items():
+                assert (path / name).read_bytes() == data, name
+
+        def check_upgrade(path):
+            (path / "bf1bot.dll").write_bytes(ORIGINAL)
+            old = {"dinput8.dll": b"previous proxy", "bf1bot_patches.txt": b"previous patch table",
+                   "bf1bot_spot.ini": b"[bf1bot]\r\nenable_auto_spot=0\r\n",
+                   "bf1bot_tweaks.ini": b"[vehicles]\r\nenable_passenger_approach=0\r\n"}
+            for name, data in old.items():
+                (path / name).write_bytes(data)
+            install(path)
+            check_installed(path, {name: old[name] for name in FILES if name.endswith(".ini")})
+            backup, = path.glob("bf1bot_patch_backup_*")
+            assert {f.name: f.read_bytes() for f in backup.iterdir()} == old
+
+        fresh = game("clean")
+        (fresh / "dinput8.dll").write_bytes(ORIGINAL)
+        install(fresh)
+        check_installed(fresh)
+        print("PASS 1/8 首次全新安装")
+
+        check_upgrade(game("upgrade"))
+        print("PASS 2/8 升级备份并保留两份 INI")
+
+        wrong = game("proxy-in-bf1bot")
+        (wrong / "bf1bot.dll").write_bytes(src["dinput8.dll"])
+        (wrong / "dinput8.dll").write_bytes(ORIGINAL)
+        install(wrong, message="自修复")
+        check_installed(wrong)
+        backup, = wrong.glob("bf1bot_patch_backup_*")
+        assert (backup / "bf1bot.dll.invalid_replaced").read_bytes() == src["dinput8.dll"]
+        print("PASS 3/8 套娃错放自修复")
+
+        missing = game("missing-original")
+        (missing / "dinput8.dll").write_bytes(src["dinput8.dll"])
+        install(missing, 1, "未在目录中检测到原版")
+        assert {f.name for f in missing.iterdir()} == {"BF1OFFLINE.exe", "dinput8.dll"}
+        assert (missing / "dinput8.dll").read_bytes() == src["dinput8.dll"]
+        print("PASS 4/8 缺少原版安全拦截")
+
+        z.extractall(fresh)
+        (fresh / "bf1bot_patch.log").touch()
+        bat(fresh / package, UNINSTALL, 0, "还原成功", in_game=True)
+        assert (fresh / "dinput8.dll").read_bytes() == ORIGINAL
+        assert not any((fresh / n).exists() for n in ("bf1bot.dll", *FILES[1:], "bf1bot_patch.log"))
+        print("PASS 5/8 一键卸载还原")
+
+        special = game("战地 中文 (空格)")
+        (special / "dinput8.dll").write_bytes(ORIGINAL)
+        z.extractall(special)
+        bat(special / package, INSTALL, 0, "安装成功", in_game=True)
+        check_installed(special)
+        print("PASS 6/8 BAT 路径含中文、空格、括号")
+
+        preview = root / "preview"
+        preview.mkdir()
+        for name in (INSTALL, UNINSTALL):
+            (preview / name).write_bytes(z.read(f"{package}/{name}"))
+            bat(preview, name, 1, "解压到文件夹")
+        print("PASS 7/8 BAT 未解压拦截")
+
+        check_upgrade(game("[测试]"))
+        print("PASS 8/8 方括号路径备份安装")
+        print("ZIP: 9 个白名单文件；无原版 DLL、日志、本机用户路径或邮箱。")
+
+
+if __name__ == "__main__":
+    main()

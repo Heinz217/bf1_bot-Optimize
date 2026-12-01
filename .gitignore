@@ -44,3 +44,9 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+*.dll
+*.exe
+*.zip
+*.o
+*.log

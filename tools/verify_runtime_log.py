@@ -13,6 +13,8 @@ V3_ROWS = 78
 V3_1_ROWS = 79
 V3_2_ROWS = 97
 V3_4_ROWS = 107
+V3_5_ROWS = 111
+V3_5_R2_ROWS = 113
 V3_EVENTS = set("""mortar_deploy_begin mortar_native_shot mortar_replenished mortar_seat_exit
 vehicle_crew_autoboard vehicle_native_enter vehicle_approach_selected mounted_weapon mounted_native_discharge
 operations_defender_spawn_choice operations_defender_squad_spawn""".split())
@@ -278,7 +280,7 @@ def main(path):
         actual = next((m for line in own if (m := re.search(r"watchdog end: applied=(\d+) failed=0 total=\1\s*$", line))), None)
         if actual and not any("REVERTED" in line for line in own):
             n = int(actual[1])
-            label = {V3_4_ROWS:"v3.4 全量", V3_2_ROWS:"v3.2/v3.3 全量", V3_1_ROWS:"v3.1 全量", V3_ROWS:"v3 全量",32:"v2 全量"}.get(n,"部分表")
+            label = {V3_5_R2_ROWS:"v3.5-r2 实机候选", V3_5_ROWS:"v3.5 实机候选", V3_4_ROWS:"v3.4 全量", V3_2_ROWS:"v3.2/v3.3 全量", V3_1_ROWS:"v3.1 全量", V3_ROWS:"v3 全量",32:"v2 全量"}.get(n,"部分表")
             print(f"同 PID 代理：{label} / {n} 条通过")
         else:
             print("同 PID 代理：未找到本次完整通过的 watchdog 记录")

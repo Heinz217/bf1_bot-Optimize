@@ -1,8 +1,8 @@
 LIBRARY dinput8
 EXPORTS
-DirectInput8Create
-GetdfDIJoystick
-DllCanUnloadNow
-DllGetClassObject
-DllRegisterServer
-DllUnregisterServer
+    DirectInput8Create  @1
+    DllCanUnloadNow     @2
+    DllGetClassObject   @3
+    DllRegisterServer   @4
+    DllUnregisterServer @5
+    GetdfDIJoystick     @6
