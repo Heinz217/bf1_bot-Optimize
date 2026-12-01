@@ -1,4 +1,4 @@
-"""Compile, validate and deploy BF1BOT v3.3 configurations using the standard library."""
+"""Compile, validate and deploy BF1BOT v3.4 configurations using the standard library."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
-from statistics import median
+from statistics import mean, median
 import struct
 import subprocess
 import sys
@@ -19,6 +19,7 @@ import tempfile
 import threading
 import uuid
 
+from gui import logging_sys as diagnostics
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
@@ -31,9 +32,9 @@ PATCH_FILE, SPOT_FILE, MOD_FILE = "bf1bot_patches.txt", "bf1bot_spot.ini", "conf
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
 DEPLOY_FILES = (PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE)
 GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, LOG_FILE, "reports")
-BUILTINS = ("v33_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
+BUILTINS = ("v34_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
 WRITE_LOCK = threading.RLock()
-BASELINE_PATH = GUI / "baseline_v33.json"
+BASELINE_PATH = GUI / "baseline_v34.json"
 PARAM_COMMENT = "# bf1bot-gui dormant parameters: "
 RVA = re.compile(r"0x[0-9a-f]{1,8}", re.IGNORECASE)
 BYTE_LIST = re.compile(r"(?:[0-9a-f]{2}|\?\?)(?:[ \t,]+(?:[0-9a-f]{2}|\?\?))*", re.IGNORECASE | re.ASCII)
@@ -46,11 +47,13 @@ MODULE_LABELS = {
     "autoboard": "存活人机自动上车", "mortar_nerf": "迫击炮限制",
     "aircraft_anti_aa": "飞机优先对付防空炮", "dynamic_deploy": "动态部署",
     "fixed_weapons": "定点武器", "frontline_fix": "前线推进修正", "stuck_recovery": "卡死脱困",
+    "vault_optimization": "翻越阈值优化",
 }
 
 
 class ConfigError(ValueError):
-    def __init__(self, *errors):
+    def __init__(self, *errors, category=None):
+        self.error_category = category
         self.errors = list(errors)
         super().__init__("; ".join(errors))
 
@@ -131,6 +134,15 @@ PARAMETERS = {
         "obstruction_retry_ticks": integer(8, 4, 30, "障碍探测后的重试间隔（tick）"),
         "vault_fail_repath_ticks": integer(12, 4, 45, "翻越失败后的重寻路间隔（tick）"),
         "prefer_lateral_detour": boolean(True, "优先尝试原生几何检测允许的侧向绕行角"),
+    },
+    "vault_optimization": {
+        "low_motion_trigger_seconds": decimal(0.33, 0.15, 1.20, "常规前进路线触发低探测线的连续低位移时长（秒）"),
+        "low_probe_height_m": decimal(0.42, 0.25, 0.65, "动态压低后的前向探测线高度（脚下起算，米）"),
+        "low_motion_step_m": decimal(0.02, 0.005, 0.10, "低位移采样阈值（米，达到或超过即清零计时）"),
+        "candidate_min_height_m": decimal(0.28, 0.15, 0.50, "原生翻越候选障碍高度下限（米）"),
+        "candidate_max_height_m": decimal(2.85, 1.80, 3.50, "原生翻越候选障碍高度上限（米）"),
+        "success_cooldown_ticks": integer(39, 15, 90, "成功翻越后的冷却（tick）"),
+        "probe_retry_ticks": integer(8, 4, 30, "探测重试冷却基数（tick，实际带 +0..5 抖动）"),
     },
 }
 SPOT_PARAMETERS = {
@@ -277,6 +289,15 @@ OPERANDS = {
         "obstruction_retry_ticks": (Operand(0xE9492, 3, "<b", "48 83 C0"),),
         "vault_fail_repath_ticks": (Operand(0xF51C2, 1, "<I", "BA"),),
     },
+    "vault_optimization": {
+        "low_motion_trigger_seconds": (Operand(0x227E7C, 0, "<f"),),
+        "low_probe_height_m": (Operand(0x227E7C, 4, "<f"),),
+        "low_motion_step_m": (Operand(0x227E7C, 8, "<f"),),
+        "candidate_min_height_m": (Operand(0x227E7C, 12, "<f"),),
+        "candidate_max_height_m": (Operand(0x227E7C, 16, "<f"),),
+        "success_cooldown_ticks": (Operand(0xF5165, 1, "<I", "B9"),),
+        "probe_retry_ticks": (Operand(0xF5AFD, 3, "<b", "48 83 C1"),),
+    },
 }
 GRENADE_CONSTANTS = {36: 0x273570, 38: 0x273574, 40: 0x229158, 50: 0x273588}
 GRENADE_DISTANCE = {0x11CF43: bytes.fromhex("0F 2F 35"), 0x11D219: bytes.fromhex("F3 44 0F 10 0D")}
@@ -364,11 +385,11 @@ def _verify_baseline():
     groups = _canonical_groups()
     snapshot = _baseline()
     counts = {module: len(rows) for module, rows in groups.items()}
-    if snapshot["version"] != "v3.3" or counts != snapshot["modules"] or sum(counts.values()) != 97:
-        raise RuntimeError("invalid v3.3 baseline partition")
+    if snapshot["version"] != "v3.4" or counts != snapshot["modules"] or sum(counts.values()) != 107:
+        raise RuntimeError("invalid v3.4 baseline partition")
     _, _, errors = _index_rows(baseline_rows())
     if errors:
-        raise RuntimeError("invalid v3.3 baseline: " + "; ".join(errors))
+        raise RuntimeError("invalid v3.4 baseline: " + "; ".join(errors))
     for module, rows in groups.items():
         for operands in OPERANDS.get(module, {}).values():
             for operand in operands:
@@ -435,7 +456,7 @@ def _object(value, allowed, path):
         raise ConfigError(f"{path} must be an object")
     unknown = value.keys() - allowed
     if unknown:
-        raise ConfigError(f"{path} has unknown keys: {', '.join(sorted(unknown))}")
+        raise ConfigError(f"{path} has {len(unknown)} unknown key(s)")
     return value
 
 
@@ -459,6 +480,16 @@ def _normalize_fields(value, specs, path):
             for key, spec in specs.items()}
 
 
+def _normalize_module(module, settings):
+    fields = PARAMETERS[module]
+    if module == "vault_optimization" and isinstance(settings, dict):
+        minimum = settings.get("candidate_min_height_m", fields["candidate_min_height_m"]["default"])
+        maximum = settings.get("candidate_max_height_m", fields["candidate_max_height_m"]["default"])
+        if type(minimum) in (int, float) and type(maximum) in (int, float) and minimum >= maximum:
+            raise ConfigError("modules.vault_optimization.candidate_min_height_m must be less than candidate_max_height_m")
+    return _normalize_fields(settings, {"enabled": boolean(True, ""), **fields}, f"modules.{module}")
+
+
 def _normalize_mod(value):
     base = default_config()["mod_config"]
     mod = _object(value, base.keys(), "mod_config")
@@ -480,8 +511,8 @@ def normalize_config(config, extensions=None):
     _object(config, default_config().keys(), "config")
     modules = _object(config.get("modules", {}), PARAMETERS.keys(), "modules")
     normalized = {}
-    for name, fields in PARAMETERS.items():
-        settings = _normalize_fields(modules.get(name, {}), {"enabled": boolean(True, ""), **fields}, f"modules.{name}")
+    for name in PARAMETERS:
+        settings = _normalize_module(name, modules.get(name, {}))
         # Store floats at the same precision that can be recovered from the compiled image.
         for key, operands in OPERANDS.get(name, {}).items():
             operand = operands[0]
@@ -549,8 +580,7 @@ def _decode_module(module, canonical, index):
         row = index[operand.rva]
         if len(_tokens(row["bytes"])) != len(_tokens(canonical[operand.rva]["bytes"])) or "??" in row["bytes"]:
             raise ConfigError(f"{module}.{key}: invalid operand bytes at {row['rva']}")
-        value = operand.decode(bytes.fromhex(row["bytes"]))
-        settings[key] = _check_field(value, PARAMETERS[module][key], f"modules.{module}.{key}")
+        settings[key] = operand.decode(bytes.fromhex(row["bytes"]))
     if module == "grenades":
         rva = 0x11CF43
         raw = index[rva]["bytes"]
@@ -561,6 +591,7 @@ def _decode_module(module, canonical, index):
         if target not in reversed_targets:
             raise ConfigError("grenades.max_distance_m: unrecognized RIP-relative constant")
         settings["max_distance_m"] = reversed_targets[target]
+    settings = _normalize_module(module, settings)
     # Re-encode and compare every byte. This checks all immutable opcodes, rel32
     # hooks/pool consumers (including cave-internal edges), and shared operands.
     encoded = _encode_module(module, settings, canonical)
@@ -658,7 +689,20 @@ def parse_patch_text(text):
     return _parse_patch_text(text)[0]
 
 
+def _line_ending(path):
+    # The checkout can use either LF or CRLF regardless of the host platform.
+    try:
+        with path.open("rb") as handle:
+            first_line = handle.readline(1024)
+    except OSError:
+        return os.linesep
+    if first_line.endswith(b"\r\n"):
+        return "\r\n"
+    return "\n" if first_line.endswith(b"\n") else os.linesep
+
+
 def format_patch_text(rows, config=None):
+    line_ending = _line_ending(PATCHES / PATCH_FILE)
     if rows == baseline_rows():
         # Keep the canonical table headings and row order on a full reset.
         layout = _baseline()["text_layout"]
@@ -667,8 +711,9 @@ def format_patch_text(rows, config=None):
             lines.extend(layout.get(str(index), ()))
             lines.append(_patch_line(row))
         lines.extend(layout.get(str(len(rows)), ()))
-        return os.linesep.join([*lines, ""])
-    lines = [f"# BF1BOT v0.3 / v3.3 / {len(rows)} entries: RVA | EXPECT | BYTES | WHY"]
+        return line_ending.join([*lines, ""])
+    version = _baseline()["version"]
+    lines = [f"# BF1BOT v0.3 / {version} / {len(rows)} entries: RVA | EXPECT | BYTES | WHY"]
     if config:
         for name, fields in PARAMETERS.items():
             settings = config["modules"][name]
@@ -676,7 +721,7 @@ def format_patch_text(rows, config=None):
                 stored = {key: settings[key] for key, spec in fields.items() if settings[key] != spec["default"]}
                 if stored:
                     lines.append(PARAM_COMMENT + json.dumps({name: stored}, separators=(",", ":"), allow_nan=False))
-    return os.linesep.join([*lines, "", *(_patch_line(row) for row in rows), ""])
+    return line_ending.join([*lines, "", *(_patch_line(row) for row in rows), ""])
 
 
 INI_SECTION = re.compile(r"[ \t]*\[([^\]\r\n]+)\][ \t]*(?:[;#].*)?")
@@ -822,7 +867,7 @@ def _read_ini(path):
     return data.decode("utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else data.decode("utf-8-sig", errors="surrogateescape")
 
 
-def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None):
+def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None):
     patches_txt_path, spot_ini_path = Path(patches_txt_path), Path(spot_ini_path)
     rows, dormant = _parse_patch_text(patches_txt_path.read_text(encoding="utf-8-sig"))
     extensions = _load_extensions()
@@ -835,10 +880,33 @@ def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=Non
     for name, values in dormant.items():
         if modules[name]["enabled"]:
             raise ConfigError(f"{name}: dormant parameter metadata on enabled module")
-        modules[name].update(_normalize_fields(values, PARAMETERS[name], f"dormant.{name}"))
+        _object(values, PARAMETERS[name].keys(), f"dormant.{name}")
+        modules[name].update(values)
     spot = parse_spot_ini(_read_ini(spot_ini_path) if spot_ini_path.is_file() else "")
     mod = parse_mod_config(_read_ini(Path(mod_config_path))) if mod_config_path and Path(mod_config_path).is_file() else {}
-    return normalize_config(dict(modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+    config = normalize_config(dict(modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+    return config, len(rows)
+
+
+def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None):
+    return _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path)[0]
+
+
+def load_repo_config():
+    with diagnostics.Operation("config_load", "parse", category="config_parse_error",
+                               source="repo", fallback_source="baseline", row_count=len(_baseline()["patches"])) as op:
+        config, row_count = _parse_config_from_files(PATCHES / PATCH_FILE, PATCHES / SPOT_FILE)
+        op.emit("Repository configuration loaded", row_count=row_count, fallback_source=None)
+        return config
+
+
+def load_game_config(game_dir):
+    with diagnostics.Operation("game_load", "validate", game_dir="<GAME_DIR>") as op:
+        game_dir = _game_path(game_dir)
+        op.stage, op.category = "parse", "config_parse_error"
+        config, row_count = _parse_config_from_files(game_dir / PATCH_FILE, game_dir / SPOT_FILE, game_dir / MOD_FILE)
+        op.emit("Installed configuration loaded", row_count=row_count)
+        return dict(game_dir=str(game_dir), config=config)
 
 
 def get_schema():
@@ -867,12 +935,28 @@ def get_schema():
 
 
 def preview_config(config):
+    with diagnostics.Operation("config_preview", "validate") as op:
+        result = _preview_config(config, op)
+        if not result["valid"]:
+            op.emit("Configuration preview failed", level="WARNING", valid=False, row_count=result["row_count"],
+                    error_category="validation_error", root_cause=result["errors"][0], errors=result["errors"])
+            return result
+        diff, cave = result["diff"], result["cave_map"]
+        op.emit("Configuration preview compiled", valid=True, row_count=result["row_count"],
+                changed_count=len(diff["changed"]), removed_count=len(diff["removed"]), added_count=len(diff["added"]),
+                changed_rvas=diff["changed"], cave_used_bytes=cave["used_bytes"], cave_free_bytes=cave["free_bytes"])
+        return result
+
+
+def _preview_config(config, op):
     try:
         extensions = _load_extensions()
         config = normalize_config(config, extensions)
     except ConfigError as exc:
         return dict(valid=False, errors=exc.errors, config=None, row_count=0, files=None, cave_map=None, diff=None)
+    op.stage = "compile"
     rows = _compile(config, extensions)
+    op.stage = "validate"
     checked = validate_patch_table(rows, extensions)
     if not checked["valid"]:
         return dict(checked, config=config, files=None, diff=None)
@@ -887,7 +971,9 @@ def preview_config(config):
     }
     files = {
         PATCH_FILE: format_patch_text(rows, config),
-        "all.json": json_text(dict(area=_baseline()["area"], patches=rows)).replace("\n", os.linesep),
+        "all.json": json_text(dict(area=_baseline()["area"], patches=rows)).replace(
+            "\n", _line_ending(PATCHES / "all.json")
+        ),
         SPOT_FILE: format_spot_ini(config["spot"]),
         MOD_FILE: update_mod_config("", config["mod_config"]),
     }
@@ -907,9 +993,11 @@ RUNTIME_NAME = re.compile(r"runtime_(\d+)\.log")
 def _game_path(path):
     if not isinstance(path, (str, os.PathLike)) or not os.fspath(path).strip():
         raise ConfigError("game_dir must be a nonempty directory path")
+    diagnostics.add_game_dir(path)
     candidate = Path(path).expanduser().resolve()
+    diagnostics.add_game_dir(candidate)
     if not candidate.is_dir():
-        raise ConfigError(f"game directory not found: {candidate}")
+        raise ConfigError(f"game directory not found: {candidate}", category="not_found")
     return candidate
 
 
@@ -922,7 +1010,7 @@ def _safe_entry(path, *, directory=False):
     reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     if reparse or not kind(info.st_mode):
-        raise ConfigError(f"unsafe {'directory' if directory else 'file'}: {path}")
+        raise ConfigError(f"unsafe {'directory' if directory else 'file'}: {path}", category="security_guard")
     return True
 
 
@@ -947,7 +1035,7 @@ def _snapshot(directory, names):
     return result
 
 
-def _commit(directory, desired, before):
+def _commit(directory, desired, before, op):
     changed = []
     try:
         for name, content in desired.items():
@@ -960,7 +1048,7 @@ def _commit(directory, desired, before):
                 _atomic_write(path, content)
             changed.append(name)
     except OSError as exc:
-        recovery = []
+        recovery, restored = [], []
         for name in reversed(changed):
             try:
                 path = directory / name
@@ -968,8 +1056,13 @@ def _commit(directory, desired, before):
                     path.unlink(missing_ok=True)
                 else:
                     _atomic_write(path, before[name])
+                restored.append(name)
             except OSError as undo:
                 recovery.append(f"{name}: {undo}")
+        op.stage = "rollback"
+        op.emit("Automatic recovery after a failed write", level="ERROR" if recovery else "WARNING",
+                error_category="io_error", root_cause=f"{type(exc).__name__}: {exc}", restored=restored, recovery_errors=recovery)
+        op.stage = "commit"
         detail = [f"write failed: {exc}", *(f"recovery failed: {message}" for message in recovery)]
         raise ConfigError(*detail) from exc
     return changed
@@ -983,11 +1076,17 @@ def _checked_preview(config):
 
 
 def save_repo(config):
-    preview = _checked_preview(config)
-    names = (PATCH_FILE, "all.json", SPOT_FILE)
-    with WRITE_LOCK:
-        _commit(PATCHES, {name: preview["files"][name].encode("utf-8") for name in names}, _snapshot(PATCHES, names))
-    return dict(saved=list(names), row_count=preview["row_count"])
+    with diagnostics.Operation("repo_save", "validate") as op:
+        preview = _checked_preview(config)
+        names = (PATCH_FILE, "all.json", SPOT_FILE)
+        op.fields.update(row_count=preview["row_count"], target_files=list(names))
+        with WRITE_LOCK:
+            op.stage = "snapshot"
+            before = _snapshot(PATCHES, names)
+            op.stage = "commit"
+            changed = _commit(PATCHES, {name: preview["files"][name].encode("utf-8") for name in names}, before, op)
+        op.emit("Repository configuration saved", saved=list(names), written=changed)
+        return dict(saved=list(names), row_count=preview["row_count"])
 
 
 def _mod_update_bytes(before, mod_config):
@@ -1022,35 +1121,48 @@ def _create_backup(game_dir, before, writes):
 
 
 def deploy_to_game_dir(config, game_dir, options=None):
-    preview = _checked_preview(config)
-    options = _object({} if options is None else options, {"write_mod_config", "copy_proxy_dll"}, "options")
-    for name, value in options.items():
-        _check_field(value, boolean(False, ""), name)
-    game_dir = _game_path(game_dir)
-    copy_proxy = options.get("copy_proxy_dll", False)
-    write_config = options.get("write_mod_config", False)
-    with WRITE_LOCK:
-        files = (PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE) if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE)
-        before = _snapshot(game_dir, files)
-        desired = {name: preview["files"][name].encode("utf-8") for name in (PATCH_FILE, SPOT_FILE)}
-        if write_config:
-            desired[MOD_FILE] = _mod_update_bytes(before[MOD_FILE], preview["config"]["mod_config"])
-        if copy_proxy:
-            source = PROXY / PROXY_FILE
-            if not _safe_entry(source):
-                raise ConfigError(f"compiled proxy not found: {source}")
-            desired[PROXY_FILE] = source.read_bytes()
-        backup_id = _create_backup(game_dir, before, desired)
-        try:
-            changed = _commit(game_dir, desired, before)
-        except ConfigError as exc:
-            raise ConfigError(*exc.errors, f"backup available: {backup_id}") from exc
-    return dict(game_dir=str(game_dir), backup_id=backup_id, written=changed, row_count=preview["row_count"])
+    diagnostics.add_game_dir(game_dir)
+    with diagnostics.Operation("game_deploy", "validate", game_dir="<GAME_DIR>") as op:
+        preview = _checked_preview(config)
+        options = _object({} if options is None else options, {"write_mod_config", "copy_proxy_dll"}, "options")
+        for name, value in options.items():
+            _check_field(value, boolean(False, ""), name)
+        game_dir = _game_path(game_dir)
+        copy_proxy = options.get("copy_proxy_dll", False)
+        write_config = options.get("write_mod_config", False)
+        op.fields.update(copy_proxy_dll=copy_proxy, write_mod_config=write_config, row_count=preview["row_count"])
+        op.emit("Deployment preflight passed")
+        with WRITE_LOCK:
+            op.stage = "snapshot"
+            files = (PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE) if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE)
+            before = _snapshot(game_dir, files)
+            desired = {name: preview["files"][name].encode("utf-8") for name in (PATCH_FILE, SPOT_FILE)}
+            if write_config:
+                op.stage = "parse"
+                desired[MOD_FILE] = _mod_update_bytes(before[MOD_FILE], preview["config"]["mod_config"])
+            if copy_proxy:
+                op.stage = "snapshot"
+                source = PROXY / PROXY_FILE
+                if not _safe_entry(source):
+                    raise ConfigError(f"compiled proxy not found: {source}", category="not_found")
+                desired[PROXY_FILE] = source.read_bytes()
+            op.stage = "backup"
+            backup_id = _create_backup(game_dir, before, desired)
+            op.fields["backup_id"] = backup_id
+            op.emit("Deployment backup created", target_files=list(desired))
+            op.stage = "commit"
+            try:
+                changed = _commit(game_dir, desired, before, op)
+            except ConfigError as exc:
+                op.fields["rollback_hint"] = f"Restore backup {backup_id} from the game directory panel"
+                raise ConfigError(*exc.errors, f"backup available: {backup_id}") from exc
+        op.emit("Deployment committed", written=changed)
+        return dict(game_dir=str(game_dir), backup_id=backup_id, written=changed, row_count=preview["row_count"])
 
 
 def _backup_contents(path):
     if not _safe_entry(path, directory=True) or not _safe_entry(path / "manifest.json"):
-        raise ConfigError(f"backup not found: {path.name}")
+        raise ConfigError(f"backup not found: {path.name}", category="not_found")
     manifest = read_json(path / "manifest.json")
     if not isinstance(manifest, dict):
         raise ConfigError(f"invalid backup manifest: {path.name}")
@@ -1081,18 +1193,27 @@ def list_backups(game_dir):
 
 
 def rollback_backup(game_dir, backup_id):
-    game_dir = _game_path(game_dir)
-    if not isinstance(backup_id, str) or not BACKUP_ID.fullmatch(backup_id):
-        raise ConfigError("invalid backup ID")
-    root = game_dir / BACKUP_ROOT
-    with WRITE_LOCK:
-        if not _safe_entry(root, directory=True):
-            raise ConfigError("backup directory not found")
-        backup = root / backup_id
-        manifest = _backup_contents(backup)
-        restore = _snapshot(backup, manifest["files"]) | dict.fromkeys(manifest["absent"])
-        _commit(game_dir, restore, _snapshot(game_dir, restore))
-    return dict(game_dir=str(game_dir), backup_id=backup_id, restored=manifest["files"], removed=manifest["absent"])
+    with diagnostics.Operation("game_rollback", "validate", game_dir="<GAME_DIR>") as op:
+        game_dir = _game_path(game_dir)
+        if not isinstance(backup_id, str) or not BACKUP_ID.fullmatch(backup_id):
+            raise ConfigError("invalid backup ID")
+        op.fields["backup_id"] = backup_id
+        root = game_dir / BACKUP_ROOT
+        with WRITE_LOCK:
+            op.stage = "backup"
+            if not _safe_entry(root, directory=True):
+                raise ConfigError("backup directory not found", category="not_found")
+            backup = root / backup_id
+            op.category = "config_parse_error"
+            manifest = _backup_contents(backup)
+            op.stage, op.category = "snapshot", None
+            restore = _snapshot(backup, manifest["files"]) | dict.fromkeys(manifest["absent"])
+            before = _snapshot(game_dir, restore)
+            op.stage = "commit"
+            _commit(game_dir, restore, before, op)
+        op.stage = "rollback"
+        op.emit("Deployment backup restored", restored=manifest["files"], removed=manifest["absent"])
+        return dict(game_dir=str(game_dir), backup_id=backup_id, restored=manifest["files"], removed=manifest["absent"])
 
 
 def _runtime_logs(game_dir):
@@ -1164,46 +1285,88 @@ def _file_info(path):
 
 
 def inspect_game_dir(game_dir):
-    game_dir = _game_path(game_dir)
-    with WRITE_LOCK:
-        return dict(
-            game_dir=str(game_dir),
-            files={name: _file_info(game_dir / name) for name in GAME_FILES},
-            patch_log=read_patch_log(game_dir / LOG_FILE),
-            runtime_logs=[dict(name=path.name, path=str(path), pid=int(RUNTIME_NAME.fullmatch(path.name)[1]),
-                               **_file_info(path)) for path in _runtime_logs(game_dir)[:20]],
-            backups=list_backups(game_dir),
-        )
+    with diagnostics.Operation("game_inspect", "validate", game_dir="<GAME_DIR>") as op:
+        game_dir = _game_path(game_dir)
+        op.stage = "inspect"
+        with WRITE_LOCK:
+            result = dict(
+                game_dir=str(game_dir),
+                files={name: _file_info(game_dir / name) for name in GAME_FILES},
+                patch_log=read_patch_log(game_dir / LOG_FILE),
+                runtime_logs=[dict(name=path.name, path=str(path), pid=int(RUNTIME_NAME.fullmatch(path.name)[1]),
+                                   **_file_info(path)) for path in _runtime_logs(game_dir)[:20]],
+                backups=list_backups(game_dir),
+            )
+        patch = result["patch_log"]
+        summary = None
+        if patch:
+            hooks = patch["spot_hooks"]
+            summary = dict(pid=patch["pid"], build=patch["build"], watchdog=patch["watchdog"],
+                           reverted_count=len(patch["reverted"]),
+                           spot_hooks=dict(installed=hooks["installed"], watchdog=hooks["watchdog"],
+                                           status="installed" if hooks["installed"] else "reported") if hooks else None)
+        op.emit("Game directory inspected", files={name: info["exists"] for name, info in result["files"].items()},
+                patch_log=summary, backup_count=len(result["backups"]), runtime_log_count=len(result["runtime_logs"]))
+        return result
 
 
 def analyze_runtime_log(log_path_or_game_dir, *, game_dir=None):
+    diagnostics.add_game_dir(game_dir)
+    with diagnostics.Operation("runtime_log_verify", "validate") as op:
+        return _analyze_runtime_log(log_path_or_game_dir, game_dir, op)
+
+
+def _analyze_runtime_log(log_path_or_game_dir, game_dir, op):
     selected = Path(log_path_or_game_dir).expanduser().resolve()
     if selected.is_dir():
         game_dir = selected
+        diagnostics.add_game_dir(game_dir)
         candidates = _runtime_logs(game_dir)
         if not candidates:
-            raise ConfigError(f"no runtime_<pid>.log found in {game_dir / 'reports'}")
+            raise ConfigError(f"no runtime_<pid>.log found in {game_dir / 'reports'}", category="not_found")
         selected = candidates[0]
     elif not selected.is_file():
-        raise ConfigError(f"runtime log not found: {selected}")
+        raise ConfigError(f"runtime log not found: {selected}", category="not_found")
     name = RUNTIME_NAME.fullmatch(selected.name)
     pid = int(name[1]) if name else None
     if game_dir is None:
         game_dir = selected.parent.parent if selected.parent.name.lower() == "reports" else selected.parent
     else:
         game_dir = _game_path(game_dir)
+    diagnostics.add_game_dir(game_dir)
+    op.fields.update(game_dir="<GAME_DIR>", pid=pid)
+    op.stage, op.category = "parse", "config_parse_error"
     patch_log = read_patch_log(game_dir / LOG_FILE, pid) if pid is not None else None
     count, detail, objectives, points, ranges, movement = Counter(), [], Counter(), Counter(), [], []
     try:
         with selected.open(encoding="utf-8", errors="replace") as handle:
             counts, plans, minutes, bots = runtime.read_log(handle, (count, detail, objectives, points, ranges), movement)
         movement_counts, stalls, phases = runtime.movement_stats(movement)
+        from_stuck, from_candidate = runtime.vault_delays(movement)
     except (KeyError, ValueError) as exc:
-        raise ConfigError(f"malformed runtime telemetry in {selected.name}: {exc}") from exc
-    report = subprocess.run([sys.executable, "-X", "utf8", str(REPO / "tools" / "verify_runtime_log.py"), str(selected)],
-                            capture_output=True, encoding="utf-8", errors="replace", check=False)
+        raise ConfigError(f"malformed runtime telemetry: {type(exc).__name__}", category="config_parse_error") from exc
+    op.stage, op.category = "verify_subprocess", None
+    op.fields["active_minutes"] = minutes
+    try:
+        report = subprocess.run([sys.executable, "-X", "utf8", str(REPO / "tools" / "verify_runtime_log.py"), str(selected)],
+                                capture_output=True, encoding="utf-8", errors="replace", check=False)
+    except OSError as exc:
+        raise ConfigError("runtime verifier could not start", category="subprocess_error") from exc
+    op.fields["exit_code"] = report.returncode
     if report.returncode:
-        raise ConfigError(f"runtime verifier exited {report.returncode}: {report.stderr.strip()}")
+        # A verifier can echo file contents in stderr. Keep only the last
+        # diagnostic line and let the log sanitizer redact it before truncation.
+        stderr = report.stderr.rstrip().rpartition("\n")[2]
+        op.fields["stderr"] = stderr
+        raise ConfigError(f"runtime verifier exited {report.returncode}", category="subprocess_error")
+    op.emit("Runtime verifier completed")
+
+
+    def delay_stats(samples):
+        return dict(count=len(samples), mean_seconds=mean(samples) / 1000 if samples else None,
+                    median_seconds=median(samples) / 1000 if samples else None)
+
+    accepted, detours = movement_counts["vault_native_accepted"], movement_counts["route_local_recovery_begin"]
     metrics = dict(
         active_minutes=minutes, effective_bots=sorted(map(int, bots)),
         events={name: dict(count=counts[name], per_minute=counts[name] / minutes if minutes else None)
@@ -1220,6 +1383,9 @@ def analyze_runtime_log(log_path_or_game_dir, *, game_dir=None):
                          changed_goals=len(p["delays"]), stale_goals=len(p["stale"] - p["delays"].keys()),
                          median_switch_seconds=median(p["delays"].values()) if p["delays"] else None)
                     for p in phases],
+            vault=dict(candidates=movement_counts["vault_candidate"], accepted=accepted, detours=detours,
+                       vault_ratio=accepted / (accepted + detours) if accepted + detours else None,
+                       stuck_to_accept=delay_stats(from_stuck), candidate_to_accept=delay_stats(from_candidate)),
         ),
     )
     return dict(log_path=str(selected), pid=pid, metrics=metrics, report=report.stdout, patch_log=patch_log,
@@ -1243,35 +1409,61 @@ def list_presets():
     return entries
 
 
+def _diagnostic_preset_id(preset_id):
+    # User IDs contain a slug derived from the user-supplied display name.
+    if preset_id in BUILTINS:
+        return preset_id
+    match = re.fullmatch(r"user-[a-z0-9-]+-([0-9a-f]{10})", preset_id)
+    return f"user-<PRESET>-{match[1]}" if match else "<PRESET>"
+
+
 def save_preset(name, description, config):
-    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
-        raise ConfigError("preset name must contain 1..100 characters")
-    if not isinstance(description, str) or len(description) > 1000:
-        raise ConfigError("preset description must contain at most 1000 characters")
-    config = _checked_preview(config)["config"]
-    with WRITE_LOCK:
-        users = PRESETS / "user"
-        if not _safe_entry(users, directory=True):
-            users.mkdir(exist_ok=True)
-        stem = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "preset"
-        preset_id = f"user-{stem}-{uuid.uuid4().hex[:10]}"
-        item = dict(name=name.strip(), description=description, config=config)
-        _atomic_write(users / f"{preset_id}.json", json_text(item).encode("utf-8"))
-    return dict(id=preset_id, builtin=False, **item)
+    with diagnostics.Operation("preset_save", "validate") as op:
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+            raise ConfigError("preset name must contain 1..100 characters")
+        if not isinstance(description, str) or len(description) > 1000:
+            raise ConfigError("preset description must contain at most 1000 characters")
+        preview = _checked_preview(config)
+        with WRITE_LOCK:
+            op.stage = "commit"
+            users = PRESETS / "user"
+            if not _safe_entry(users, directory=True):
+                users.mkdir(exist_ok=True)
+            stem = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "preset"
+            preset_id = f"user-{stem}-{uuid.uuid4().hex[:10]}"
+            op.fields["preset_id"] = _diagnostic_preset_id(preset_id)
+            item = dict(name=name.strip(), description=description, config=preview["config"])
+            _atomic_write(users / f"{preset_id}.json", json_text(item).encode("utf-8"))
+        op.emit("User preset saved", row_count=preview["row_count"])
+        return dict(id=preset_id, builtin=False, **item)
 
 
 def delete_preset(preset_id):
-    if not isinstance(preset_id, str) or not ID.fullmatch(preset_id) or not preset_id.startswith("user-"):
-        raise ConfigError("only user preset IDs can be deleted")
-    with WRITE_LOCK:
-        users = PRESETS / "user"
-        path = users / f"{preset_id}.json"
-        if not _safe_entry(users, directory=True) or not _safe_entry(path):
-            raise FileNotFoundError(f"preset not found: {preset_id}")
-        path.unlink()
+    with diagnostics.Operation("preset_delete", "validate") as op:
+        if isinstance(preset_id, str):
+            op.fields.update(preset_id=_diagnostic_preset_id(preset_id), builtin=preset_id in BUILTINS)
+        if not isinstance(preset_id, str) or not ID.fullmatch(preset_id) or not preset_id.startswith("user-"):
+            category = "security_guard" if isinstance(preset_id, str) and preset_id in BUILTINS else "validation_error"
+            raise ConfigError("only user preset IDs can be deleted", category=category)
+        with WRITE_LOCK:
+            users = PRESETS / "user"
+            path = users / f"{preset_id}.json"
+            if not _safe_entry(users, directory=True) or not _safe_entry(path):
+                raise FileNotFoundError("user preset not found")
+            op.stage = "commit"
+            path.unlink()
+        op.emit("User preset deleted")
 
 
 def proxy_status():
+    with diagnostics.Operation("proxy_status", "inspect") as op:
+        result = _proxy_status()
+        op.emit("Proxy status checked", exists=result["dll"]["exists"], needs_recompile=result["needs_recompile"],
+                gcc_available=result["gcc_available"])
+        return result
+
+
+def _proxy_status():
     dll = PROXY / PROXY_FILE
     source = PROXY / "proxy.c"
     source_info, dll_info = _file_info(source), _file_info(dll)

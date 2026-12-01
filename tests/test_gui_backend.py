@@ -4,13 +4,15 @@ import http.client
 import json
 from pathlib import Path
 import shutil
+import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from gui import engine, server
+from gui import engine, logging_sys as diagnostics, server
 
 
 def write_text(path, text):
@@ -34,8 +36,18 @@ ms=1500 thread=1 navigation_goal team=1 index=2 goal=7
 ms=2000 thread=1 operations_retreat_phase_begin serial=5
 ms=3000 thread=1 navigation_goal team=1 index=2 goal=8
 ms=4500 thread=1 navigation_stuck index=2 goal=8 measured_seconds=1.8
+ms=4650 thread=1 vault_candidate index=2
+ms=4700 thread=1 vault_candidate index=9
+ms=4850 thread=1 vault_native_accepted index=2
+ms=4900 thread=1 route_local_recovery_begin index=9
 ms=5000 thread=1 route_local_recovery_result moved=1
+ms=5200 thread=1 navigation_stuck index=3 goal=6 measured_seconds=2.0
+ms=5300 thread=1 vault_candidate index=3
+ms=5650 thread=1 vault_native_accepted index=3
+ms=5700 thread=1 navigation_stuck index=4 goal=6 measured_seconds=2.1
+ms=5750 thread=1 vault_candidate index=4
 ms=6000 thread=1 operations_defender_spawn_choice objective=4 point=5 front_distance=32.5
+ms=6400 thread=1 vault_native_accepted index=4
 ms=61000 thread=1 sparta_level_unload_cleanup
 """)
     events = (
@@ -75,21 +87,26 @@ class CompilerTests(unittest.TestCase):
         spec = engine.read_json(engine.PATCHES / "all.json")
         text = (engine.PATCHES / engine.PATCH_FILE).read_text(encoding="utf-8")
         rows = engine.compile_patches(engine.default_config())
-        self.assertEqual(len(rows), 97)
+        self.assertEqual(len(rows), 107)
+        self.assertEqual(spec["area"], "all_v3_4")
         self.assertEqual(spec["patches"], rows)
+        self.assertEqual(text.splitlines()[0], "# BF1BOT v0.3 / v3.4 / 107 entries: RVA | EXPECT | BYTES | WHY")
+        self.assertIn("# [模块] 翻越阈值优化", text.splitlines())
         self.assertEqual(engine.parse_patch_text(text), rows)
         preview = self.round_trip(engine.default_config())
         self.assertEqual(json.loads(preview["files"]["all.json"]), spec)
         self.assertEqual(engine.parse_patch_text(preview["files"][engine.PATCH_FILE]), rows)
         for name in (engine.PATCH_FILE, "all.json"):
-            canonical = (engine.PATCHES / name).read_bytes().replace(b"\r\n", b"\n")
-            compiled = preview["files"][name].encode("utf-8").replace(b"\r\n", b"\n")
+            canonical = (engine.PATCHES / name).read_bytes()
+            compiled = preview["files"][name].encode("utf-8")
             self.assertEqual(compiled, canonical)
-        self.assertEqual(preview["diff"], {"added": [], "removed": [], "changed": [], "unchanged": 97, "no_ops": []})
+        self.assertEqual(preview["diff"], {"added": [], "removed": [], "changed": [], "unchanged": 107, "no_ops": []})
 
     def test_all_module_toggles_and_cave_accounting(self):
-        counts = dict(zip(engine.PARAMETERS, (8, 9, 15, 10, 10, 6, 10, 11, 9, 9)))
-        for off, expected in [(set(), 97), ({*counts}, 0), *(({key}, 97 - count) for key, count in counts.items())]:
+        counts = dict(grenades=8, support=9, vehicle_crew=15, autoboard=10, mortar_nerf=10, aircraft_anti_aa=6,
+                      dynamic_deploy=10, fixed_weapons=11, frontline_fix=9, stuck_recovery=9, vault_optimization=10)
+        self.assertEqual({name: spec["patch_count"] for name, spec in engine.get_schema()["modules"].items()}, counts)
+        for off, expected in [(set(), 107), (set(counts), 0), *(({key}, 107 - count) for key, count in counts.items())]:
             with self.subTest(off=off):
                 config = {"modules": {key: {"enabled": False} for key in off}}
                 result = self.round_trip(config)
@@ -97,6 +114,12 @@ class CompilerTests(unittest.TestCase):
                 cave = result["cave_map"]
                 self.assertEqual(cave["size"], 0x227FFF - 0x22725C + 1)
                 self.assertEqual(cave["size"], cave["used_bytes"] + cave["free_bytes"])
+                if not off:
+                    self.assertEqual((cave["used_bytes"], cave["free_bytes"]), (2255, 1237))
+                    self.assertEqual([segment for segment in cave["allocations"] if segment["module"] == "vault_optimization"], [
+                        {"start_rva": "0x227E20", "end_rva": "0x227E7B", "size": 92, "module": "vault_optimization"},
+                        {"start_rva": "0x227E7C", "end_rva": "0x227E8F", "size": 20, "module": "vault_optimization"},
+                    ])
                 self.assertTrue(off.isdisjoint(segment["module"] for segment in cave["allocations"]))
                 positions = sorted((int(s["start_rva"], 16), int(s["end_rva"], 16))
                                    for s in cave["allocations"] + cave["free_gaps"])
@@ -156,11 +179,54 @@ class CompilerTests(unittest.TestCase):
         self.assertTrue({0x6C9D4, 0x6CC15, 0xD23BE, 0x83DC0, 0x13DD3C, 0x13DD47}.isdisjoint(rows))
         self.assertEqual(rows[0x227DF0]["bytes"], rows_at(engine.baseline_rows())[0x227DF0]["bytes"])
 
+    def test_vault_operand_encodings_and_height_order(self):
+        settings = {
+            "low_motion_trigger_seconds": 0.51, "low_probe_height_m": 0.44, "low_motion_step_m": 0.033,
+            "candidate_min_height_m": 0.31, "candidate_max_height_m": 3.25,
+            "success_cooldown_ticks": 55, "probe_retry_ticks": 17,
+        }
+        result = self.round_trip({"modules": {"vault_optimization": settings}})
+        rows = rows_at(json.loads(result["files"]["all.json"])["patches"])
+        self.assertEqual(bytes.fromhex(rows[0x227E7C]["bytes"]), struct.pack("<5f", 0.51, 0.44, 0.033, 0.31, 3.25))
+        self.assertEqual(bytes.fromhex(rows[0xF5165]["bytes"]), b"\xB9" + struct.pack("<I", 55))
+        self.assertEqual(bytes.fromhex(rows[0xF5AFD]["bytes"]), b"\x48\x83\xC1" + struct.pack("<b", 17))
+        self.assertEqual(result["diff"]["changed"], ["0xF5165", "0xF5AFD", "0x227E7C"])
+
+        for minimum in (1.8, 2.0):
+            with self.subTest(minimum=minimum):
+                invalid = {"candidate_min_height_m": minimum, "candidate_max_height_m": 1.8}
+                with self.assertRaisesRegex(engine.ConfigError, "candidate_min_height_m must be less than"):
+                    engine.compile_patches({"modules": {"vault_optimization": invalid}})
+                rows = engine.baseline_rows()
+                pool = rows_at(rows)[0x227E7C]
+                data = bytearray.fromhex(pool["bytes"])
+                struct.pack_into("<2f", data, 12, minimum, 1.8)
+                pool["bytes"] = data.hex(" ").upper()
+                checked = engine.validate_patch_table(rows)
+                self.assertFalse(checked["valid"])
+                self.assertIn("candidate_min_height_m must be less than", checked["errors"][0])
+
+    def test_legacy_97_row_files_load_without_vault(self):
+        text = (engine.PATCHES / engine.PATCH_FILE).read_text(encoding="utf-8")
+        legacy, header, _ = text.partition("\n# [模块] 翻越阈值优化\n")
+        self.assertTrue(header)
+        self.assertEqual(len(engine.parse_patch_text(legacy)), 97)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for version in ("v3.2", "v3.3"):
+                with self.subTest(version=version):
+                    write_text(root / engine.PATCH_FILE, legacy.replace("v3.4 / 107 entries", f"{version} / 97 entries", 1))
+                    config = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+                    self.assertFalse(config["modules"]["vault_optimization"]["enabled"])
+                    self.assertTrue(all(settings["enabled"] for name, settings in config["modules"].items()
+                                        if name != "vault_optimization"))
+                    self.assertEqual(engine.compile_patches(config), engine.parse_patch_text(legacy))
+
     def test_bad_table_overlap_bytes_and_atomicity(self):
         baseline = engine.baseline_rows()
         overlap = baseline + [{"rva": "0x227803", "expect": "00", "bytes": "90"}]
         self.assertIn("overlapping", " ".join(engine.validate_patch_table(overlap)["errors"]))
-        for rva in (0x227800, 0x227741, 0x6CBD9, 0x227DB5, 0x11D2D5):
+        for rva in (0x227800, 0x227741, 0x6CBD9, 0x227DB5, 0x11D2D5, 0xF5A49, 0x227E7C):
             rows = [row for row in baseline if int(row["rva"], 16) != rva]
             self.assertFalse(engine.validate_patch_table(rows)["valid"])
         for expect, data in [("00", "123"), ("00", "90 90"), ("00 " * 97, "90 " * 97), ("?0", "00")]:
@@ -180,14 +246,17 @@ class CompilerTests(unittest.TestCase):
             row = rows_at(rows)[rva]
             row["bytes"] = row["expect"]
         self.assertTrue(engine.validate_patch_table(rows)["valid"])
-        result = self.round_trip({"modules": {"autoboard": {"enabled": False, "max_horizontal_m": 6.375}}})
+        result = self.round_trip({"modules": {
+            "autoboard": {"enabled": False, "max_horizontal_m": 6.375},
+            "vault_optimization": {"enabled": False, "probe_retry_ticks": 27},
+        }})
         self.assertIn("dormant parameters", result["files"][engine.PATCH_FILE])
         self.assertEqual(result["row_count"], 87)
 
     def test_save_and_reset_uses_immutable_snapshot(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
             custom = {"modules": {"support": {"enabled": False}, "grenades": {"max_distance_m": 50}}}
-            self.assertEqual(engine.save_repo(custom)["row_count"], 88)
+            self.assertEqual(engine.save_repo(custom)["row_count"], 98)
             root = Path(temp)
             loaded = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
             self.assertEqual(loaded, engine.normalize_config(custom))
@@ -200,7 +269,12 @@ class CompilerTests(unittest.TestCase):
         for preset in presets:
             if preset["builtin"]:
                 with self.subTest(preset=preset["id"]):
-                    self.round_trip(preset["config"])
+                    result = self.round_trip(preset["config"])
+                    self.assertTrue(result["config"]["modules"]["vault_optimization"]["enabled"])
+        default = next(preset for preset in presets if preset["id"] == "v34_default")
+        self.assertEqual(default["name"], "v3.4 推荐全开（默认）")
+        self.assertEqual(default["config"], engine.default_config())
+        self.assertTrue(default["config"]["spot"]["enable_auto_spot"])
 
     def test_weapon_registry_discovery_round_trip_and_dependencies(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
@@ -216,7 +290,7 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(slots["primary_weapon_rules"]["status"], "available")
             self.assertEqual(slots["secondary_weapon_rules"]["status"], "reserved")
             selected = {"weapon_extensions": {"primary_weapon_rules": True}}
-            self.assertEqual(self.round_trip(selected)["row_count"], 98)
+            self.assertEqual(self.round_trip(selected)["row_count"], 108)
             selected["modules"] = {"support": {"enabled": False}}
             self.assertFalse(engine.preview_config(selected)["valid"])
 
@@ -360,8 +434,22 @@ class GameDirectoryTests(unittest.TestCase):
             self.assertEqual(metrics["events"]["heal"], {"count": 1, "per_minute": 1.0})
             self.assertEqual(metrics["telemetry"]["mortar_limit_1"], 1)
             self.assertEqual(metrics["movement"]["phases"][0]["changed_goals"], 1)
+            self.assertEqual(metrics["movement"]["vault"], {
+                "candidates": 4, "accepted": 3, "detours": 1, "vault_ratio": 0.75,
+                "stuck_to_accept": {"count": 3, "mean_seconds": 0.5, "median_seconds": 0.45},
+                "candidate_to_accept": {"count": 3, "mean_seconds": 0.4, "median_seconds": 0.35},
+            })
             self.assertEqual(metrics["deployment"]["front_distance_m"]["median"], 32.5)
             self.assertIn(path.name, result["report"])
+
+    def test_runtime_with_no_vault_samples(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "runtime_42.log"
+            write_text(path, "ms=1000 thread=1 grenade_prepare\n")
+            vault = engine.analyze_runtime_log(path)["metrics"]["movement"]["vault"]
+        empty = {"count": 0, "mean_seconds": None, "median_seconds": None}
+        self.assertEqual(vault, {"candidates": 0, "accepted": 0, "detours": 0, "vault_ratio": None,
+                                 "stuck_to_accept": empty, "candidate_to_accept": empty})
 
 
 class HTTPTests(unittest.TestCase):
@@ -380,7 +468,8 @@ class HTTPTests(unittest.TestCase):
         shutil.copytree(engine.PRESETS, presets, ignore=shutil.ignore_patterns("user"))
         self.addCleanup(patch.stopall)
         patch.object(engine, "PRESETS", presets).start()
-        self.httpd = server.create_server(0, static_root=self.static, state_path=self.state_path)
+        self.log_dir = root / "bf1bot_logs"
+        self.httpd = server.create_server(0, static_root=self.static, state_path=self.state_path, log_dir=self.log_dir)
         self.addCleanup(self.httpd.server_close)
         self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
@@ -401,23 +490,30 @@ class HTTPTests(unittest.TestCase):
             response = connection.getresponse()
             content = response.read()
             self.assertEqual(response.status, status, content)
-            return json.loads(content) if response.getheader("Content-Type").startswith("application/json") else content
+            self.last_request_id = response.getheader("X-Request-Id")
+            self.assertRegex(self.last_request_id or "", r"^req_[0-9a-f]{12}$")
+            return json.loads(content) if content and response.getheader("Content-Type").startswith("application/json") else content
 
     def test_live_routes_mutations_and_path_traversal(self):
         self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
         self.assertEqual(self.request("GET", "/"), b"Smoke test fixture")
         schema = self.request("GET", "/api/schema")
-        self.assertEqual(schema["baseline_rows"], 97)
+        self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/3.4")
+        self.assertEqual(schema["version"], "v3.4")
+        self.assertEqual(schema["baseline_rows"], 107)
         self.assertEqual(schema["default_config"], engine.default_config())
+        vault = schema["modules"]["vault_optimization"]
+        self.assertEqual((vault["title"], vault["default_enabled"], vault["patch_count"]), ("翻越阈值优化", True, 10))
+        self.assertEqual(len(vault["parameters"]), 7)
         self.assertIsNone(self.request("GET", "/api/state")["game_dir"])
         self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), 4)
         item = self.request("POST", "/api/presets", {"name": "测试", "description": "Custom", "config": {}}, status=201)
         self.assertFalse(item["builtin"])
         self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), 5)
         self.request("DELETE", f"/api/presets/{item['id']}")
-        self.request("DELETE", "/api/presets/v33_default", status=400)
+        self.request("DELETE", "/api/presets/v34_default", status=400)
         preview = self.request("POST", "/api/preview", {"config": {}})
-        self.assertEqual(preview["row_count"], 97)
+        self.assertEqual(preview["row_count"], 107)
         invalid = self.request("POST", "/api/preview", {"config": {"spot": {"spot_aa_range_m": 0}}})
         self.assertFalse(invalid["valid"])
         game = {"game_dir": str(self.game_dir)}
@@ -426,10 +522,12 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/state")["game_dir"], str(self.game_dir))
         self.assertEqual(engine.read_json(self.state_path), game)
         deploy = self.request("POST", "/api/game-dir/deploy", game | {"config": {}})
-        self.assertEqual(deploy["row_count"], 97)
+        self.assertEqual(deploy["row_count"], 107)
         self.assertEqual(self.request("POST", "/api/game-dir/load", game)["config"], engine.default_config())
         fixture_logs(self.game_dir)
-        self.assertEqual(self.request("POST", "/api/logs/verify", game)["spot_stats"]["total"], 7)
+        logs = self.request("POST", "/api/logs/verify", game)
+        self.assertEqual(logs["spot_stats"]["total"], 7)
+        self.assertEqual(logs["metrics"]["movement"]["vault"]["vault_ratio"], 0.75)
         self.assertIn("gcc_available", self.request("POST", "/api/proxy/status"))
         self.request("POST", "/api/game-dir/rollback", game | {"backup_id": deploy["backup_id"]})
         self.assertFalse((self.game_dir / engine.PATCH_FILE).exists())
@@ -441,12 +539,296 @@ class HTTPTests(unittest.TestCase):
 
     def test_busy_port_falls_back_and_saved_state_reloads(self):
         self.request("POST", "/api/game-dir/inspect", {"game_dir": str(self.game_dir)})
-        with server.create_server(self.httpd.server_address[1], state_path=self.state_path) as second:
+        with server.create_server(self.httpd.server_address[1], state_path=self.state_path, log_dir=self.log_dir) as second:
             self.assertNotEqual(second.server_address[1], self.httpd.server_address[1])
             self.assertEqual(second.game_dir, str(self.game_dir))
-        with server.create_server(0, state_path=self.state_path, game_dir=self.static) as overridden:
+        with server.create_server(0, state_path=self.state_path, game_dir=self.static, log_dir=self.log_dir) as overridden:
             self.assertEqual(overridden.game_dir, str(self.static))
             self.assertEqual(engine.read_json(self.state_path), {"game_dir": str(self.static)})
+
+
+    def traced_request(self, method, path, body=None, *, headers=None, status=200):
+        result = self.request(method, path, body, headers=headers, status=status)
+        return result, self.last_request_id
+
+    def events_for(self, request_id):
+        return self.request("GET", f"/api/app-logs?request_id={request_id}")["events"]
+
+    def test_lifecycle_and_config_fallback_events(self):
+        events = self.request("GET", "/api/app-logs")["events"]
+        start = next(event for event in events if event["event"] == "server_start")
+        self.assertIsNone(start["request_id"])
+        self.assertEqual(start["app_version"], "v3.4")
+        self.assertEqual(start["baseline_rows"], 107)
+        self.assertEqual(start["config_source"], "repo")
+        self.assertEqual(start["port"], self.httpd.server_address[1])
+        self.assertIn("exists", start["proxy"])
+        self.assertIn("needs_recompile", start["proxy"])
+        self.assertEqual(start["session_id"], self.httpd.diagnostics.session_id)
+        broken = self.game_dir / "broken"
+        broken.mkdir()
+        write_text(broken / engine.PATCH_FILE, "malformed patch line\n")
+        with patch.object(engine, "PATCHES", broken):
+            state, req = self.traced_request("GET", "/api/state")
+        self.assertEqual(state["config_source"], "baseline")
+        event = next(e for e in self.events_for(req) if e["event"] == "config_load")
+        self.assertEqual(event["fallback_source"], "baseline")
+        self.assertEqual(event["error_category"], "config_parse_error")
+        self.assertEqual(event["stage"], "parse")
+        self.assertIn("patch text line 1", event["root_cause"])
+        with server.create_server(self.httpd.server_address[1], state_path=self.state_path, log_dir=self.log_dir):
+            pass
+        events = self.request("GET", "/api/app-logs")["events"]
+        self.assertIn("port_fallback", {e["event"] for e in events})
+        self.assertIn("server_stop", {e["event"] for e in events})
+
+    def test_request_ids_guard_failures_validation_and_parser_errors(self):
+        _, req = self.traced_request("GET", "/api/schema")
+        events = self.events_for(req)
+        self.assertEqual([(e["event"], e["status"]) for e in events], [("http_request", 200)])
+        self.assertEqual(events[0]["path"], "/api/schema")
+        invalid = {"config": {"spot": {"spot_aa_range_m": 0}}}
+        for path, status in (("/api/preview", 200), ("/api/save-repo", 400)):
+            with self.subTest(path=path):
+                payload, req = self.traced_request("POST", path, invalid, status=status)
+                self.assertEqual(payload["request_id"], req)
+                self.assertEqual(payload["error_category"], "validation_error")
+                self.assertTrue(payload["errors"])
+                events = self.events_for(req)
+                self.assertIn("config_preview", {e["event"] for e in events})
+                self.assertTrue(all(e["request_id"] == req for e in events))
+                audit = next(e for e in events if e["event"] == "http_request")
+                self.assertEqual(audit["error_category"], "validation_error")
+                self.assertEqual(audit["stage"], "validate")
+                self.assertIn("spot_aa_range_m", audit["root_cause"])
+        for path, headers, rule in (
+            ("/api/schema", {"Host": "private-machine"}, "host"),
+            ("/api/schema", {"Origin": "http://outside.invalid"}, "origin"),
+            ("/api/schema", {"Sec-Fetch-Site": "cross-site"}, "sec_fetch_site"),
+            ("/%2e%2e/private.txt", {}, "path_traversal"),
+        ):
+            with self.subTest(rule=rule):
+                error, req = self.traced_request("GET", path, headers=headers, status=403)
+                self.assertEqual(error["request_id"], req)
+                self.assertEqual(error["error_category"], "security_guard")
+                entry = next(e for e in self.events_for(req) if e["event"] == "security_rejected")
+                self.assertEqual(entry["rule"], rule)
+                self.assertEqual(entry["stage"], "guard")
+                self.assertGreaterEqual(entry["duration_ms"], 0)
+                self.assertTrue(entry["root_cause"])
+        for method, path, status, category in (
+            ("HEAD", "/api/schema", 200, None),
+            ("GET", "/api/does-not-exist", 404, "not_found"),
+            ("INVALID", "/api/schema", 501, "client_error"),
+            ("GET", "/%XX", 400, "client_error"),
+        ):
+            with self.subTest(method=method, path=path):
+                body, req = self.traced_request(method, path, status=status)
+                if category:
+                    self.assertEqual(body["request_id"], req)
+                    self.assertEqual(body["error_category"], category)
+                self.assertEqual(self.events_for(req)[0]["status"], status)
+        with socket.create_connection(self.httpd.server_address, timeout=10) as connection:
+            connection.sendall(b"INVALID REQUEST LINE DO NOT LOG alice@example.com\r\n\r\n")
+            with connection.makefile("rb") as stream:
+                response = stream.read()
+        header, _, data = response.partition(b"\r\n\r\n")
+        error = json.loads(data)
+        self.assertIn(b"X-Request-Id: " + error["request_id"].encode(), header)
+        self.assertNotIn(b"alice@example.com", response)
+
+    def test_game_events_success_and_automatic_recovery(self):
+        game = {"game_dir": str(self.game_dir)}
+        deploy, req = self.traced_request("POST", "/api/game-dir/deploy", game | {"config": {}, "write_mod_config": True})
+        steps = [e for e in reversed(self.events_for(req)) if e["event"] == "game_deploy"]
+        self.assertEqual([e["stage"] for e in steps], ["validate", "backup", "commit"])
+        self.assertEqual(steps[1]["backup_id"], deploy["backup_id"])
+        self.assertEqual(steps[2]["written"], deploy["written"])
+        self.assertEqual(steps[2]["game_dir"], "<GAME_DIR>")
+        self.assertEqual(steps[2]["row_count"], 107)
+        self.assertTrue(steps[2]["write_mod_config"])
+        self.assertFalse(steps[2]["copy_proxy_dll"])
+        _, req = self.traced_request("POST", "/api/game-dir/load", game)
+        self.assertEqual(next(e for e in self.events_for(req) if e["event"] == "game_load")["row_count"], 107)
+        rolled, req = self.traced_request("POST", "/api/game-dir/rollback", game | {"backup_id": deploy["backup_id"]})
+        entry = next(e for e in self.events_for(req) if e["event"] == "game_rollback")
+        self.assertEqual(entry["removed"], rolled["removed"])
+        self.assertEqual(entry["backup_id"], deploy["backup_id"])
+        self.assertEqual(entry["stage"], "rollback")
+        original = engine._atomic_write
+
+        def fail_write(path, data):
+            if path == self.game_dir / engine.SPOT_FILE:
+                raise PermissionError(f"test write failure at {path}: password=raw-write-password")
+            return original(path, data)
+
+        with patch.object(engine, "_atomic_write", side_effect=fail_write):
+            error, req = self.traced_request("POST", "/api/game-dir/deploy", game | {"config": {}}, status=400)
+        self.assertEqual(error["error_category"], "io_error")
+        self.assertNotIn("raw-write-password", str(error))
+        self.assertFalse((self.game_dir / engine.PATCH_FILE).exists())
+        steps = [e for e in self.events_for(req) if e["event"] == "game_deploy"]
+        self.assertEqual(steps[0]["stage"], "commit")
+        self.assertEqual(steps[0]["error_category"], "io_error")
+        self.assertGreaterEqual(steps[0]["duration_ms"], 0)
+        self.assertIn("PermissionError", steps[0]["root_cause"])
+        self.assertIn("<GAME_DIR>", steps[0]["root_cause"])
+        self.assertIn(steps[0]["backup_id"], steps[0]["rollback_hint"])
+        self.assertEqual(steps[1]["stage"], "rollback")
+        self.assertEqual(steps[1]["restored"], [engine.PATCH_FILE])
+        fixture_logs(self.game_dir)
+        _, req = self.traced_request("POST", "/api/game-dir/inspect", game)
+        inspect = next(e for e in self.events_for(req) if e["event"] == "game_inspect")
+        self.assertEqual(inspect["patch_log"]["pid"], 42)
+        self.assertEqual(inspect["patch_log"]["build"], 3)
+        self.assertEqual(inspect["patch_log"]["reverted_count"], 1)
+        self.assertEqual(inspect["patch_log"]["watchdog"]["applied"], 96)
+        self.assertTrue(inspect["files"][engine.LOG_FILE])
+
+    def test_runtime_verifier_and_unexpected_exception_details(self):
+        game = {"game_dir": str(self.game_dir)}
+        fixture_logs(self.game_dir)
+        _, req = self.traced_request("POST", "/api/logs/verify", game)
+        entry = next(e for e in self.events_for(req) if e["event"] == "runtime_log_verify")
+        self.assertEqual(entry["pid"], 42)
+        self.assertEqual(entry["active_minutes"], 1.0)
+        self.assertEqual(entry["exit_code"], 0)
+        with patch.object(engine.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 7, "", "irrelevant output\nCookie: session=private-verifier\n")):
+            error, req = self.traced_request("POST", "/api/logs/verify", game, status=400)
+        self.assertEqual(error["error_category"], "subprocess_error")
+        entry = next(e for e in self.events_for(req) if e["event"] == "runtime_log_verify")
+        self.assertEqual(entry["exit_code"], 7)
+        self.assertEqual(entry["stage"], "verify_subprocess")
+        self.assertIn("exited 7", entry["root_cause"])
+        self.assertEqual(entry["stderr"], "<REDACTED>")
+
+        def unexpected():
+            try:
+                raise ValueError(r"C:\Users\secret_alice\Games\BF1")
+            except ValueError as cause:
+                raise RuntimeError("unexpected verifier fault for alice@example.com") from cause
+
+        with patch.object(engine, "get_schema", side_effect=unexpected):
+            error, req = self.traced_request("GET", "/api/schema", status=500)
+        self.assertEqual(error["error"], "internal server error")
+        self.assertEqual(error["request_id"], req)
+        self.assertEqual(error["error_category"], "internal_error")
+        event = self.events_for(req)[0]
+        self.assertIn("RuntimeError: unexpected verifier fault for <EMAIL>", event["root_cause"])
+        self.assertIn("ValueError:", event["root_cause"])
+        self.assertTrue(any(frame["file"] == "gui/server.py" for frame in event["traceback"]))
+        self.assertTrue(all(set(frame) == {"file", "line", "function"} for frame in event["traceback"]))
+
+    def test_diagnostics_filters_export_and_client_privacy(self):
+        _, related = self.traced_request("GET", "/api/schema")
+        # Keep separate fields to also exercise recursive sanitization and header boundaries.
+        message = (
+            r"Privacy sample C:\Users\secret_alice\Games\BF1 \\MY-PC-NAME\Share\bf1 "
+            "/home/secret_bob/bf1 alice@example.com Bearer sk-secret1234567890 api_key=my_secret_value"
+        )
+        error, req = self.traced_request("POST", "/api/logs/client-error", {
+            "message": message, "kind": "unhandledrejection", "source": "http://127.0.0.1/error.js?token=source-secret",
+            "line": 9, "col": 12, "stack": "Cookie: session=topsecret\n at error.js:9", "tab": "diagnostics",
+            "action": "verify", "request_id": related, "Authorization": "private-header",
+        }, headers={"Cookie": "session=real-cookie-value", "X-Api-Key": "real-api-header"})
+        self.assertTrue(error["logged"])
+        self.assertEqual(error["request_id"], req)
+        response = self.request("GET", f"/api/app-logs?level=error&q=privacy%20sample&request_id={req}&limit=1")
+        self.assertEqual(response["log_dir_name"], "bf1bot_logs")
+        self.assertEqual({f["name"] for f in response["files"]}, {diagnostics.TEXT_FILE, diagnostics.EVENT_FILE})
+        entry, = response["events"]
+        self.assertEqual(entry["event_id"], error["event_id"])
+        self.assertEqual(entry["related_request_id"], related)
+        self.assertEqual(entry["stage"], "client_error")
+        self.assertEqual(entry["error_category"], "client_error")
+        self.assertGreaterEqual(entry["duration_ms"], 0)
+        self.assertIn("Privacy sample", entry["root_cause"])
+        self.assertEqual(entry["source"], "http://127.0.0.1/error.js")
+        self.assertEqual(entry["line"], 9)
+        self.assertFalse(self.request("GET", f"/api/app-logs?level=INFO&request_id={req}&q=privacy")["events"])
+        self.assertEqual(self.request("GET", "/api/app-logs?component=client&event=client_error"
+                                            "&error_category=client_error&limit=1")["events"], [entry])
+        self.request("GET", "/api/app-logs?limit=900")
+        self.request("GET", "/api/app-logs?limit=0", status=400)
+        self.request("POST", "/api/logs/client-error", {"message": "A" * server.CLIENT_MAX_JSON}, status=413)
+        self.request("POST", "/api/logs/client-error", {"message": "bad", "line": {}}, status=400)
+        self.request("POST", "/api/app-logs/clear", {}, status=404)
+        report = self.request("GET", "/api/app-logs/export")
+        self.assertEqual(report["session_id"], response["session_id"])
+        self.assertTrue(report["filename"].endswith(".txt"))
+        self.assertGreaterEqual(report["summary"]["ERROR"], 1)
+        self.assertIn(error["event_id"], report["text"])
+        outputs = [
+            json.dumps(self.request("GET", "/api/app-logs"), ensure_ascii=False),
+            json.dumps(report, ensure_ascii=False),
+            (self.log_dir / diagnostics.TEXT_FILE).read_text(encoding="utf-8"),
+            (self.log_dir / diagnostics.EVENT_FILE).read_text(encoding="utf-8"),
+        ]
+        for output in outputs:
+            for secret in ("secret_alice", "secret_bob", "MY-PC-NAME", "alice@example.com", "sk-secret1234567890",
+                           "my_secret_value", "topsecret", "source-secret", "private-header", "real-cookie-value",
+                           "real-api-header"):
+                self.assertNotIn(secret, output)
+
+    def test_query_default_and_maximum_limit_keep_unfiltered_counts(self):
+        query = self.request("GET", "/api/app-logs")
+        template = query["events"][0]
+        with (self.log_dir / diagnostics.EVENT_FILE).open("a", encoding="utf-8") as handle:
+            for index in range(520):
+                event = template | {"event": "limit_test", "message": f"entry {index}",
+                                    "event_id": f"evt_{index:012x}", "index": index}
+                handle.write(json.dumps(event) + "\n")
+        result = self.request("GET", "/api/app-logs?event=limit_test")
+        self.assertEqual([e["index"] for e in result["events"]], list(range(519, 419, -1)))
+        capped = self.request("GET", "/api/app-logs?event=limit_test&limit=900")
+        self.assertEqual([e["index"] for e in capped["events"]], list(range(519, 19, -1)))
+        self.assertGreaterEqual(capped["counts"]["total"], 520)
+        report = self.request("GET", "/api/app-logs/export")
+        self.assertEqual(report["summary"]["included"], 500)
+
+    def test_repository_save_and_preset_events(self):
+        with patch.object(engine, "PATCHES", self.game_dir):
+            saved, req = self.traced_request("POST", "/api/save-repo", {"config": {}})
+        operation = next(e for e in self.events_for(req) if e["event"] == "repo_save")
+        self.assertEqual(operation["stage"], "commit")
+        self.assertEqual(operation["saved"], saved["saved"])
+        self.assertEqual(operation["row_count"], 107)
+        preset, req = self.traced_request("POST", "/api/presets",
+                                          {"name": "Private Display Name", "config": {}}, status=201)
+        created = next(e for e in self.events_for(req) if e["event"] == "preset_save")
+        self.assertNotIn("private-display-name", created["preset_id"])
+        with patch.object(engine, "_atomic_write", side_effect=PermissionError(
+                rf"C:\Presets\{preset['id']}.json")):
+            fault, fault_req = self.traced_request("POST", "/api/presets",
+                                                  {"name": "Private Display Name", "config": {}}, status=400)
+        self.assertNotIn("private-display-name", str(fault))
+        self.assertNotIn("private-display-name", str(self.events_for(fault_req)))
+        _, req = self.traced_request("DELETE", f"/api/presets/{preset['id']}")
+        deleted = next(e for e in self.events_for(req) if e["event"] == "preset_delete")
+        self.assertEqual(deleted["preset_id"], created["preset_id"])
+        error, req = self.traced_request("DELETE", "/api/presets/v34_default", status=400)
+        self.assertEqual(error["error_category"], "security_guard")
+        guarded = next(e for e in self.events_for(req) if e["event"] == "preset_delete")
+        self.assertTrue(guarded["builtin"])
+        self.assertEqual(guarded["preset_id"], "v34_default")
+        self.assertEqual(guarded["stage"], "validate")
+        self.assertIn("only user preset IDs", guarded["root_cause"])
+
+    def test_log_storage_failure_does_not_break_server(self):
+        blocked = self.game_dir / "blocked"
+        write_text(blocked, "logging target is a file")
+        with server.create_server(0, static_root=self.static, state_path=self.state_path, log_dir=blocked) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            try:
+                with patch.object(self, "httpd", httpd):
+                    self.assertEqual(self.request("GET", "/api/schema")["version"], "v3.4")
+                    self.assertFalse(self.request("GET", "/api/app-logs")["events"])
+                    self.assertFalse(self.request("POST", "/api/logs/client-error", {"message": "test"})["logged"])
+            finally:
+                httpd.shutdown()
 
 
 if __name__ == "__main__":

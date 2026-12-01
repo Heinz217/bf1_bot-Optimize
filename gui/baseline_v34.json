@@ -1,6 +1,6 @@
 {
-  "version": "v3.3",
-  "area": "all_v3_2",
+  "version": "v3.4",
+  "area": "all_v3_4",
   "modules": {
     "grenades": 8,
     "support": 9,
@@ -11,11 +11,12 @@
     "dynamic_deploy": 10,
     "fixed_weapons": 11,
     "frontline_fix": 9,
-    "stuck_recovery": 9
+    "stuck_recovery": 9,
+    "vault_optimization": 10
   },
   "text_layout": {
     "0": [
-      "# BF1BOT v0.3 / v3.2 / 97 entries: RVA | EXPECT | BYTES | WHY",
+      "# BF1BOT v0.3 / v3.4 / 107 entries: RVA | EXPECT | BYTES | WHY",
       "",
       "# ---- v2 基础 (32) ----"
     ],
@@ -48,6 +49,10 @@
     "88": [
       "",
       "# ---- 卡死脱困/绕障 (9) ----"
+    ],
+    "97": [
+      "",
+      "# [模块] 翻越阈值优化"
     ]
   },
   "patches": [
@@ -729,6 +734,76 @@
       "bytes": "DA 0F C9 3F DA 0F C9 BF E4 CB 16 40 E4 CB 16 C0 DB 0F 49 3F DB 0F 49 BF DB 0F 49 40 00 00 00 00 66 66 26 3F 00 00 80 3E 66 66 E6 3F",
       "why": "Aligned recovery angle table and isolated floats",
       "module": "stuck_recovery"
+    },
+    {
+      "rva": "0xF4D0C",
+      "expect": "F3 0F 10 0D 60 E6 17 00",
+      "bytes": "F3 0F 10 0D 70 31 13 00",
+      "why": "Set low-motion sample to under 0.020m horizontal step",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0xF4D2E",
+      "expect": "0F 2F 05 57 E6 17 00",
+      "bytes": "0F 2F 05 4F 31 13 00",
+      "why": "Reset low-motion timer once horizontal motion resumes",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0xF4D35",
+      "expect": "76 0A",
+      "bytes": "72 0A",
+      "why": "Also reset the low-motion timer exactly at the 0.020m threshold",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0xF5165",
+      "expect": "B9 1B 00 00 00",
+      "bytes": "B9 27 00 00 00",
+      "why": "Successful native vault cooldown 27 to 39 ticks; keep failed-attempt throttles",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0xF5A49",
+      "expect": "F3 0F 58 3D 6F 36 13 00",
+      "bytes": "E9 D2 23 13 00 90 90 90",
+      "why": "After 0.33s of low motion on a forward route, probe 0.42m above feet; keep stock probe and native checks otherwise",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0xF5AFD",
+      "expect": "48 83 C1 0C",
+      "bytes": "48 83 C1 08",
+      "why": "Probe retry skew 12–17 to 8–13 ticks; retain four native requests per tick",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0x14777E",
+      "expect": "0F 2F 0D 1F 19 0E 00",
+      "bytes": "0F 2F 0D 03 07 0E 00",
+      "why": "Native candidate lower height 0.35m to 0.28m",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0x14778B",
+      "expect": "F3 0F 10 05 79 19 0E 00",
+      "bytes": "F3 0F 10 05 F9 06 0E 00",
+      "why": "Native candidate upper height 3.05m to 2.85m",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0x227E20",
+      "expect": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "bytes": "40 84 FF 75 4A F3 0F 10 8B 8C 00 00 00 0F 2F 0D 48 00 00 00 72 39 F3 41 0F 10 0E 0F 2F 0D 46 12 00 00 72 2B 49 69 C5 A8 15 00 00 48 8D 0D C6 81 10 00 83 3C 01 00 7D 0A 80 BC 01 30 15 00 00 00 74 0D F3 0F 58 3D 16 00 00 00 E9 E2 DB EC FF F3 0F 58 3D 49 12 00 00 E9 D5 DB EC FF",
+      "why": "Leaf vault probe selector; no stack adjustment or calls",
+      "module": "vault_optimization"
+    },
+    {
+      "rva": "0x227E7C",
+      "expect": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "bytes": "C3 F5 A8 3E 3D 0A D7 3E 0A D7 A3 3C 29 5C 8F 3E 66 66 36 40",
+      "why": "Private vault thresholds; do not edit shared floats",
+      "module": "vault_optimization"
     }
   ]
 }
