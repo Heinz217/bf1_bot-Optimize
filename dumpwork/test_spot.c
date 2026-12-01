@@ -1,5 +1,5 @@
 /* Host-only synthetic run, never loaded by the game. */
-#include "../../proxy/proxy.c"
+#include "../proxy/proxy.c"
 #include <assert.h>
 
 static unsigned char context[0x80], manager[0x300], actors[3][0x1d80];

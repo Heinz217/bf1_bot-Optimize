@@ -7,7 +7,7 @@
 - **新增特性**：友军人机在自身视线内自动触发**服务端原生 ActiveSpot**，由游戏原生组件渲染 3D 红标与小地图红点；
   距离上限：步兵 175 m、载具 425 m、占用中防空炮 500 m；每 bot 6 s、同目标 7.5 s；AA 独立名额。
 - **新增配置**：patches/bf1bot_spot.ini（[bf1bot] enable_auto_spot=1）。无该文件或值不为 1 时自动标记关闭，97 条补丁照常生效。
-- **代理实现**：v3.3 先在 3 处游戏 CALL（EXE 0x0B9C01 / 0x058DAC / 0x058E43）核验完整 EXPECT，任一不符则不安装任何一条；
+- **代理实现**：v3.3 先在 3 处模组 CALL（`bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）核验完整 EXPECT，任一不符则不安装任何一条；
   安装 3 条独立 RX 中继（RIP 间接 JMP，不动 RSP/寄存器、不占用模组 .text 尾区），并纳入 watchdog（intact=3）。
 - **新增文件**：tools/verify_spot_ida.py、dumpwork/test_spot.c、docs/逆向与验证-v3.3.md、docs/IDA-staged.txt、docs/IDA-stock.txt。
 - **验证**：MSYS2 UCRT64 gcc 16.2.0 编译通过（52,961 B）；apply_patches 97/0；IDA 3 处 CALL 与 relay 逐项反汇编通过；

@@ -51,7 +51,7 @@
       enable_auto_spot=1
 
   没有该文件、或值不为 1 → 自动标记关闭（97 条补丁仍全部生效）。
-- **实现**：3 条可选 CALL（游戏 EXE 0x0B9C01 / 0x058DAC / 0x058E43）的 EXPECT 任一不符就**不装任何一条**；中继只做 RIP 间接 JMP。
+- **实现**：3 条可选 CALL（模组 `bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的 EXPECT 任一不符就**不装任何一条**；中继只做 RIP 间接 JMP。
 
 **验证状态**
 
@@ -174,7 +174,7 @@ tools/apply_patches.py（开发者用）需要本地自行准备两份**不入�
 ## 7. 本地路径与隐私说明
 
 - 文档中出现的 <BF1_GAME_DIR>、<WORKDIR>、<REPO_DIR>、<USER> 均为**占位符**，请替换为你自己的实际路径。
-- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir；build.py / verify_ida.py / test_paths.py 均以仓库根目录为基准并支持命令行参数与对应环境变量覆盖。
+- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir；build.py / verify_ida.py / verify_spot_ida.py / test_paths.py 均以仓库根目录为基准并支持命令行参数与对应环境变量覆盖。
 - 仓库内**不含**任何账号、密钥、Cookie 或 API Key；提交前可用
   git grep -nIE "api[_-]?key|secret|token|password|@qq|C:\\Users" 自查。
 
