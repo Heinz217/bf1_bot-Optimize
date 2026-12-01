@@ -3,7 +3,7 @@
 const MODULE_GROUPS = {
   weapons: ["mortar_nerf", "grenades", "fixed_weapons", "aircraft_anti_aa"],
   support_vehicles: ["support", "vehicle_crew", "autoboard"],
-  tactics: ["dynamic_deploy", "frontline_fix", "stuck_recovery"],
+  tactics: ["dynamic_deploy", "frontline_fix", "stuck_recovery", "vault_optimization"],
 };
 
 const MODULE_META = {
@@ -47,6 +47,10 @@ const MODULE_META = {
     subtitle: "加速低障碍/铁丝网卡死判定、缩短重寻路等待并优先侧向绕行。",
     badge: "绕障脱困",
   },
+  vault_optimization: {
+    subtitle: "v3.4：常规前进低位移时动态压低探测线并优化翻越高度窗口与冷却，减少矮墙/沙袋前犹豫。",
+    badge: "翻越优化",
+  },
 };
 
 const PARAM_LABELS = {
@@ -85,6 +89,13 @@ const PARAM_LABELS = {
   obstruction_retry_ticks: "障碍后重算延迟",
   vault_fail_repath_ticks: "翻越失败重寻路延迟",
   prefer_lateral_detour: "优先 ±90° / ±135° 侧向绕行",
+  low_motion_trigger_seconds: "低位移触发低探测时长",
+  low_probe_height_m: "动态低探测线高度",
+  low_motion_step_m: "低位移采样阈值",
+  candidate_min_height_m: "候选障碍高度下限",
+  candidate_max_height_m: "候选障碍高度上限",
+  success_cooldown_ticks: "成功翻越冷却",
+  probe_retry_ticks: "探测重试冷却基数",
   enable_auto_spot: "启用原生主动标记（ActiveSpot）",
   spot_infantry_range_m: "步兵标记距离上限",
   spot_vehicle_range_m: "载具标记距离上限",
@@ -120,6 +131,7 @@ const CAVE_COLORS = {
   aircraft_anti_aa: "#49b3b8",
   frontline_fix: "#d6c04f",
   stuck_recovery: "#c96ea8",
+  vault_optimization: "#5ec492",
 };
 
 const app = {
@@ -131,9 +143,11 @@ const app = {
   proxyStatus: null,
   gameDir: "",
   inspectData: null,
+  appLogs: null,
   activeTab: "weapons",
   activePreviewFile: "bf1bot_patches.txt",
   previewTimer: null,
+  reportingClientError: false,
 };
 
 function deepClone(obj) {
@@ -192,7 +206,9 @@ function fmtValueHint(key, val, spec) {
 
 function floatStep(spec) {
   const span = (spec.max ?? 1) - (spec.min ?? 0);
-  if (span <= 2) return 0.05;
+  if (span <= 0.2) return 0.005;
+  if (span <= 1.2) return 0.01;
+  if (span <= 3) return 0.05;
   if (span <= 15) return 0.5;
   if (span <= 100) return 1;
   return 25;
@@ -205,12 +221,36 @@ async function api(method, url, body = undefined) {
     opts.body = JSON.stringify(body);
   }
   const resp = await fetch(url, opts);
+  const reqId = resp.headers.get("X-Request-Id") || "";
   const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
   if (!resp.ok) {
-    const msg = data.error || (data.errors && data.errors.join("; ")) || `请求失败 (${resp.status})`;
-    throw new Error(msg);
+    const trace = data.request_id || reqId;
+    const baseMsg = data.error || (data.errors && data.errors.join("; ")) || `请求失败 (${resp.status})`;
+    const err = new Error(trace ? `${baseMsg} [追踪号 ${trace}]` : baseMsg);
+    err.requestId = trace;
+    err.errorCategory = data.error_category || "";
+    throw err;
   }
   return data;
+}
+
+async function reportClientError(payload) {
+  if (app.reportingClientError) return;
+  app.reportingClientError = true;
+  try {
+    await fetch("/api/logs/client-error", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tab: app.activeTab,
+        ...payload,
+      }),
+    });
+  } catch (_) {
+    // Ignore secondary reporting errors.
+  } finally {
+    app.reportingClientError = false;
+  }
 }
 
 function toast(message, kind = "ok") {
@@ -250,6 +290,9 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${tabId}`);
   });
+  if (tabId === "applogs") {
+    refreshAppLogs().catch(() => {});
+  }
 }
 
 function schedulePreview() {
@@ -997,7 +1040,7 @@ function renderCaveAndDiff() {
     ];
     diffDetail.innerHTML = chips.length
       ? chips.join("")
-      : `<span class="muted">当前补丁表与 v3.3 97 条标准基线逐字节一致。</span>`;
+      : `<span class="muted">当前补丁表与 ${escapeHtml(app.schema.version)} ${app.schema.baseline_rows} 条标准基线逐字节一致。</span>`;
   }
 }
 
@@ -1143,6 +1186,13 @@ function renderLogVerification(res) {
       sub: mv.stall_median_seconds != null ? `中位 ${mv.stall_median_seconds.toFixed(2)} s` : "无卡死记录",
     },
     {
+      label: "v3.4 翻越接受 / 绕路",
+      value: mv.vault ? `${mv.vault.accepted ?? 0} / ${mv.vault.detours ?? 0}` : "—",
+      sub: mv.vault
+        ? `${mv.vault.vault_ratio != null ? `翻越占 ${(mv.vault.vault_ratio * 100).toFixed(1)}% · ` : ""}${mv.vault.candidate_to_accept?.median_seconds != null ? `候选→接受中位 ${(mv.vault.candidate_to_accept.median_seconds * 1000).toFixed(0)} ms` : `候选 ${mv.vault.candidates ?? 0}`}`
+        : "无翻越统计",
+    },
+    {
       label: "原生标记（spot_stats）",
       value: ss ? `${ss.total}` : "—",
       sub: ss ? `步${ss.infantry} / 车${ss.vehicle} / AA${ss.aa}` : "同 PID 未见标记统计",
@@ -1167,6 +1217,110 @@ function renderAllControls() {
   renderWeaponExtensions();
   renderSpotAndModTab();
   renderNavBadges();
+}
+
+/* ---------- App Diagnostics Log Viewer ---------- */
+async function refreshAppLogs() {
+  const params = new URLSearchParams();
+  const level = document.getElementById("logFilterLevel")?.value || "ALL";
+  const category = document.getElementById("logFilterCategory")?.value || "";
+  const reqId = (document.getElementById("logFilterReqId")?.value || "").trim();
+  const q = (document.getElementById("logFilterQuery")?.value || "").trim();
+  params.set("level", level);
+  params.set("limit", "150");
+  if (category) params.set("error_category", category);
+  if (reqId) params.set("request_id", reqId);
+  if (q) params.set("q", q);
+
+  try {
+    const data = await api("GET", `/api/app-logs?${params.toString()}`);
+    app.appLogs = data;
+    renderAppLogs();
+  } catch (err) {
+    toast(err.message, "danger");
+  }
+}
+
+function renderAppLogs() {
+  const d = app.appLogs;
+  if (!d) return;
+  const counts = d.counts || {};
+  const errCount = counts.ERROR || 0;
+  const warnCount = counts.WARNING || 0;
+  const badge = document.getElementById("navBadgeLogs");
+  if (badge) {
+    badge.textContent = errCount > 0 ? `${errCount} 错` : warnCount > 0 ? `${warnCount} 警` : `${counts.total || 0} 条`;
+  }
+
+  document.getElementById("appLogSessionMeta").textContent =
+    `日志目录：${d.log_dir_name}/ · 当前会话：${d.session_id} · 共记录 ${counts.total || 0} 条事件`;
+
+  document.getElementById("appLogCountPills").innerHTML = `
+    <span class="pill pill-mono">总计 ${counts.total || 0}</span>
+    <span class="pill pill-ok pill-mono">INFO ${counts.INFO || 0}</span>
+    <span class="pill ${warnCount ? "pill-warn" : "pill-neutral"} pill-mono">WARN ${warnCount}</span>
+    <span class="pill ${errCount ? "pill-danger" : "pill-neutral"} pill-mono">ERR ${errCount}</span>
+  `;
+
+  const filesEl = document.getElementById("appLogFilesGrid");
+  if (!d.files || !d.files.length) {
+    filesEl.innerHTML = `<div class="empty-state">尚未产生持久化日志文件。</div>`;
+  } else {
+    filesEl.innerHTML = d.files
+      .map(
+        (f) => `
+        <div class="file-status-item exists">
+          <span class="file-status-name">${escapeHtml(f.name)}</span>
+          <span class="file-status-meta">${fmtBytes(f.size)}</span>
+        </div>`
+      )
+      .join("");
+  }
+
+  const listEl = document.getElementById("appLogEventsList");
+  if (!d.events || !d.events.length) {
+    listEl.innerHTML = `<div class="empty-state">当前筛选条件下无匹配日志事件。</div>`;
+    return;
+  }
+
+  const envelopeKeys = new Set(["timestamp", "level", "session_id", "request_id", "event_id", "component", "event", "message"]);
+  listEl.innerHTML = "";
+  for (const ev of d.events) {
+    const item = document.createElement("div");
+    item.className = `app-log-item lvl-${ev.level}`;
+    const lvlPill = ev.level === "ERROR" ? "pill-danger" : ev.level === "WARNING" ? "pill-warn" : ev.level === "INFO" ? "pill-ok" : "pill-info";
+    const metaParts = [];
+    if (ev.stage) metaParts.push(`阶段: <code>${escapeHtml(ev.stage)}</code>`);
+    if (ev.error_category) metaParts.push(`根因分类: <code>${escapeHtml(ev.error_category)}</code>`);
+    if (ev.duration_ms != null) metaParts.push(`耗时: <code>${ev.duration_ms} ms</code>`);
+    if (ev.root_cause) metaParts.push(`根因: <strong>${escapeHtml(ev.root_cause)}</strong>`);
+
+    const extras = {};
+    for (const [k, v] of Object.entries(ev)) {
+      if (!envelopeKeys.has(k)) extras[k] = v;
+    }
+    const hasExtras = Object.keys(extras).length > 0;
+
+    item.innerHTML = `
+      <div class="app-log-row">
+        <span class="app-log-time">${escapeHtml(ev.timestamp.replace("T", " ").replace("Z", " UTC"))}</span>
+        <span class="pill ${lvlPill} pill-mono">${escapeHtml(ev.level)}</span>
+        <span class="app-log-event">${escapeHtml(ev.component)}.${escapeHtml(ev.event)}</span>
+        <span class="app-log-msg">${escapeHtml(ev.message)}</span>
+        ${ev.request_id ? `<button type="button" class="req-chip" title="点击按此 request_id 追踪整条请求链路">${escapeHtml(ev.request_id)}</button>` : ""}
+      </div>
+      ${metaParts.length ? `<div class="app-log-meta">${metaParts.join(" · ")}</div>` : ""}
+      ${hasExtras ? `<details class="app-log-details"><summary>展开结构化诊断详情</summary><pre class="app-log-json">${escapeHtml(JSON.stringify(extras, null, 2))}</pre></details>` : ""}
+    `;
+    const reqBtn = item.querySelector(".req-chip");
+    if (reqBtn) {
+      reqBtn.addEventListener("click", () => {
+        document.getElementById("logFilterReqId").value = ev.request_id;
+        refreshAppLogs();
+      });
+    }
+    listEl.appendChild(item);
+  }
 }
 
 /* ---------- Actions & API Flows ---------- */
@@ -1241,7 +1395,7 @@ function bindEvents() {
     app.config = deepClone(app.schema.default_config);
     renderAllControls();
     schedulePreview();
-    toast("已恢复 v3.3 默认配置");
+    toast(`已恢复 ${app.schema.version} 默认配置`);
   });
   document.getElementById("btnSaveRepo").addEventListener("click", saveToRepo);
   document.getElementById("btnSaveRepoSecondary").addEventListener("click", saveToRepo);
@@ -1368,6 +1522,65 @@ function bindEvents() {
       toast(err.message, "danger");
     }
   });
+
+  // App diagnostics logs panel
+  document.getElementById("btnRefreshAppLogs").addEventListener("click", refreshAppLogs);
+  document.getElementById("btnApplyLogFilter").addEventListener("click", refreshAppLogs);
+  document.getElementById("btnClearLogFilter").addEventListener("click", () => {
+    document.getElementById("logFilterLevel").value = "ALL";
+    document.getElementById("logFilterCategory").value = "";
+    document.getElementById("logFilterReqId").value = "";
+    document.getElementById("logFilterQuery").value = "";
+    refreshAppLogs();
+  });
+  document.getElementById("logFilterLevel").addEventListener("change", refreshAppLogs);
+  document.getElementById("logFilterCategory").addEventListener("change", refreshAppLogs);
+  document.getElementById("btnCopyDiagReport").addEventListener("click", async () => {
+    try {
+      const rep = await api("GET", "/api/app-logs/export");
+      await navigator.clipboard.writeText(rep.text || "");
+      toast(`已复制脱敏诊断报告（含 ${rep.summary?.included ?? 0} 条事件）`);
+    } catch (err) {
+      toast(err.message, "danger");
+    }
+  });
+  document.getElementById("btnDownloadDiagReport").addEventListener("click", async () => {
+    try {
+      const rep = await api("GET", "/api/app-logs/export");
+      const blob = new Blob([rep.text || ""], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = rep.filename || "bf1bot_gui_diagnostics.txt";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast(`已下载脱敏诊断报告 ${a.download}`);
+    } catch (err) {
+      toast(err.message, "danger");
+    }
+  });
+
+  // Capture uncaught client errors into bf1bot_logs/
+  window.addEventListener("error", (ev) => {
+    reportClientError({
+      kind: "window_error",
+      message: ev.message || "Uncaught script error",
+      source: ev.filename || "",
+      line: ev.lineno || 0,
+      col: ev.colno || 0,
+      stack: ev.error?.stack ? String(ev.error.stack).slice(0, 2000) : "",
+    });
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    reportClientError({
+      kind: "unhandled_rejection",
+      message: reason instanceof Error ? reason.message : String(reason || "Unhandled promise rejection"),
+      stack: reason instanceof Error && reason.stack ? String(reason.stack).slice(0, 2000) : "",
+    });
+  });
 }
 
 async function init() {
@@ -1401,6 +1614,7 @@ async function init() {
     renderPresets();
     renderAllControls();
     await runPreview();
+    refreshAppLogs().catch(() => {});
 
     if (state.game_dir) {
       inspectGameDir(state.game_dir).catch(() => {});

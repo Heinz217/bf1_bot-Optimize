@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>BF1BOT AI 战术配置台 · v3.3</title>
+  <title>BF1BOT AI 战术配置台 · v3.4</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5' stroke='%23ebb656' stroke-width='2' fill='%2311161c'/%3E%3Ccircle cx='14' cy='14' r='4.5' stroke='%23ebb656' stroke-width='1.8' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -23,7 +24,7 @@
         </div>
         <div class="brand-text">
           <div class="brand-title">BF1BOT AI 战术配置台</div>
-          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.3 补丁引擎与原生标记控制台</div>
+          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.4（107 条热补丁 + 原生标记）</div>
         </div>
       </div>
 
@@ -31,13 +32,13 @@
         <label class="sr-only" for="quickPresetSelect">快速预设</label>
         <select id="quickPresetSelect" class="select-compact" title="选择预设配置"></select>
         <button id="btnApplyPreset" class="btn btn-ghost btn-sm" type="button">套用预设</button>
-        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.3 默认 97 条与标准标记参数">恢复默认</button>
+        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.4 默认 107 条与标准标记参数">恢复默认</button>
       </div>
 
       <div class="topbar-actions">
         <div class="status-cluster">
           <span class="pill pill-neutral" id="pillValidation">校验中…</span>
-          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 97 条</span>
+          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 107 条</span>
           <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
         </div>
         <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到仓库</button>
@@ -90,10 +91,10 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>前线部署与脱困</strong>
-              <small>动态部署 · 推进 · 绕障</small>
+              <strong>前线部署与翻越脱困</strong>
+              <small>动态部署 · 推进 · 绕障 · 翻越</small>
             </span>
-            <span class="nav-badge" id="navBadgeTactics">3/3</span>
+            <span class="nav-badge" id="navBadgeTactics">4/4</span>
           </button>
 
           <button class="nav-item" data-tab="spot_mod" type="button">
@@ -137,6 +138,20 @@
               <strong>游戏部署与日志验收</strong>
               <small>自动备份 · 回滚 · 遥测分析</small>
             </span>
+          </button>
+
+          <button class="nav-item" data-tab="applogs" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M4 4h12v12H4z"/>
+                <path d="M7 8h6M7 11h6M7 14h3.5"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>运行诊断日志</strong>
+              <small>bf1bot_logs · 追踪号 · 脱敏</small>
+            </span>
+            <span class="nav-badge" id="navBadgeLogs">0 错</span>
           </button>
         </nav>
 
@@ -205,8 +220,8 @@
         <section class="tab-panel" id="tab-tactics">
           <div class="panel-header">
             <div>
-              <h1>行动模式前线推进与卡死脱困</h1>
-              <p>调节行动模式据点分散部署权重、进攻小队过时目标清理以及低障碍卡死检测与侧向绕行灵敏度。</p>
+              <h1>行动模式前线推进、卡死脱困与低障碍翻越</h1>
+              <p>调节行动模式据点分散部署权重、进攻小队过时目标清理、卡死检测与侧向绕行灵敏度，以及 v3.4 低障碍翻越探测线与高度窗口。</p>
             </div>
           </div>
           <div class="card-grid" id="tacticsGrid"></div>
@@ -373,6 +388,65 @@
                 <summary>查看完整文本验收报告</summary>
                 <pre class="code-preview" id="logRawReport"></pre>
               </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 7: App Diagnostics Logs (bf1bot_logs) -->
+        <section class="tab-panel" id="tab-applogs">
+          <div class="panel-header">
+            <div>
+              <h1>运行诊断与全链路追溯日志（<code>bf1bot_logs/</code>）</h1>
+              <p>记录每次校验、编译、保存、部署、回滚与前后端异常，通过 <code>session_id</code> / <code>request_id</code> 定位问题根因；已自动脱敏，不收集用户名、邮箱、凭据与绝对隐私路径。</p>
+            </div>
+            <div class="panel-header-tools">
+              <button id="btnRefreshAppLogs" class="btn btn-secondary btn-sm" type="button">刷新日志</button>
+              <button id="btnCopyDiagReport" class="btn btn-ghost btn-sm" type="button">复制脱敏报告</button>
+              <button id="btnDownloadDiagReport" class="btn btn-primary btn-sm" type="button">下载诊断报告</button>
+            </div>
+          </div>
+
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>日志存储与会话概览</h3>
+                <p class="muted" id="appLogSessionMeta">加载中…</p>
+              </div>
+              <div class="diff-pills" id="appLogCountPills"></div>
+            </div>
+            <div class="file-status-grid" id="appLogFilesGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>事件追踪流水（按时间倒序）</h3>
+              <span class="pill pill-info">自动隐私脱敏</span>
+            </div>
+            <div class="log-filter-bar">
+              <select id="logFilterLevel" title="按日志级别筛选">
+                <option value="ALL">全部级别</option>
+                <option value="ERROR">仅 ERROR</option>
+                <option value="WARNING">仅 WARNING</option>
+                <option value="INFO">仅 INFO</option>
+                <option value="DEBUG">仅 DEBUG</option>
+              </select>
+              <select id="logFilterCategory" title="按根因分类筛选">
+                <option value="">全部根因分类</option>
+                <option value="validation_error">validation_error · 参数校验</option>
+                <option value="config_parse_error">config_parse_error · 配置解析</option>
+                <option value="io_error">io_error · 文件读写</option>
+                <option value="security_guard">security_guard · 安全拦截</option>
+                <option value="subprocess_error">subprocess_error · 子进程失败</option>
+                <option value="client_error">client_error · 前端异常</option>
+                <option value="internal_error">internal_error · 内部错误</option>
+              </select>
+              <input id="logFilterReqId" type="text" placeholder="按 request_id 精确过滤（如 req_...）">
+              <input id="logFilterQuery" type="text" placeholder="关键词检索（事件 / 消息 / 阶段 / 根因）">
+              <button id="btnApplyLogFilter" class="btn btn-secondary btn-sm" type="button">筛选</button>
+              <button id="btnClearLogFilter" class="btn btn-ghost btn-sm" type="button">重置</button>
+            </div>
+            <div id="appLogEventsList" class="app-log-list">
+              <div class="empty-state">加载运行日志中…</div>
             </div>
           </div>
         </section>

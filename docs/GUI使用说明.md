@@ -44,10 +44,11 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 - **载具席位补充 (`vehicle_crew`)**：本地人类司机载具补位开关、最大扫描席位数（`2–8`）。
 - **存活人机自动上车 (`autoboard`)**：水平距离上限、高度差上限、队伍载具人数阈值。
 
-### 2.3 前线部署与脱困
+### 2.3 前线部署、卡死脱困与低障碍翻越
 - **动态部署 (`dynamic_deploy`)**：行动模式近优据点轮询比例、局部拥挤惩罚权重与上限。
 - **前线推进修正 (`frontline_fix`)**：9 条补丁作为原子块整体开关，避免半开关跳入未初始化尾区。
 - **卡死脱困 (`stuck_recovery`)**：停滞采样窗口、最小有效位移、累计触发时间、障碍重试与翻越失败重寻路延迟、优先 ±90°/±135° 侧向绕行开关。
+- **翻越阈值优化 (`vault_optimization`，v3.4 新增 10 条)**：低位移触发低探测时长（`0.15–1.20 s`，默认 `0.33 s`）、动态低探测线高度（`0.25–0.65 m`，默认 `0.42 m`）、低位移采样阈值（`0.005–0.10 m`，默认 `0.020 m`）、候选障碍高度下限/上限（默认 `0.28 / 2.85 m`，自动校验下限 < 上限）、成功翻越冷却（`15–90 tick`，默认 `39`）、探测重试冷却基数（`4–30 tick`，默认 `8`）。向下兼容旧版 97 条补丁表（导入时自动识别为该模块关闭）。
 
 ### 2.4 v3.3 原生自动标记与原模组开关
 - **原生自动标记 (`patches/bf1bot_spot.ini`)**：
@@ -63,11 +64,23 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 - **原模组配置 (`config.txt` / `[Bots]` 开关)**：支持配置 `bots`（`0–255`）、`mode` 以及 5 项原生 `[Bots]` 开关（`Grenades` / `Support` / `Vehicles` / `Behemoths` / `Aircraft`）。各项默认「保留原值」，仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
 
 ### 2.5 预设管理、代码洞穴与文件预览
-- 内置 4 套校验通过的预设：`v3.3 推荐全开（默认）`、`步兵清爽（禁迫击炮 / 禁自动补弹）`、`保守温和（贴近原版节奏）`、`高烈度混战`。
+- 内置 4 套校验通过的预设：`v3.4 推荐全开（默认）`、`步兵清爽（禁迫击炮 / 禁自动补弹）`、`保守温和（贴近原版节奏）`、`高烈度混战`。
 - 支持保存与删除自定义预设（存放在 `gui/presets/user/`，已加入 `.gitignore`）。
-- 实时渲染 `.text` 尾区（`0x22725C–0x227FFF`）各模块占用条、相对 97 条基线的 RVA 差异芯片，以及 `bf1bot_patches.txt` / `bf1bot_spot.ini` / `config.txt` / `all.json` 全文预览。
+- 实时渲染 `.text` 尾区（`0x22725C–0x227FFF`，默认 107 条占 2,255 B / 剩余 1,237 B）各模块占用条、相对 107 条基线的 RVA 差异芯片，以及 `bf1bot_patches.txt` / `bf1bot_spot.ini` / `config.txt` / `all.json` 全文预览。
 
 ### 2.6 游戏部署、自动备份与日志验收
 - **扫描目录**：检查游戏根目录核心文件，并解析最新同 PID 的 `bf1bot_patch.log`（补丁汇总、`watchdog`、`spot_hooks`、`spot_config`、`spot_stats`）。
 - **安全部署与回滚**：每次写入前自动备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\`，支持一键回滚；程序从不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
-- **对局遥测验收**：直接调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片 + 完整文本报告展示各项行为频次、前线切换耗时、卡死统计与 `spot_stats`。
+- **对局遥测验收**：直接调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片 + 完整文本报告展示各项行为频次、前线切换耗时、卡死统计、v3.4 翻越接受/绕路比例与延迟，以及 `spot_stats`。
+
+### 2.7 运行诊断与全链路追溯日志（`bf1bot_logs/`）
+- **日志位置与轮转**：启动 GUI 服务时自动在程序根目录下创建 `bf1bot_logs/`（已加入 `.gitignore`，不会入库），同时维护两份 UTF-8 轮转日志（单文件 5 MiB × 5 份备份）：
+  - `bf1bot_logs/bf1bot_gui.log`：面向人工排查的单行结构化文本日志；
+  - `bf1bot_logs/bf1bot_gui_events.jsonl`：面向检索与界面展示的 JSONL 结构化事件流。
+- **可追溯与根因定位**：
+  - 每次启动分配唯一 `session_id`，每次 HTTP 请求与后端操作分配唯一 `request_id`（通过 `X-Request-Id` 响应头及错误提示中的 `[追踪号 req_...]` 贯穿前后端）；
+  - 每条异常事件均记录操作阶段（`stage`）、根因分类（`validation_error` / `config_parse_error` / `io_error` / `security_guard` / `subprocess_error` / `client_error` / `internal_error`）、耗时（`duration_ms`）、`root_cause` 与脱敏堆栈帧；浏览器端未捕获异常也会自动上报归档；
+  - 在「运行诊断日志」页签中可按级别、根因分类、`request_id`（点击任意事件上的追踪号即可一键聚合整条请求链路）和关键词过滤，并一键复制或下载脱敏诊断报告（`bf1bot_gui_diagnostics.txt`）。
+- **严格隐私保护（不收集用户敏感信息）**：
+  - 所有落盘日志、查询接口与导出报告统一经过集中脱敏器：仓库路径替换为 `<REPO_DIR>`、游戏路径替换为 `<GAME_DIR>`，用户目录与 UNC 主机名匿名化为 `C:\Users\<USER>` / `\\<HOST>`；
+  - 自动擦除系统用户名、主机名、非回环 IP、Windows SID、邮箱、Bearer/API Token/密码/密钥字段，绝不记录 `Cookie` / `Authorization` 请求头、环境变量或完整用户私有文件内容。

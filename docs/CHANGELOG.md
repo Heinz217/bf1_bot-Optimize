@@ -15,9 +15,12 @@
   - **保留**：失败节流、落点黑名单、45 tick 待执行窗口、每 tick 4 次原生请求预算、0x1230CC/0x1336EA 原生调用点、0x1501A6 → 0x143250 引擎入口。
   - **验证**：107 条 EXPECT 全匹配；IDA MCP 复核原版/v3.3/v3.4 三份 PE 的字节、指令、跳转与私有浮点；宿主 PID 43396：107/107 OK、watchdog 无还原、Spot 3/3；17 个合成 x64 情形通过。真实基线（v3.3，runtime_1148.log）：候选 510、原生接受 409、跨越成功 381/396、侧移 15；卡死日志→翻越接受均值 1.704 s（33 对），候选→接受中位 31 ms。
   - **开关**：补丁表末尾 `# [模块] 翻越阈值优化` 分块，10 条数据行整块注释即可关闭（跳板与常量必须一起开关）。
-- **本地 Web GUI 配置台与 `bf1bot_spot.ini` 热配扩展**（`gui/`、`launch_gui.ps1`、`launch_gui.bat`、[docs/GUI使用说明.md](GUI使用说明.md)）：
-  - 零第三方依赖，仅绑定 `127.0.0.1:18765`；支持模块化开关、字节级参数调节、预设管理、`.text` 代码洞穴占用可视化、原模组 `config.txt` / `[Bots]` 三态开关、单兵武器扩展槽位、安全部署/自动备份回滚与对局遥测验收；
-  - 扩展 `proxy/proxy.c` 与 `patches/bf1bot_spot.ini`，支持可选热配自动标记距离与冷却上限并补齐 `dumpwork/test_spot.c` 单测。
+- **本地 Web GUI 配置台、`bf1bot_spot.ini` 热配与脱敏日志系统**（`gui/`、`launch_gui.ps1`、`launch_gui.bat`、[docs/GUI使用说明.md](GUI使用说明.md)、[LICENSE](../LICENSE)）：
+  - 零第三方依赖，仅绑定 `127.0.0.1:18765`；升级至 **v3.4（107 条 / 11 个原子模块）**，同步 `patches/all.json` 与不可变快照 `gui/baseline_v34.json`（默认尾区 2,255 B 已用 / 1,237 B 空闲），新增 `vault_optimization`（7 项可调参数 + 高度上下限交叉校验 + 兼容读取旧版 97 条补丁表）与 v3.4 翻越响应延迟遥测 KPI；
+  - 新增 `gui/logging_sys.py` 全链路脱敏诊断日志系统：自动落盘至程序目录 `bf1bot_logs/`（`bf1bot_gui.log` + `bf1bot_gui_events.jsonl`，5 MiB × 5 轮转，已加入 `.gitignore`），提供 `session_id`/`request_id` 追踪、根因分类、前端异常上报、界面筛选与一键脱敏报告导出，严控不收集用户隐私信息；
+  - 扩展 `proxy/proxy.c` 与 `patches/bf1bot_spot.ini`，支持可选热配自动标记距离与冷却上限并补齐 `dumpwork/test_spot.c` 单测；
+  - 新增项目根路径 **MIT 开源许可证**（[LICENSE](../LICENSE)）；
+  - 全量单元测试 `python -m unittest discover -s tests -v` **35/35 全部通过**（含 v3.4 107 条逐字节复现、隐私红线、映射盘符/UNC 路径与并发轮转验证）。
 
 ## v3.3 — 2026-12-01（97 条补丁表不变 + 代理层新增原生自动标记）
 
