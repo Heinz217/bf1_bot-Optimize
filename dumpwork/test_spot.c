@@ -71,6 +71,86 @@ static void infantry(void) { assert(spot_after_scan((Addr)actors[1],1,&origin,&o
 static bool turret(void) { return spot_after_ray(&origin,&dest,(Addr)vehicles[0],ray_target,2.5f); }
 static bool cached(void) {return spot_after_cached_ray((Addr)sensor,&origin,&dest,(Addr)vehicles[0],ray_target,0x4200,2.5f);}
 
+static void config_value(const char *ini,const char *key,const char *value) {
+  assert(WritePrivateProfileStringA("bf1bot",key,value,ini));
+}
+
+static void test_noop_patch(void) {
+  unsigned char *image=region(0x1000);
+  assert(image);
+  ((IMAGE_DOS_HEADER *)image)->e_lfanew=0x100;
+  ((IMAGE_NT_HEADERS *)(image+0x100))->OptionalHeader.SizeOfImage=0x1000;
+  PATCH patch={.rva=0x280,.expect={0x0f,0x2f,0x35,0x2a,0x66,0x15,0x00},
+               .mask={1,1,1,1,1,1,1},.repl={0x0f,0x2f,0x35,0x2a,0x66,0x15,0x00},
+               .hasrepl={1,1,1,1,1,1,1},.len=7};
+  memcpy(image+patch.rva,patch.expect,patch.len);
+  assert(apply_one((HMODULE)image,&patch,0)==1 && patch.applied==2);
+  assert(apply_one((HMODULE)image,&patch,1)==1 && patch.applied==2);
+  assert(!memcmp(image+patch.rva,patch.repl,patch.len));
+  assert(VirtualFree(image,0,MEM_RELEASE));
+}
+
+static void test_spot_config(void) {
+  char temp[MAX_PATH], ini[MAX_PATH];
+  DWORD n=GetTempPathA(sizeof(temp),temp);
+  assert(n && n<sizeof(temp) && GetTempFileNameA(temp,"spt",0,ini));
+  spot_load_config(ini);
+  assert(!spot_enabled && spot_ranges[SPOT_INF]==175.0f &&
+         spot_ranges[SPOT_VEH]==425.0f && spot_ranges[SPOT_AA]==500.0f);
+  assert(spot_bot_cooldown_ms==6000 && spot_target_cooldown_ms==7500);
+  config_value(ini,"enable_auto_spot","1");
+  spot_load_config(ini);
+  assert(spot_enabled && spot_ranges[SPOT_INF]==175.0f && spot_bot_cooldown_ms==6000);
+
+  config_value(ini,"spot_infantry_range_m","-25");
+  config_value(ini,"spot_vehicle_range_m","900");
+  config_value(ini,"spot_aa_range_m","999999999999999999");
+  config_value(ini,"spot_bot_cooldown_ms","1");
+  config_value(ini,"spot_target_cooldown_ms","35000");
+  spot_load_config(ini);
+  assert(spot_ranges[SPOT_INF]==30.0f && spot_ranges[SPOT_VEH]==800.0f &&
+         spot_ranges[SPOT_AA]==1000.0f);
+  assert(spot_bot_cooldown_ms==1000 && spot_target_cooldown_ms==30000);
+  config_value(ini,"spot_infantry_range_m","invalid");
+  spot_load_config(ini);
+  assert(spot_ranges[SPOT_INF]==175.0f);
+
+  config_value(ini,"spot_infantry_range_m","120");
+  config_value(ini,"spot_vehicle_range_m","640");
+  config_value(ini,"spot_aa_range_m","350");
+  config_value(ini,"spot_bot_cooldown_ms","2200");
+  config_value(ini,"spot_target_cooldown_ms","4100");
+  spot_load_config(ini);
+  assert(DeleteFileA(ini));
+  assert(spot_near(origin,(SpotVec){120,0,0},SPOT_INF));
+  assert(!spot_near(origin,(SpotVec){121,0,0},SPOT_INF));
+  assert(spot_near(origin,(SpotVec){350,0,0},SPOT_AA));
+  assert(!spot_near(origin,(SpotVec){351,0,0},SPOT_AA));
+
+  int before=accepts;
+  ray_target=(Addr)vehicles[1];
+  mock_reset(9,ray_target);
+  aa=0;
+  dest.x=641;
+  assert(turret() && accepts==before);
+  dest.x=640;
+  assert(turret() && accepts==before+1);  /* Mounted prefilter uses the greatest configured range. */
+
+  memset(spot_bot_until,0,sizeof(spot_bot_until));
+  memset(spot_recent,0,sizeof(spot_recent));
+  memset(spot_priority_until,0,sizeof(spot_priority_until));
+  wfloat(member(comp,0x70),0.0f);
+  spot_apply((Addr)actors[1],1,chosen,SPOT_VEH,origin,(SpotVec){641,0,0},10000);
+  assert(accepts==before+1);
+  spot_apply((Addr)actors[1],1,chosen,SPOT_VEH,origin,dest,10000);
+  assert(accepts==before+2 && spot_bot_until[1]==12200 && spot_recent[0].until==14100);
+  assert(!spot_cooldown(0x1234000,1,SPOT_VEH,12199));
+  assert(spot_cooldown(0x1234000,1,SPOT_VEH,12200));
+  assert(!spot_cooldown(chosen,2,SPOT_VEH,14099));
+  assert(spot_cooldown(chosen,2,SPOT_VEH,14100));
+  puts("INI defaults, clamping, custom mounted range and configured cooldowns OK");
+}
+
 int main(void) {
   InitializeCriticalSection(&g_logcs);
   strcpy(g_logpath,"spot-unit.log");
@@ -184,6 +264,8 @@ int main(void) {
   spot_summary_at=now;spot_frame(now);
   assert(!spot_count[0] && !spot_count[1] && !spot_count[2]);
   puts("cooldown boundaries and 30-second summary OK");
+  test_noop_patch();
+  test_spot_config();
   return 0;
 }
 

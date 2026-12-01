@@ -44,3 +44,8 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+
+# ---- GUI local state and user presets ----
+gui/.gui_state.json
+gui/presets/user/
