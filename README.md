@@ -14,10 +14,10 @@
 1. 把原模组 DLL 改名为 bf1bot.dll；
 2. 自写 dinput8.dll 在 DllMain 里 LoadLibrary 它（完成脱壳）；
 3. 按 bf1bot_patches.txt 在 **模块基址 + RVA** 处做**等长字节写**（不新增节、不改函数长度、不动栈布局）；
-4. 起 watchdog 复查，防止壳或后续写入把补丁还原；
+4. 起 watchdog 复查 15 秒，检测壳或后续写入是否把补丁还原并记入日志（发现还原时仅记录 `REVERTED` 告警，不强改运行中代码）；
 5. 导出原始 6 个 dinput8 导出并转发到 System32\dinput8.dll。
 
-因此：**不修改游戏与模组的任何原始文件**，补丁可逐条开关、可整包回退。
+因此：**不修改游戏与模组的任何原始文件**，补丁可按模块开关、可整包回退。
 
 ---
 
@@ -25,7 +25,7 @@
 
 | 区块 | 条数 | 作用 |
 |---|---:|---|
-| v2 基础 | 32 | 手雷频率（距离 8–40 m、接触时长 0.8/0.4 s、目标数 >=1、冷却）、医疗/弹药主动投放（血量 <=95%、半径 15 m、备弹 <=40、冷却 6 s）、载具补位（去 MarkV/A7V 白名单、座位上限 8、玩家驾驶判定） |
+| v2 基础 | 32 | 手雷频率（8 条：上限 40 m、保留原 14 m 下限防自雷、接触时长 0.8/0.4 s、目标数 >=1、冷却 20 tick）、医疗/弹药主动投放（9 条：血量 <95%、半径 15 m、竖直差 4 m、备弹 <=40、冷却 6 s、去除 heal -40 评分偏置）、载具补位（15 条：去 MarkV/A7V 白名单并排除巨兽/空模型名、座位上限 8、经原生玩家表校验本地人类司机与驾驶位占用、扩展日志） |
 | 自动上车 | 10 | 存活人机就近补位、上车流程与占用确认 |
 | 削弱迫击炮 | 10 | 迫击炮部署/补弹节流与队伍上限 |
 | 飞机反 AA | 6 | 非驾驶席对地面 AA 的索敌与射击倾向 |
@@ -110,7 +110,7 @@
    - 不应出现 MISMATCH / REVERTED
 4. 进图后聊天框 !setbot 40，打 5–10 分钟，退出后跑验收脚本（见下）。
 
-**回退**：把 dinput8.dll.bak-botfix 改回 dinput8.dll 即可；补丁表里某一行行首加 # 可单独关闭。
+**回退**：把 dinput8.dll.bak-botfix 改回 dinput8.dll 即可；如需关闭某项功能，请按分组注释**整块**加 `#` 或删除（切勿只关闭跳板入口或代码洞穴的一部分，否则会跳入全 0 区域导致崩溃；仅相互独立的单点数值补丁可单行关闭）。
 
 ---
 
@@ -137,7 +137,7 @@ tools/apply_patches.py（可选，开发者用）需要本地自行准备两份*
 ## 7. 本地路径与隐私说明
 
 - 文档中出现的 <BF1_GAME_DIR>、<WORKDIR>、<REPO_DIR>、<USER> 均为**占位符**，请替换为你自己的实际路径。
-- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir。
+- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir；build.py / verify_ida.py / test_paths.py 均以仓库根目录为基准并支持命令行参数与对应环境变量覆盖。
 - 仓库内**不含**任何账号、密钥、Cookie 或 API Key；提交前可用
   git grep -nIE "api[_-]?key|secret|token|password|@qq|C:\\Users" 自查。
 

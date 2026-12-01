@@ -1,4 +1,4 @@
-> 本文保留 v1 分析。当前补丁与勘误以 [V2.md](V2.md) 为准。
+> 本文保留 v1 逆向分析。当前生效补丁以 [bf1bot_patches.txt](bf1bot_patches.txt) 与 [CHANGELOG.md](../docs/CHANGELOG.md) 为准（v2 起额外增加 `0x11EFED`，移除 heal 的 `-40` 评分偏置使其与 ammo 同权竞争，共 9 条）。
 
 # support 区补丁报告（医疗包 / 弹药包主动投放）
 

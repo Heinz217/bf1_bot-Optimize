@@ -1,4 +1,4 @@
-> 本文保留 v1 分析。当前补丁与勘误以 [V2.md](V2.md) 为准。
+> 本文保留 v1 逆向分析与初版方案。当前生效补丁以 [bf1bot_patches.txt](bf1bot_patches.txt) 与 [CHANGELOG.md](../docs/CHANGELOG.md) 为准（v2 起上限调整为 40 m，并回退了降低 14/9/10 m 下限的 G3/G4/G7/G8，实际保留 8 条手雷补丁）。
 
 # 手雷投掷频率补丁（area = grenades）
 
