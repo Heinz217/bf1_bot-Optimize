@@ -2,6 +2,18 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.3 — 2026-12-01（97 条补丁表不变 + 代理层新增原生自动标记）
+
+- **新增特性**：友军人机在自身视线内自动触发**服务端原生 ActiveSpot**，由游戏原生组件渲染 3D 红标与小地图红点；
+  距离上限：步兵 175 m、载具 425 m、占用中防空炮 500 m；每 bot 6 s、同目标 7.5 s；AA 独立名额。
+- **新增配置**：patches/bf1bot_spot.ini（[bf1bot] enable_auto_spot=1）。无该文件或值不为 1 时自动标记关闭，97 条补丁照常生效。
+- **代理实现**：v3.3 先在 3 处游戏 CALL（EXE 0x0B9C01 / 0x058DAC / 0x058E43）核验完整 EXPECT，任一不符则不安装任何一条；
+  安装 3 条独立 RX 中继（RIP 间接 JMP，不动 RSP/寄存器、不占用模组 .text 尾区），并纳入 watchdog（intact=3）。
+- **新增文件**：tools/verify_spot_ida.py、dumpwork/test_spot.c、docs/逆向与验证-v3.3.md、docs/IDA-staged.txt、docs/IDA-stock.txt。
+- **验证**：MSYS2 UCRT64 gcc 16.2.0 编译通过（52,961 B）；apply_patches 97/0；IDA 3 处 CALL 与 relay 逐项反汇编通过；
+  普通宿主 97/97、启用 INI 的测试宿主 spot hooks intact=3；C 合成测试 172 m 成功 / 176 m 拒绝；
+  **实机验收通过（2026-12-01）：友军轰炸机视角下同时出现 3D 红标与小地图红点**。
+
 ## v3.2 — 2026-12-01（97 条）
 
 - 新增「前线推进修复」9 条：修正进攻小队把**已完全归己方**的旧目标当作有效目标、导致前线停滞的问题（原函数 E4190 一带，新增判定块 + 日志串 + 只读参数区）。
