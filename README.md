@@ -1,4 +1,4 @@
-# BF1BOT 人机 AI 行为补丁工程（v3.3 / 97 条热补丁 + 原生自动标记）
+# BF1BOT 人机 AI 行为补丁工程（v3.4 / 107 条热补丁 + 原生自动标记）
 
 > 针对《战地 1》离线人机模组 **BF1BOT_3779779 Pre-Alpha v0.3**（作者 Misaka_Mikoto_01，闭源）的**运行期热补丁**工程。
 > 本仓库只包含：补丁定义、补丁注入代理源码、分析脚本与文档。
@@ -15,16 +15,16 @@
 2. 自写 dinput8.dll 在 DllMain 里 LoadLibrary 它（完成脱壳）；
 3. 按 bf1bot_patches.txt 在 **模块基址 + RVA** 处做**等长字节写**（不新增节、不改函数长度、不动栈布局）；
 4. **v3.3 起额外**：校验模组 3 处 CALL（`bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的原始字节后，安装 3 条进程内 RX 中继（RIP 间接 JMP，不动 RSP/寄存器），实现友军人机的**原生自动标记**；
-5. 起 watchdog 复查 15 秒，检测 97 条热补丁与 3 条标记钩子是否被还原并记入日志（发现还原时仅记录告警，不强改运行中代码）；
+5. 起 watchdog 复查 15 秒，检测 107 条热补丁与 3 条标记钩子是否被还原并记入日志（发现还原时仅记录告警，不强改运行中代码）；
 6. 导出原始 6 个 dinput8 导出并转发到 System32\dinput8.dll。
 
 因此：**不修改游戏与模组的任何原始文件**，补丁可按模块开关、可整包回退；自动标记通过 `bf1bot_spot.ini` 独立开关。
 
 ---
 
-## 2. 当前进度（v3.3）
+## 2. 当前进度（v3.4）
 
-### 2.1 97 条热补丁（补丁表，v3.2 起未变）
+### 2.1 107 条热补丁（补丁表，v3.4）
 
 | 区块 | 条数 | 作用 |
 |---|---:|---|
@@ -37,7 +37,8 @@
 | 主动标记 | 0 | 预留（补丁表内不启用，改由 v3.3 代理层实现，见 2.2） |
 | 前线推进修复 | 9 | 进攻小队把"已完全归己方"的旧目标当作有效目标（原函数 E4190 一带） |
 | 卡死脱困 / 绕障 | 9 | 停滞判定加速、侧移脱困、翻越/绕行 |
-| **合计** | **97** | |
+| 翻越阈值优化 | 10 | **v3.4 新增**：动态压低探测线（低位移 0.33 s 即探测 0.42 m 高度）、候选高度窗口 0.35/3.05 → **0.28/2.85 m**、成功翻越冷却 27 → **39 tick**、探测重试 12–17 → **8–13 tick**、低位移判定阈值 0.020 m |
+| **合计** | **107** | |
 
 ### 2.2 v3.3 新增：人机原生自动标记（代理层，独立于补丁表）
 
@@ -56,16 +57,28 @@
       ; spot_bot_cooldown_ms=6000    ; 1000..30000
       ; spot_target_cooldown_ms=7500 ; 1000..30000
 
-  没有该文件、或 `enable_auto_spot` 不为 1 → 自动标记关闭（97 条补丁仍全部生效）。
+  没有该文件、或 `enable_auto_spot` 不为 1 → 自动标记关闭（107 条补丁仍全部生效）。
 - **实现**：3 条可选 CALL（模组 `bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的 EXPECT 任一不符就**不装任何一条**；中继只做 RIP 间接 JMP。
+
+### 2.3 v3.4 新增：低障碍翻越阈值优化（10 条，独立模块开关）
+
+- **问题**：人机推进遇矮墙/沙袋/战壕边缘时，要等卡死计时器累计约 1.8 s 才回退到"绕路"，翻越触发明显犹豫。
+- **做法（全部为原地立即数 / disp32 重定向 / 单条跳板，不改共享浮点）**：
+  - 常规前进路线（正向输入 >=0.20）上，连续低位移 >=0.33 s 即**动态压低探测线**：以脚下 +0.42 m 的高度探测，命中低障碍就请求原生翻越，不再等卡死计时；
+  - 原生候选窗口放宽：下限 0.35 → **0.28 m**，上限 3.05 → **2.85 m**（覆盖战壕边缘/沙袋，同时挡住 3 m 级整面墙）；
+  - 成功翻越冷却 27 → **39 tick**，保证动作完整执行、不被卡死侧移抢断；探测重试 12–17 → **8–13 tick**；
+  - 低位移采样阈值 0.020 m、复原即清零计时（避免原地抽搐误判）；失败节流、落点黑名单、45 tick 待执行窗口、每 tick 4 次请求预算**全部保留**。
+- **尾区占用**：新增代码 0x227E20（112 B）+ 私有常量 0x227E7C（20 B），位于 0x227E1C–0x228000 空档内，不碰 0x227300–0x227E1B。
+- **开关**：补丁表末尾 `# [模块] 翻越阈值优化` 分块，10 条数据行整块加 `#` 即可关闭（跳板与常量必须一起开关）。
 
 **验证状态**
 
 | 项目 | 结果 |
 |---|---|
-| apply_patches.py（97 条） | applied 97, failed 0 |
+| apply_patches.py（107 条） | applied 107, failed 0 |
 | IDA 前后 PE 核验 | 10 处原地全指令边界、5 个跳板、93 条尾区指令通过 |
-| 宿主进程 watchdog | ok=97 fail=0，无 REVERTED；启用 INI 后 spot hooks intact=3 total=3 |
+| 宿主进程 watchdog | v3.3/v3.4：ok=107 fail=0，无 REVERTED；启用 INI 后 spot hooks intact=3 total=3 |
+| v3.4 翻越模块 | 107/107 EXPECT 全匹配；IDA 复核原版/v3.3/v3.4 三份 PE 的字节、指令、跳转与私有浮点；17 个合成 x64 情形核对探测分支、连续低位移、几何边界与寄存器状态 |
 | C 合成测试 | 172 m 可见敌兵标记成功、176 m 拒绝；敌我/死亡/跨图/节流/统计归零均通过 |
 | **实机验收** | **v3.3 已通过**（2026-12-01 实测：友军轰炸机视角下，视线内敌兵/载具/占用 AA 同时出现 3D 红标与小地图红点，不按 Q、不用信号弹） |
 | 证据文件 | [docs/逆向与验证-v3.3.md](docs/逆向与验证-v3.3.md)、[docs/IDA-staged.txt](docs/IDA-staged.txt)、[docs/IDA-stock.txt](docs/IDA-stock.txt)、[docs/日志-根因-验证.md](docs/日志-根因-验证.md) |
@@ -87,7 +100,7 @@
     │  ├─ dinput8.def         导出表（6 个标准 dinput8 导出）
     │  └─ build.ps1           MSYS2 gcc 编译脚本
     ├─ patches/               补丁定义、配置与分析报告
-    │  ├─ bf1bot_patches.txt  ★ v3.3 全量 97 条（RVA | EXPECT | BYTES | WHY）
+    │  ├─ bf1bot_patches.txt  ★ v3.4 全量 107 条（RVA | EXPECT | BYTES | WHY）
     │  ├─ bf1bot_spot.ini     ★ v3.3 自动标记开关与可选距离/冷却热配
     │  ├─ all.json            同上的 JSON 版本（供 apply_patches.py 使用）
     │  ├─ v32.s               v3.2 新增代码/跳板的汇编清单
@@ -117,6 +130,8 @@
        ├─ 日志-根因-验证.md   v3.2 现场证据、根因分析、验收数据
        ├─ IDA-original.txt    原始指令边界（IDA 导出）
        ├─ IDA-patched.txt     补丁后指令边界（IDA 导出）
+       ├─ IDA-v3.4-baseline.txt / IDA-v3.4-patched.txt / IDA-v3.4-stock.txt  v3.4 翻越模块指令边界
+       ├─ host-v3.4.txt       v3.4 宿主验证输出
        ├─ IDA-staged.txt      v3.3 中继/暂存区导出
        ├─ IDA-stock.txt       v3.3 原始 CALL 字节导出
        └─ CHANGELOG.md        版本变更记录
@@ -151,7 +166,17 @@
 
 ---
 
-## 5. 安装（v3.3 三件套）
+## 5. 安装（v3.4）
+
+### 5.1 从 GitHub Releases 下载安装（推荐）
+
+1. 先按官方流程装好原版 BF1BOT v0.3（进入游戏根目录，原模组自带 7.5 MB 的 dinput8.dll）。
+2. 下载 Release 附件 BF1BOT-AI-Patch-v3.4.zip，解压得到 4 个文件：dinput8.dll、bf1bot_patches.txt、bf1bot_spot.ini、安装与回退说明.txt。
+3. 把游戏根目录**原版 7.5 MB 的 dinput8.dll 改名**为 bf1bot.dll（这是模组本体，不能删）。
+4. 把压缩包里的 dinput8.dll、bf1bot_patches.txt、bf1bot_spot.ini 复制进游戏根目录，直接运行 BF1OFFLINE.exe。
+5. 看游戏根目录 bf1bot_patch.log：`patch summary: ok=107 fail=0`、`spot_hooks installed=3`、`spot_engine ready`。
+
+### 5.2 手工部署（自定义编译 / 只换补丁表）
 
 1. 完全退出 BF1OFFLINE。
 2. 备份游戏根目录（默认 <BF1_GAME_DIR>）的 dinput8.dll 与 bf1bot_patches.txt。
@@ -159,6 +184,7 @@
    - dinput8.dll（本仓库 proxy/ 编译产物，代理）
    - bf1bot_patches.txt（patches/ 下 v3.3 全量 97 条）
    - bf1bot_spot.ini（patches/ 下，默认 enable_auto_spot=1）
+   > **从 v3.3 升到 v3.4：代理 DLL 未变，只需替换 bf1bot_patches.txt（97 → 107 条）**；全新安装才需要三件套。
 4. 原模组 bf1bot.dll、2042LSX.dll、游戏 EXE、导航资源**都不动**。
 5. 正常启动（BF1OFFLINE.exe），检查游戏目录 bf1bot_patch.log：
    - proxy attach ... build 3 / v3.3

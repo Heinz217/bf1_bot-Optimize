@@ -4,7 +4,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 
 REPORTS = Path(os.environ["BF1_REPORTS_DIR"]) if os.environ.get("BF1_REPORTS_DIR") else Path.cwd() / "reports"
 BASE = dict(grenade_prepare=53, grenade_native_throw_input=43, heal=159, ammo=16,
@@ -12,6 +12,7 @@ BASE = dict(grenade_prepare=53, grenade_native_throw_input=43, heal=159, ammo=16
 V3_ROWS = 78
 V3_1_ROWS = 79
 V3_2_ROWS = 97
+V3_4_ROWS = 107
 V3_EVENTS = set("""mortar_deploy_begin mortar_native_shot mortar_replenished mortar_seat_exit
 vehicle_crew_autoboard vehicle_native_enter vehicle_approach_selected mounted_weapon mounted_native_discharge
 operations_defender_spawn_choice operations_defender_squad_spawn""".split())
@@ -21,8 +22,8 @@ RECORDED_MIN = 798203/60000  # runtime_22636.log, same bot-active windows
 HEADER = re.compile(r"^ms=(\d+) thread=\d+ (\w+)")
 FIELDS = re.compile(r"(\w+)=([^\s]+)")
 MOVEMENT = set("""operations_retreat_phase_begin operations_retreat_phase_end navigation_goal
-frontline_task_invalidated navigation_stuck infantry_obstruction_probe vault_native_accepted vault_result
-route_local_recovery_begin route_local_recovery_result corridor_path_suspended""".split())
+frontline_task_invalidated navigation_stuck infantry_obstruction_probe vault_candidate vault_native_accepted vault_result
+route_local_recovery_begin route_local_recovery_result corridor_path_suspended alpha_infantry_spawn_actual""".split())
 SWITCH_MS = 30000
 
 def vehicle_class(model):
@@ -164,6 +165,41 @@ def movement_stats(records):
             counts["recovery_moved"] += data["moved"] == "1"
     return counts, stalls, phases
 
+def vault_delays(records):
+    stuck, candidates = {}, {}
+    from_stuck, from_candidate = [], []
+    for ms, event, data in records:
+        index = data.get("index")
+        if event == "sparta_level_unload_cleanup":
+            stuck.clear()
+            candidates.clear()
+        elif event == "alpha_infantry_spawn_actual":
+            stuck.pop(index, None)
+            candidates.pop(index, None)
+        elif event == "navigation_stuck":
+            stuck[index] = ms
+        elif event == "vault_candidate":
+            candidates[index] = ms
+        elif event == "vault_native_accepted":
+            for pending, window, paired in ((stuck, 5000, from_stuck), (candidates, 1500, from_candidate)):
+                start = pending.pop(index, None)
+                if start is not None and 0 <= ms-start <= window:
+                    paired.append(ms-start)
+    return from_stuck, from_candidate
+
+
+def print_vault(records, counts):
+    print("\nv3.4 翻越响应")
+    vault, detour = counts["vault_native_accepted"], counts["route_local_recovery_begin"]
+    fraction = f"（翻越占 {vault/(vault+detour):.1%}）" if vault+detour else ""
+    print(f"  翻越候选 {counts['vault_candidate']}；原生触发 : 侧移绕路 = {vault} : {detour}{fraction}")
+    stuck, candidate = vault_delays(records)
+    for label, samples, seconds in (("卡死日志 → 原生接受", stuck, 5), ("候选 → 原生接受", candidate, 1.5)):
+        duration = f"平均 {mean(samples)/1000:.3f}s / 中位 {median(samples)/1000:.3f}s" if samples else "无配对样本"
+        print(f"  {label}：{duration}（同局同 bot，≤{seconds:g}s，n={len(samples)}）")
+    print("  卡死日志晚于实际碰墙；该项不是首触墙延迟。")
+
+
 def print_movement(records):
     counts, stalls, phases = movement_stats(records)
     print("\nv3.2 推进与脱困（旧版日志也可对照）")
@@ -183,6 +219,7 @@ def print_movement(records):
     print(f"  翻越接受 {counts['vault_native_accepted']}，成功跨过 {counts['vault_crossed']}/{counts['vault_result']}；"
           f"侧移触发 {counts['route_local_recovery_begin']}，位移成功 {counts['recovery_moved']}/{counts['route_local_recovery_result']}；"
           f"共享路径暂避 {counts['corridor_path_suspended']}")
+    print_vault(records, counts)
 
 def main(path):
     count, detail, objectives, points, ranges = Counter(), [], Counter(), Counter(), []
@@ -241,7 +278,7 @@ def main(path):
         actual = next((m for line in own if (m := re.search(r"watchdog end: applied=(\d+) failed=0 total=\1\s*$", line))), None)
         if actual and not any("REVERTED" in line for line in own):
             n = int(actual[1])
-            label = {V3_2_ROWS:"v3.2 全量", V3_1_ROWS:"v3.1 全量", V3_ROWS:"v3 全量",32:"v2 全量"}.get(n,"部分表")
+            label = {V3_4_ROWS:"v3.4 全量", V3_2_ROWS:"v3.2/v3.3 全量", V3_1_ROWS:"v3.1 全量", V3_ROWS:"v3 全量",32:"v2 全量"}.get(n,"部分表")
             print(f"同 PID 代理：{label} / {n} 条通过")
         else:
             print("同 PID 代理：未找到本次完整通过的 watchdog 记录")
