@@ -45,12 +45,18 @@
   由游戏自己的 ClientSpottingTargetComponent 渲染出**3D 红标 + 小地图红点**（代理不画图、不改 HUD 设置、不模拟网络消息）。
 - **距离上限**：步兵 **175 m**、载具 **425 m**、占用中的防空炮 **500 m**；不扩大原生 80 m 候选门，沿用原生射界与遮挡。
 - **节流**：每 bot 6 s、同目标 7.5 s；AA 有独立名额。
-- **开关**：bf1bot_spot.ini
+- **开关与热配**：bf1bot_spot.ini（除 `enable_auto_spot` 外，新版 `proxy.c` 还支持可选热配距离与冷却上限；使用自定义距离/冷却时需重新编译 `dinput8.dll`）
 
       [bf1bot]
       enable_auto_spot=1
+      ; 以下均为可选覆盖项，省略则沿用 v3.3 默认值：
+      ; spot_infantry_range_m=175    ; 30..350
+      ; spot_vehicle_range_m=425     ; 50..800
+      ; spot_aa_range_m=500          ; 50..1000
+      ; spot_bot_cooldown_ms=6000    ; 1000..30000
+      ; spot_target_cooldown_ms=7500 ; 1000..30000
 
-  没有该文件、或值不为 1 → 自动标记关闭（97 条补丁仍全部生效）。
+  没有该文件、或 `enable_auto_spot` 不为 1 → 自动标记关闭（97 条补丁仍全部生效）。
 - **实现**：3 条可选 CALL（模组 `bf1bot.dll` RVA `0x0B9C01` / `0x058DAC` / `0x058E43`）的 EXPECT 任一不符就**不装任何一条**；中继只做 RIP 间接 JMP。
 
 **验证状态**
@@ -69,13 +75,20 @@
 ## 3. 目录结构
 
     bf1bot-ai-patch/
+    ├─ launch_gui.ps1 / .bat  ★ 一键启动本地 Web GUI 配置台（零第三方依赖）
+    ├─ gui/                   可视化配置台（Python 标准库后端 + 纯 HTML/CSS/JS 前端）
+    │  ├─ server.py           本机回环 HTTP + JSON API 服务（127.0.0.1:18765）
+    │  ├─ engine.py           97 条补丁模块化编译、校验、部署/备份回滚与日志解析引擎
+    │  ├─ baseline_v33.json   不可变 v3.3 标准基线快照（保障逐字节还原）
+    │  ├─ presets/            4 套内置战术预设（自定义预设存于 presets/user/，不入库）
+    │  └─ static/             暗色战地风前端（index.html / styles.css / app.js）
     ├─ proxy/                 补丁注入代理（C 源码）
-    │  ├─ proxy.c             加载 bf1bot.dll + 补丁表 + v3.3 自动标记钩子 + watchdog + 导出转发
+    │  ├─ proxy.c             加载 bf1bot.dll + 补丁表 + v3.3 自动标记钩子与 INI 热配 + watchdog + 导出转发
     │  ├─ dinput8.def         导出表（6 个标准 dinput8 导出）
     │  └─ build.ps1           MSYS2 gcc 编译脚本
     ├─ patches/               补丁定义、配置与分析报告
     │  ├─ bf1bot_patches.txt  ★ v3.3 全量 97 条（RVA | EXPECT | BYTES | WHY）
-    │  ├─ bf1bot_spot.ini     ★ v3.3 自动标记开关（默认 enable_auto_spot=1）
+    │  ├─ bf1bot_spot.ini     ★ v3.3 自动标记开关与可选距离/冷却热配
     │  ├─ all.json            同上的 JSON 版本（供 apply_patches.py 使用）
     │  ├─ v32.s               v3.2 新增代码/跳板的汇编清单
     │  ├─ grenades.md         手雷子系统分析
@@ -88,13 +101,16 @@
     │  ├─ verify_spot_ida.py  v3.3：核验 3 处 CALL 与 RX 中继
     │  ├─ build.py            从模块化定义生成 bf1bot_patches.txt
     │  └─ test_paths.py       Unicorn 模拟下的路径/状态自测
+    ├─ tests/
+    │  └─ test_gui_backend.py 后端补丁编译、往返解析、部署回滚与 HTTP API 单元测试
     ├─ dumpwork/              脱壳与内存取证工具（仅 .c 源码）
     │  ├─ host.c              宿主进程：只 LoadLibrary 模组 DLL
     │  ├─ host3.c             测试宿主：加载代理并 dump .text 校验
-    │  ├─ test_spot.c         v3.3：自动标记的合成测试宿主
+    │  ├─ test_spot.c         v3.3：自动标记与 INI 配置的合成测试宿主
     │  ├─ probe.c             验证"解密时机/稳定性"
     │  └─ dumpmem.c           外部内存扫描 dumper（枚举模块 + 搜标记串）
     └─ docs/
+       ├─ GUI使用说明.md      ★ Web GUI 配置台完整用法与参数表
        ├─ 实施流程.md         从零到可运行补丁的完整方法论复盘
        ├─ 部署说明.md         安装/验收/回退步骤（v3.3）
        ├─ 逆向与验证-v3.3.md  v3.3 逆向证据与验证记录
@@ -104,6 +120,17 @@
        ├─ IDA-staged.txt      v3.3 中继/暂存区导出
        ├─ IDA-stock.txt       v3.3 原始 CALL 字节导出
        └─ CHANGELOG.md        版本变更记录
+
+---
+
+## 3.5 可视化配置台（本地 Web GUI，推荐）
+
+不想手动编辑十六进制补丁表或 INI？可直接启动内置的本地 Web GUI（零第三方依赖，仅监听 `127.0.0.1`）：
+
+    # 双击 launch_gui.bat，或在终端执行：
+    python gui\server.py
+
+支持原子模块开关、武器/装备权限面板（一键禁迫击炮、定点重机枪开关、手雷/支援/载具/脱困/自动标记参数实时调优）、4 套内置预设与自定义预设、`.text` 代码洞穴占用可视化、一键安全部署/自动备份回滚以及对局遥测日志验收。详见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
 
 ---
 
@@ -182,13 +209,11 @@ tools/apply_patches.py（开发者用）需要本地自行准备两份**不入�
 
 ## 8. 无需运行游戏即可参与的周边任务
 
-1. **补丁开关 GUI**：解析 patches/bf1bot_patches.txt 的分组注释，做成勾选面板，生成新的补丁表（含依赖校验，例如常量池必须先写）。
-2. **自动标记开关与统计面板**：读取 bf1bot_spot.ini 与 bf1bot_patch.log 里的 spot_stats，做趋势图/分项统计。
-3. **补丁表 lint / CI 校验**：等长校验、RVA 重叠检测、EXPECT 与镜像比对、分组条数统计；可直接接入 GitHub Actions。
-4. **日志统计增强**：verify_runtime_log.py 增加 HTML/Markdown 报告、多局对比、异常告警。
-5. **自动构建脚本**：Windows/Linux 双端编译代理、自动打包 zip（zip 不入库，仅 CI artifact）。
-6. **跨平台分析工具**：把 dumpwork/ 的 Windows API 取证逻辑抽象成 Python（ReadProcessMemory → ptrace/lldb 适配）。
-7. **文档英文化 / 教程**：把 docs/实施流程.md 翻成英文，或做成图文教程、视频脚本。
+1. **补丁表 CI 校验**：把 `tests/test_gui_backend.py` 校验、等长/RVA 重叠检测与 MinGW 编译代理接入 GitHub Actions，自动打包发布产物（zip 不入库，仅 CI artifact）。
+2. **多局对比与趋势图增强**：在 `verify_runtime_log.py` 与 GUI 验收页增加多局/跨版本对比、时间序列图与异常告警。
+3. **跨平台分析工具**：把 `dumpwork/` 的 Windows API 取证逻辑抽象成 Python（`ReadProcessMemory` → ptrace/lldb 适配）。
+4. **文档英文化 / 教程**：把 [docs/实施流程.md](docs/实施流程.md) 与 [docs/GUI使用说明.md](docs/GUI使用说明.md) 翻成英文，或做成图文教程。
+5. **武器规则扩展包**：完成闭源模组单兵主/副武器筛选路径逆向后，可按 `patches/extensions/*.json` 格式直接接入 GUI 预留扩展槽位。
 
 ---
 

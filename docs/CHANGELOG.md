@@ -2,6 +2,15 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.3.1 (GUI + 热配扩展) — 2026-12-01
+
+- **新增本地 Web GUI 配置台**（`gui/`、`launch_gui.ps1`、`launch_gui.bat`、[docs/GUI使用说明.md](GUI使用说明.md)）：
+  - 零第三方依赖，仅绑定 `127.0.0.1:18765`；支持 10 个原子补丁模块（覆盖全部 97 条）的开关与字节级参数调节（手雷距离/接触模式/目标数/冷却、医疗/弹药门槛/半径/冷却/去偏置、载具席位上限、自动上车范围、迫击炮队伍上限 0–8 与禁自动补弹、定点重机枪开关与范围、飞机反 AA、动态部署、前线推进、卡死脱困）。
+  - 支持 4 套内置预设与自定义预设、`.text` 代码洞穴占用可视化、原模组 `config.txt` / `[Bots]` 三态开关、单兵武器扩展槽位机制（`patches/extensions/*.json`）、游戏目录安全部署与自动备份回滚，以及内置 `verify_runtime_log` 遥测验收面板。
+- **扩展 `proxy/proxy.c` 与 `patches/bf1bot_spot.ini`**：
+  - 在保持原 2 行 INI 完全兼容的前提下，新增可选热配项 `spot_infantry_range_m`（30..350）、`spot_vehicle_range_m`（50..800）、`spot_aa_range_m`（50..1000）、`spot_bot_cooldown_ms`（1000..30000）、`spot_target_cooldown_ms`（1000..30000），写入 `spot_config` 日志并允许 0 条补丁表时照常启用自动标记；同步扩展 `dumpwork/test_spot.c` 单元测试。
+- **验证**：`python -m unittest discover -s tests -v` 18 项后端与 API 单元测试全过；默认配置逐字节复现 97 条标准补丁表；Clang + Win32 shim 对 `proxy.c` 与 `test_spot.c` 语法零诊断通过；内置浏览器完成全部 6 个页面端到端交互与可视化验收。
+
 ## v3.3 — 2026-12-01（97 条补丁表不变 + 代理层新增原生自动标记）
 
 - **新增特性**：友军人机在自身视线内自动触发**服务端原生 ActiveSpot**，由游戏原生组件渲染 3D 红标与小地图红点；

@@ -1,0 +1,1413 @@
+"use strict";
+
+const MODULE_GROUPS = {
+  weapons: ["mortar_nerf", "grenades", "fixed_weapons", "aircraft_anti_aa"],
+  support_vehicles: ["support", "vehicle_crew", "autoboard"],
+  tactics: ["dynamic_deploy", "frontline_fix", "stuck_recovery"],
+};
+
+const MODULE_META = {
+  mortar_nerf: {
+    subtitle: "控制每队迫击炮席位（0 = 禁止部署）、禁自动补弹与射速冷却。",
+    badge: "武器限额",
+  },
+  grenades: {
+    subtitle: "调整手雷最大投掷距离、接触反应速度、目标门槛与冷却（保留 14 m 下限防自雷）。",
+    badge: "投掷武器",
+  },
+  fixed_weapons: {
+    subtitle: "控制人机对防空炮（AA）、野战炮与重机枪（MG）的接近、上座与待机范围。",
+    badge: "定点武器",
+  },
+  aircraft_anti_aa: {
+    subtitle: "让友军/敌军飞机非驾驶席炮手主动压制有人占用的防空炮。",
+    badge: "对空/反AA",
+  },
+  support: {
+    subtitle: "医疗兵与支援兵主动丢医疗包、弹药箱的血量/备弹门槛、半径与冷却。",
+    badge: "支援道具",
+  },
+  vehicle_crew: {
+    subtitle: "移除 MarkV/A7V 白名单，支持本地人类司机载具补位与最多 8 席扫描。",
+    badge: "载具补位",
+  },
+  autoboard: {
+    subtitle: "让附近存活步兵人机主动上车补位（支持本地玩家驾驶载具）。",
+    badge: "就近上车",
+  },
+  dynamic_deploy: {
+    subtitle: "行动模式据点轮询与局部拥挤惩罚，缓解全员扎堆同一复活点。",
+    badge: "行动部署",
+  },
+  frontline_fix: {
+    subtitle: "修正行动进攻方在战区推进后继续滞留于已占领旧目标的问题（原子块）。",
+    badge: "前线推进",
+  },
+  stuck_recovery: {
+    subtitle: "加速低障碍/铁丝网卡死判定、缩短重寻路等待并优先侧向绕行。",
+    badge: "绕障脱困",
+  },
+};
+
+const PARAM_LABELS = {
+  max_distance_m: "距离上限",
+  contact_mode: "接触时长模式",
+  min_targets: "最少敌方目标数",
+  cooldown_ticks: "冷却时间",
+  heal_health_threshold: "医疗触发血量上限",
+  search_radius_m: "支援搜索半径",
+  max_vertical_diff_m: "允许高度差",
+  ammo_reserve_threshold: "弹药触发备弹上限",
+  remove_heal_score_bias: "移除医疗 -40 评分偏置",
+  max_seat_limit: "最大席位扫描上限",
+  max_horizontal_m: "自动上车水平距离",
+  max_altitude_m: "自动上车高度差",
+  team_vehicle_cap: "队伍载具人数阈值",
+  team_limit: "每队迫击炮上限",
+  disable_auto_refill: "禁止自动补弹（空弹自动离座）",
+  dismount_cooldown_ticks: "离座后再部署冷却",
+  failed_deploy_cooldown_ticks: "部署失败重试冷却",
+  poll_interval_ticks: "迫击炮状态轮询间隔",
+  post_shot_ticks: "开火后间隔",
+  no_discharge_retry_ticks: "未出弹重试间隔",
+  aa_acquisition_range_m: "防空炮索敌距离",
+  aa_priority_bonus: "防空炮优先加分",
+  near_best_ratio: "近优据点轮询比例",
+  crowding_weight: "局部拥挤惩罚权重",
+  crowding_cap: "局部拥挤惩罚上限",
+  allow_heavy_mg: "允许使用定点重机枪（Heavy MG）",
+  no_target_approach_m: "无目标主动接近半径",
+  standby_hold_m: "待机维持半径",
+  max_height_diff_m: "定点武器高度差上限",
+  sample_seconds: "停滞采样窗口",
+  min_progress_m: "最小有效位移",
+  total_stall_seconds: "累计停滞触发时间",
+  obstruction_retry_ticks: "障碍后重算延迟",
+  vault_fail_repath_ticks: "翻越失败重寻路延迟",
+  prefer_lateral_detour: "优先 ±90° / ±135° 侧向绕行",
+  enable_auto_spot: "启用原生主动标记（ActiveSpot）",
+  spot_infantry_range_m: "步兵标记距离上限",
+  spot_vehicle_range_m: "载具标记距离上限",
+  spot_aa_range_m: "占用中防空炮标记距离上限",
+  spot_bot_cooldown_ms: "单个人机标记冷却",
+  spot_target_cooldown_ms: "同一目标重复标记冷却",
+};
+
+const MOD_SWITCH_LABELS = {
+  Grenades: "手雷模块（Grenades）",
+  Support: "支援模块（Support）",
+  Vehicles: "地面载具（Vehicles）",
+  Behemoths: "战争巨兽（Behemoths）",
+  Aircraft: "飞机空战（Aircraft）",
+};
+
+const MODE_LABELS = {
+  Conquest0: "Conquest0 · 征服",
+  Breakthrough0: "Breakthrough0 · 行动/突破",
+  Rush0: "Rush0 · 突袭",
+  Domination0: "Domination0 · 抢攻",
+  TeamDeathMatch0: "TeamDeathMatch0 · 团队死斗",
+  Frontlines0: "Frontlines0 · 前线",
+};
+
+const CAVE_COLORS = {
+  vehicle_crew: "#d49b3b",
+  autoboard: "#5397c9",
+  support: "#4fa86a",
+  dynamic_deploy: "#9b7bd8",
+  fixed_weapons: "#db7b4b",
+  mortar_nerf: "#d95a50",
+  aircraft_anti_aa: "#49b3b8",
+  frontline_fix: "#d6c04f",
+  stuck_recovery: "#c96ea8",
+};
+
+const app = {
+  schema: null,
+  config: null,
+  savedSignature: "",
+  presets: [],
+  preview: null,
+  proxyStatus: null,
+  gameDir: "",
+  inspectData: null,
+  activeTab: "weapons",
+  activePreviewFile: "bf1bot_patches.txt",
+  previewTimer: null,
+};
+
+function deepClone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtBytes(n) {
+  if (n == null) return "—";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function fmtValueHint(key, val, spec) {
+  if (val == null) return "保留原值";
+  if (key.endsWith("_ticks")) {
+    return `${val} tick (≈ ${(val / 60).toFixed(2)} s)`;
+  }
+  if (key.endsWith("_ms")) {
+    return `${val} ms (${(val / 1000).toFixed(1)} s)`;
+  }
+  if (key.endsWith("_m") || key === "search_radius_m") {
+    return `${val} m`;
+  }
+  if (key.endsWith("_seconds")) {
+    return `${val} s`;
+  }
+  if (key === "heal_health_threshold") {
+    return `< ${val}% HP`;
+  }
+  if (key === "ammo_reserve_threshold") {
+    return `≤ ${val} 发`;
+  }
+  if (key === "team_limit") {
+    return val === 0 ? "0 席（禁止部署）" : `${val} 席 / 队`;
+  }
+  if (key === "near_best_ratio") {
+    return `${Math.round(val * 100)}%`;
+  }
+  if (key === "contact_mode") {
+    return val === "fast" ? "0.8s / 0.4s" : "5.0s / 2.25s（原版）";
+  }
+  if (spec && spec.type === "float") {
+    return String(val);
+  }
+  return String(val);
+}
+
+function floatStep(spec) {
+  const span = (spec.max ?? 1) - (spec.min ?? 0);
+  if (span <= 2) return 0.05;
+  if (span <= 15) return 0.5;
+  if (span <= 100) return 1;
+  return 25;
+}
+
+async function api(method, url, body = undefined) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(url, opts);
+  const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+  if (!resp.ok) {
+    const msg = data.error || (data.errors && data.errors.join("; ")) || `请求失败 (${resp.status})`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function toast(message, kind = "ok") {
+  const stack = document.getElementById("toastStack");
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 0.25s ease";
+    setTimeout(() => el.remove(), 260);
+  }, 3400);
+}
+
+function showGlobalBanner(messages) {
+  const banner = document.getElementById("globalBanner");
+  if (!messages || !messages.length) {
+    banner.classList.add("hidden");
+    banner.textContent = "";
+    return;
+  }
+  banner.classList.remove("hidden");
+  banner.innerHTML = messages.map((m) => `<div>• ${escapeHtml(m)}</div>`).join("");
+}
+
+function updateDirtyIndicator() {
+  const dirty = JSON.stringify(app.config) !== app.savedSignature;
+  document.getElementById("dirtyIndicator").classList.toggle("hidden", !dirty);
+}
+
+function switchTab(tabId) {
+  app.activeTab = tabId;
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("active", panel.id === `tab-${tabId}`);
+  });
+}
+
+function schedulePreview() {
+  updateDirtyIndicator();
+  renderWeaponMatrix();
+  renderNavBadges();
+  clearTimeout(app.previewTimer);
+  app.previewTimer = setTimeout(runPreview, 120);
+}
+
+async function runPreview() {
+  try {
+    const data = await api("POST", "/api/preview", { config: app.config });
+    app.preview = data;
+    renderTopStatus();
+    renderCaveAndDiff();
+    renderCodePreview();
+    if (!data.valid) {
+      showGlobalBanner(data.errors);
+    } else {
+      showGlobalBanner([]);
+    }
+  } catch (err) {
+    showGlobalBanner([err.message]);
+  }
+}
+
+/* ---------- Rendering: Top Status & Nav Badges ---------- */
+function renderTopStatus() {
+  const p = app.preview;
+  const pillVal = document.getElementById("pillValidation");
+  const pillCount = document.getElementById("pillPatchCount");
+  const pillCave = document.getElementById("pillCaveUsage");
+  const saveBtn = document.getElementById("btnSaveRepo");
+  const deployBtn = document.getElementById("btnDeployGame");
+
+  if (!p) return;
+  if (p.valid) {
+    pillVal.textContent = "校验通过";
+    pillVal.className = "pill pill-ok";
+    saveBtn.disabled = false;
+    deployBtn.disabled = false;
+  } else {
+    pillVal.textContent = `校验失败 (${p.errors.length})`;
+    pillVal.className = "pill pill-danger";
+    saveBtn.disabled = true;
+    deployBtn.disabled = true;
+  }
+
+  pillCount.textContent = `${p.row_count} / ${app.schema.baseline_rows} 条`;
+  if (p.cave_map) {
+    const used = p.cave_map.used_bytes;
+    const total = p.cave_map.size;
+    const pct = ((used / total) * 100).toFixed(1);
+    pillCave.textContent = `${used} / ${total} B`;
+    document.getElementById("sidebarCaveText").textContent = `${pct}%`;
+    document.getElementById("sidebarCaveFill").style.width = `${Math.min(100, (used / total) * 100)}%`;
+  }
+  if (p.diff) {
+    const totalDiff = p.diff.changed.length + p.diff.removed.length + p.diff.added.length;
+    document.getElementById("navBadgeDiff").textContent = totalDiff ? `${totalDiff} 改` : "同默认";
+  }
+}
+
+function renderNavBadges() {
+  if (!app.config) return;
+  const m = app.config.modules;
+  const countOn = (ids) => ids.filter((id) => m[id] && m[id].enabled).length;
+  document.getElementById("navBadgeWeapons").textContent =
+    `${countOn(MODULE_GROUPS.weapons)}/${MODULE_GROUPS.weapons.length}`;
+  document.getElementById("navBadgeSupport").textContent =
+    `${countOn(MODULE_GROUPS.support_vehicles)}/${MODULE_GROUPS.support_vehicles.length}`;
+  document.getElementById("navBadgeTactics").textContent =
+    `${countOn(MODULE_GROUPS.tactics)}/${MODULE_GROUPS.tactics.length}`;
+  const spotOn = app.config.spot.enable_auto_spot;
+  const badgeSpot = document.getElementById("navBadgeSpot");
+  badgeSpot.textContent = spotOn ? "ON" : "OFF";
+}
+
+/* ---------- Rendering: Weapon Capability Matrix ---------- */
+function renderWeaponMatrix() {
+  if (!app.config) return;
+  const m = app.config.modules;
+  const spot = app.config.spot;
+  const modSw = app.config.mod_config.bots_switches;
+
+  const mortarBanned = m.mortar_nerf.enabled && m.mortar_nerf.team_limit === 0;
+  const mortarLimited = m.mortar_nerf.enabled && m.mortar_nerf.team_limit > 0;
+  const mgAllowed = m.fixed_weapons.enabled && m.fixed_weapons.allow_heavy_mg;
+  const grenModOff = modSw.Grenades === false;
+
+  const tiles = [
+    {
+      name: "迫击炮 Mortar",
+      stateClass: mortarBanned ? "state-banned" : mortarLimited ? "state-limited" : "state-stock",
+      stateText: mortarBanned ? "已禁止" : mortarLimited ? `限 ${m.mortar_nerf.team_limit} 席` : "原版 8 席",
+      detail: m.mortar_nerf.enabled
+        ? (m.mortar_nerf.disable_auto_refill ? "禁自动补弹 · 离座冷却" : "允许补弹")
+        : "限制模块已关闭",
+      targetCard: "card-mod-mortar_nerf",
+      tab: "weapons",
+    },
+    {
+      name: "手雷 Grenades",
+      stateClass: grenModOff ? "state-banned" : m.grenades.enabled ? "state-active" : "state-stock",
+      stateText: grenModOff ? "模组关闭" : m.grenades.enabled ? "已强化" : "原版",
+      detail: m.grenades.enabled
+        ? `14–${m.grenades.max_distance_m}m · ≥${m.grenades.min_targets}目标 · ${m.grenades.cooldown_ticks}t`
+        : "原版 14–38m / ≥2目标",
+      targetCard: "card-mod-grenades",
+      tab: "weapons",
+    },
+    {
+      name: "定点重机枪 MG",
+      stateClass: mgAllowed ? "state-active" : "state-banned",
+      stateText: mgAllowed ? "允许上座" : "禁用/原版",
+      detail: m.fixed_weapons.enabled
+        ? `接近 ${m.fixed_weapons.no_target_approach_m}m · 维持 ${m.fixed_weapons.standby_hold_m}m`
+        : "定点武器模块已关闭",
+      targetCard: "card-mod-fixed_weapons",
+      tab: "weapons",
+    },
+    {
+      name: "防空炮 / 野战炮",
+      stateClass: m.fixed_weapons.enabled ? "state-active" : "state-stock",
+      stateText: m.fixed_weapons.enabled ? "主动上座" : "原版",
+      detail: m.aircraft_anti_aa.enabled
+        ? `飞机反AA ${m.aircraft_anti_aa.aa_acquisition_range_m}m`
+        : "飞机反AA已关闭",
+      targetCard: "card-mod-aircraft_anti_aa",
+      tab: "weapons",
+    },
+    {
+      name: "医疗 / 弹药包",
+      stateClass: modSw.Support === false ? "state-banned" : m.support.enabled ? "state-active" : "state-stock",
+      stateText: modSw.Support === false ? "模组关闭" : m.support.enabled ? "主动投放" : "原版",
+      detail: m.support.enabled
+        ? `<${m.support.heal_health_threshold}%血 · ≤${m.support.ammo_reserve_threshold}弹 · ${m.support.search_radius_m}m`
+        : "原版 <85% / ≤15 / 9m",
+      targetCard: "card-mod-support",
+      tab: "support_vehicles",
+    },
+    {
+      name: "载具与乘员补位",
+      stateClass: modSw.Vehicles === false ? "state-banned" : m.vehicle_crew.enabled ? "state-active" : "state-stock",
+      stateText: modSw.Vehicles === false ? "模组关闭" : m.vehicle_crew.enabled ? `至多 ${m.vehicle_crew.max_seat_limit} 席` : "原版",
+      detail: m.autoboard.enabled
+        ? `自动上车 ${m.autoboard.max_horizontal_m}m / 队上限 ${m.autoboard.team_vehicle_cap}`
+        : "自动上车已关闭",
+      targetCard: "card-mod-vehicle_crew",
+      tab: "support_vehicles",
+    },
+    {
+      name: "原生自动标记",
+      stateClass: spot.enable_auto_spot ? "state-active" : "state-stock",
+      stateText: spot.enable_auto_spot ? "已启用" : "已关闭",
+      detail: `步${spot.spot_infantry_range_m} / 车${spot.spot_vehicle_range_m} / AA${spot.spot_aa_range_m}m`,
+      targetCard: "spotConfigCard",
+      tab: "spot_mod",
+    },
+  ];
+
+  const container = document.getElementById("weaponMatrix");
+  container.innerHTML = tiles
+    .map(
+      (t, idx) => `
+      <div class="matrix-tile ${t.stateClass}" data-idx="${idx}">
+        <div class="matrix-top">
+          <span class="matrix-name">${escapeHtml(t.name)}</span>
+          <span class="matrix-state">${escapeHtml(t.stateText)}</span>
+        </div>
+        <div class="matrix-detail">${escapeHtml(t.detail)}</div>
+      </div>`
+    )
+    .join("");
+
+  container.querySelectorAll(".matrix-tile").forEach((el) => {
+    el.addEventListener("click", () => {
+      const tile = tiles[Number(el.dataset.idx)];
+      switchTab(tile.tab);
+      const card = document.getElementById(tile.targetCard);
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    });
+  });
+
+  // Update quick toggle button label
+  const banBtn = document.getElementById("btnToggleBanMortar");
+  banBtn.textContent = mortarBanned ? "恢复迫击炮（1 席/队）" : "一键禁迫击炮（0 席）";
+  const mgBtn = document.getElementById("btnToggleHeavyMg");
+  mgBtn.textContent = mgAllowed ? "禁用定点重机枪" : "允许定点重机枪";
+}
+
+/* ---------- Rendering: Module Cards ---------- */
+function renderModuleCard(modId) {
+  const spec = app.schema.modules[modId];
+  const cfg = app.config.modules[modId];
+  const meta = MODULE_META[modId] || { subtitle: "", badge: "模块" };
+  const enabled = Boolean(cfg.enabled);
+  const paramEntries = Object.entries(spec.parameters || {});
+
+  const card = document.createElement("div");
+  card.className = `card ${enabled ? "" : "module-disabled"}`;
+  card.id = `card-mod-${modId}`;
+
+  const head = document.createElement("div");
+  head.className = "card-head";
+  head.innerHTML = `
+    <div>
+      <h3>
+        <span>${escapeHtml(spec.title)}</span>
+        <span class="module-tag">${escapeHtml(meta.badge)}</span>
+      </h3>
+      <p class="muted">${escapeHtml(meta.subtitle)}</p>
+      <div class="module-meta">
+        <span>ID: <code>${escapeHtml(modId)}</code></span>
+        <span>·</span>
+        <span>原子补丁块: <strong>${spec.patch_count}</strong> 条</span>
+      </div>
+    </div>
+    <label class="switch" title="整体启用或关闭此原子补丁模块">
+      <input type="checkbox" ${enabled ? "checked" : ""}>
+      <span class="switch-slider"></span>
+    </label>
+  `;
+  const toggleInput = head.querySelector("input[type=checkbox]");
+  toggleInput.addEventListener("change", () => {
+    cfg.enabled = toggleInput.checked;
+    renderAllModuleGrids();
+    schedulePreview();
+  });
+  card.appendChild(head);
+
+  // Special status callouts
+  if (modId === "mortar_nerf" && enabled && cfg.team_limit === 0) {
+    const callout = document.createElement("div");
+    callout.className = "module-callout callout-danger";
+    callout.textContent = "当前每队上限为 0：人机将完全禁止通过部署路径架设迫击炮。";
+    card.appendChild(callout);
+  }
+  if (modId === "frontline_fix") {
+    const callout = document.createElement("div");
+    callout.className = `module-callout ${enabled ? "callout-ok" : ""}`;
+    callout.textContent = enabled
+      ? "已启用全部 9 条前线推进判定与日志补丁（仅作用于行动模式进攻方，保留防守、撤退与手动小队指令）。"
+      : "已关闭：行动模式进攻小队将恢复原版目标保持逻辑。";
+    card.appendChild(callout);
+  }
+
+  if (paramEntries.length > 0) {
+    const list = document.createElement("div");
+    list.className = "param-list";
+    for (const [key, pSpec] of paramEntries) {
+      list.appendChild(createParamControl(cfg, key, pSpec, !enabled));
+    }
+    card.appendChild(list);
+  }
+
+  return card;
+}
+
+function createParamControl(targetObj, key, spec, disabled) {
+  const row = document.createElement("div");
+  const label = PARAM_LABELS[key] || key;
+
+  if (spec.type === "bool") {
+    row.className = "param-row param-inline";
+    row.innerHTML = `
+      <div>
+        <div class="param-label">${escapeHtml(label)}</div>
+        <div class="param-desc">${escapeHtml(spec.description || "")}</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" ${targetObj[key] ? "checked" : ""} ${disabled ? "disabled" : ""}>
+        <span class="switch-slider"></span>
+      </label>
+    `;
+    const cb = row.querySelector("input");
+    cb.addEventListener("change", () => {
+      targetObj[key] = cb.checked;
+      schedulePreview();
+    });
+    return row;
+  }
+
+  row.className = "param-row";
+  const head = document.createElement("div");
+  head.className = "param-head";
+  const lblEl = document.createElement("span");
+  lblEl.className = "param-label";
+  lblEl.textContent = label;
+  const hintEl = document.createElement("span");
+  hintEl.className = "param-hint";
+  hintEl.textContent = fmtValueHint(key, targetObj[key], spec);
+  head.append(lblEl, hintEl);
+  row.appendChild(head);
+
+  if (spec.type === "enum") {
+    const seg = document.createElement("div");
+    seg.className = "segmented";
+    for (const choice of spec.choices) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.disabled = disabled;
+      btn.className = `seg-btn ${targetObj[key] === choice ? "active" : ""}`;
+      if (key === "max_distance_m") {
+        btn.textContent = `${choice} m`;
+      } else if (key === "contact_mode") {
+        btn.textContent = choice === "fast" ? "快速 (0.8 / 0.4s)" : "原版 (5.0 / 2.25s)";
+      } else {
+        btn.textContent = String(choice);
+      }
+      btn.addEventListener("click", () => {
+        targetObj[key] = choice;
+        seg.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        hintEl.textContent = fmtValueHint(key, choice, spec);
+        schedulePreview();
+      });
+      seg.appendChild(btn);
+    }
+    row.appendChild(seg);
+  } else {
+    // int or float slider + number input
+    const isInt = spec.type === "int";
+    const step = isInt ? (spec.max - spec.min >= 1000 ? 10 : 1) : floatStep(spec);
+    const wrap = document.createElement("div");
+    wrap.className = "slider-control";
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = String(spec.min);
+    slider.max = String(spec.max);
+    slider.step = String(step);
+    slider.value = String(targetObj[key]);
+    slider.disabled = disabled;
+
+    const num = document.createElement("input");
+    num.type = "number";
+    num.className = "num-input";
+    num.min = String(spec.min);
+    num.max = String(spec.max);
+    num.step = String(isInt ? 1 : step);
+    num.value = String(targetObj[key]);
+    num.disabled = disabled;
+
+    const applyNum = (raw) => {
+      const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
+      if (Number.isNaN(parsed)) return;
+      const clamped = Math.min(spec.max, Math.max(spec.min, parsed));
+      const finalVal = isInt ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
+      targetObj[key] = finalVal;
+      slider.value = String(finalVal);
+      num.value = String(finalVal);
+      hintEl.textContent = fmtValueHint(key, finalVal, spec);
+      if (key === "team_limit") {
+        // Re-render card callout when toggling mortar limit to/from 0
+        renderAllModuleGrids();
+      }
+      schedulePreview();
+    };
+
+    slider.addEventListener("input", () => applyNum(slider.value));
+    num.addEventListener("change", () => applyNum(num.value));
+    wrap.append(slider, num);
+    row.appendChild(wrap);
+  }
+
+  if (spec.description) {
+    const desc = document.createElement("div");
+    desc.className = "param-desc";
+    desc.textContent = spec.description;
+    row.appendChild(desc);
+  }
+  return row;
+}
+
+function renderAllModuleGrids() {
+  const renderGroup = (containerId, modIds) => {
+    const el = document.getElementById(containerId);
+    el.innerHTML = "";
+    for (const id of modIds) {
+      if (app.schema.modules[id]) {
+        el.appendChild(renderModuleCard(id));
+      }
+    }
+  };
+  renderGroup("weaponsModuleGrid", MODULE_GROUPS.weapons);
+  renderGroup("supportVehiclesGrid", MODULE_GROUPS.support_vehicles);
+  renderGroup("tacticsGrid", MODULE_GROUPS.tactics);
+}
+
+/* ---------- Rendering: Weapon Extensions ---------- */
+function renderWeaponExtensions() {
+  const grid = document.getElementById("weaponExtensionsGrid");
+  const list = app.schema.weapon_extensions || [];
+  grid.innerHTML = "";
+  for (const ext of list) {
+    const available = ext.status === "available";
+    const card = document.createElement("div");
+    card.className = `ext-card ${available ? "ext-available" : ""}`;
+    if (available) {
+      const checked = Boolean(app.config.weapon_extensions[ext.id]);
+      card.innerHTML = `
+        <div class="ext-head">
+          <strong>${escapeHtml(ext.title)}</strong>
+          <label class="switch">
+            <input type="checkbox" ${checked ? "checked" : ""}>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <p class="ext-desc">${escapeHtml(ext.description)}</p>
+        <div class="module-meta"><span>补丁数: ${ext.patch_count}</span></div>
+      `;
+      const cb = card.querySelector("input");
+      cb.addEventListener("change", () => {
+        if (cb.checked) app.config.weapon_extensions[ext.id] = true;
+        else delete app.config.weapon_extensions[ext.id];
+        schedulePreview();
+      });
+    } else {
+      card.innerHTML = `
+        <div class="ext-head">
+          <strong>${escapeHtml(ext.title)}</strong>
+          <span class="pill pill-info">预留扩展槽</span>
+        </div>
+        <p class="ext-desc">${escapeHtml(ext.description)}</p>
+      `;
+    }
+    grid.appendChild(card);
+  }
+}
+
+/* ---------- Rendering: AutoSpot + Proxy Status + Mod Config ---------- */
+function renderSpotAndModTab() {
+  // 1. AutoSpot card
+  const spotCard = document.getElementById("spotConfigCard");
+  spotCard.innerHTML = "";
+  const spotEnabled = Boolean(app.config.spot.enable_auto_spot);
+  const head = document.createElement("div");
+  head.className = "card-head";
+  head.innerHTML = `
+    <div>
+      <h3>v3.3 原生主动标记（ActiveSpot）</h3>
+      <p class="muted">通过代理层调用服务端原生 <code>ActiveSpot</code>，由游戏自己渲染 3D 红标与小地图红点。</p>
+    </div>
+    <label class="switch">
+      <input type="checkbox" ${spotEnabled ? "checked" : ""}>
+      <span class="switch-slider"></span>
+    </label>
+  `;
+  head.querySelector("input").addEventListener("change", (e) => {
+    app.config.spot.enable_auto_spot = e.target.checked;
+    renderSpotAndModTab();
+    schedulePreview();
+  });
+  spotCard.appendChild(head);
+
+  const spotList = document.createElement("div");
+  spotList.className = "param-list";
+  for (const [key, spec] of Object.entries(app.schema.spot)) {
+    if (key === "enable_auto_spot") continue;
+    spotList.appendChild(createParamControl(app.config.spot, key, spec, !spotEnabled));
+  }
+  spotCard.appendChild(spotList);
+
+  // 2. Proxy status card
+  renderProxyStatusCard();
+
+  // 3. Mod config card
+  const modCard = document.getElementById("modConfigCard");
+  modCard.innerHTML = `
+    <div class="card-head">
+      <div>
+        <h3>原模组配置（config.txt / [Bots] 开关）</h3>
+        <p class="muted">留空或选择「保留原值」时，部署不会改动游戏原有 <code>config.txt</code> 对应项；需在部署页勾选“同步更新 config.txt”才会写入。</p>
+      </div>
+    </div>
+  `;
+  const list = document.createElement("div");
+  list.className = "param-list";
+
+  // bots count
+  const botsRow = document.createElement("div");
+  botsRow.className = "param-row";
+  botsRow.innerHTML = `
+    <div class="param-head">
+      <span class="param-label">初始人机数量（bots）</span>
+      <span class="param-hint" id="modBotsHint">${app.config.mod_config.bots == null ? "保留原值" : `${app.config.mod_config.bots} 人机`}</span>
+    </div>
+    <div class="dir-bar">
+      <input type="number" id="modBotsInput" min="0" max="255" placeholder="留空 = 保留文件现有值" value="${app.config.mod_config.bots ?? ""}">
+      <button type="button" class="btn btn-ghost btn-sm" id="btnClearModBots">保留原值</button>
+    </div>
+  `;
+  const botsInput = botsRow.querySelector("#modBotsInput");
+  const botsHint = botsRow.querySelector("#modBotsHint");
+  botsInput.addEventListener("change", () => {
+    const raw = botsInput.value.trim();
+    if (raw === "") {
+      app.config.mod_config.bots = null;
+    } else {
+      const n = Math.max(0, Math.min(255, parseInt(raw, 10) || 0));
+      app.config.mod_config.bots = n;
+      botsInput.value = String(n);
+    }
+    botsHint.textContent = app.config.mod_config.bots == null ? "保留原值" : `${app.config.mod_config.bots} 人机`;
+    schedulePreview();
+  });
+  botsRow.querySelector("#btnClearModBots").addEventListener("click", () => {
+    app.config.mod_config.bots = null;
+    botsInput.value = "";
+    botsHint.textContent = "保留原值";
+    schedulePreview();
+  });
+  list.appendChild(botsRow);
+
+  // mode selector
+  const modeRow = document.createElement("div");
+  modeRow.className = "param-row";
+  const modeChoices = app.schema.mod_config.mode.choices || [];
+  modeRow.innerHTML = `
+    <div class="param-head">
+      <span class="param-label">默认对局模式（mode）</span>
+      <span class="param-hint">${escapeHtml(app.config.mod_config.mode || "保留原值")}</span>
+    </div>
+    <select id="modModeSelect">
+      <option value="">（保留文件现有值）</option>
+      ${modeChoices
+        .map(
+          (m) =>
+            `<option value="${escapeHtml(m)}" ${app.config.mod_config.mode === m ? "selected" : ""}>${escapeHtml(MODE_LABELS[m] || m)}</option>`
+        )
+        .join("")}
+    </select>
+  `;
+  modeRow.querySelector("#modModeSelect").addEventListener("change", (e) => {
+    app.config.mod_config.mode = e.target.value || null;
+    modeRow.querySelector(".param-hint").textContent = app.config.mod_config.mode || "保留原值";
+    schedulePreview();
+  });
+  list.appendChild(modeRow);
+
+  // [Bots] tri-state switches
+  for (const swName of Object.keys(app.schema.mod_config.bots_switches)) {
+    const swRow = document.createElement("div");
+    swRow.className = "param-row param-inline";
+    const curVal = app.config.mod_config.bots_switches[swName];
+    swRow.innerHTML = `
+      <div>
+        <div class="param-label">${escapeHtml(MOD_SWITCH_LABELS[swName] || swName)}</div>
+        <div class="param-desc">[Bots] ${escapeHtml(swName)} 原生配置开关</div>
+      </div>
+      <div class="segmented">
+        <button type="button" class="seg-btn ${curVal === null ? "active" : ""}" data-v="null">保留</button>
+        <button type="button" class="seg-btn ${curVal === true ? "active-ok" : ""}" data-v="true">开启</button>
+        <button type="button" class="seg-btn ${curVal === false ? "active-danger" : ""}" data-v="false">关闭</button>
+      </div>
+    `;
+    swRow.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const raw = btn.dataset.v;
+        app.config.mod_config.bots_switches[swName] = raw === "null" ? null : raw === "true";
+        renderSpotAndModTab();
+        schedulePreview();
+      });
+    });
+    list.appendChild(swRow);
+  }
+
+  modCard.appendChild(list);
+}
+
+function renderProxyStatusCard() {
+  const card = document.getElementById("proxyStatusCard");
+  const st = app.proxyStatus;
+  const compileCmd = "powershell -ExecutionPolicy Bypass -File .\\proxy\\build.ps1";
+  if (!st) {
+    card.innerHTML = `<div class="card-head"><h3>代理 DLL 编译状态</h3></div><p class="muted">检查中…</p>`;
+    return;
+  }
+  const hasDll = st.dll && st.dll.exists;
+  const needsBuild = st.needs_recompile;
+  const badgeClass = !hasDll ? "pill-warn" : needsBuild ? "pill-warn" : "pill-ok";
+  const badgeText = !hasDll ? "尚未本地编译" : needsBuild ? "源码已更新，需重编译" : "最新可用";
+
+  card.innerHTML = `
+    <div class="card-head">
+      <div>
+        <h3>代理 DLL 状态（proxy/dinput8.dll）</h3>
+        <p class="muted">自定义自动标记距离与冷却由新版 <code>proxy.c</code> 读取；若仅使用默认 175/425/500m 与 6/7.5s 冷却，原 v3.3 代理仍可直接工作。</p>
+      </div>
+      <span class="pill ${badgeClass}">${badgeText}</span>
+    </div>
+    <div class="module-callout ${needsBuild ? "callout-warn" : "callout-ok"}">
+      ${hasDll ? `已编译产物体积：${fmtBytes(st.dll.size)}。` : "仓库按规则不包含编译后的 dinput8.dll。"}
+      ${st.gcc_available ? `已检测到 gcc：${escapeHtml(st.gcc_path)}` : "当前环境未检测到 MSYS2 gcc，请在安装 MSYS2 ucrt64 的环境下运行下方命令编译。"}
+    </div>
+    <div class="cmd-copy-row">
+      <div class="cmd-box">${escapeHtml(compileCmd)}</div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btnCopyBuildCmd">复制命令</button>
+    </div>
+  `;
+  card.querySelector("#btnCopyBuildCmd").addEventListener("click", () => {
+    navigator.clipboard.writeText(compileCmd).then(() => toast("已复制编译命令"));
+  });
+
+  // Update deploy checkbox hint too
+  const chkProxy = document.getElementById("chkCopyProxyDll");
+  const hintProxy = document.getElementById("copyProxyHint");
+  if (chkProxy && hintProxy) {
+    chkProxy.disabled = !hasDll;
+    if (!hasDll) {
+      chkProxy.checked = false;
+      hintProxy.textContent = "（需先编译生成 proxy/dinput8.dll）";
+    } else {
+      hintProxy.textContent = `（${fmtBytes(st.dll.size)}）`;
+    }
+  }
+}
+
+/* ---------- Rendering: Presets ---------- */
+function renderPresets() {
+  // Quick dropdown
+  const sel = document.getElementById("quickPresetSelect");
+  const prevVal = sel.value;
+  sel.innerHTML = app.presets
+    .map((p) => `<option value="${escapeHtml(p.id)}">${p.builtin ? "[内置] " : "[自定义] "}${escapeHtml(p.name)}</option>`)
+    .join("");
+  if (app.presets.some((p) => p.id === prevVal)) sel.value = prevVal;
+
+  // Full grid
+  const grid = document.getElementById("presetGrid");
+  grid.innerHTML = "";
+  for (const preset of app.presets) {
+    const card = document.createElement("div");
+    card.className = "preset-card";
+    card.innerHTML = `
+      <div>
+        <h4>
+          <span>${escapeHtml(preset.name)}</span>
+          <span class="pill ${preset.builtin ? "pill-info" : "pill-warn"}">${preset.builtin ? "内置" : "自定义"}</span>
+        </h4>
+        <p>${escapeHtml(preset.description || "无描述")}</p>
+      </div>
+      <div class="preset-actions">
+        <button type="button" class="btn btn-secondary btn-sm btn-load">加载此预设</button>
+        ${preset.builtin ? "" : `<button type="button" class="btn btn-danger btn-sm btn-del">删除</button>`}
+      </div>
+    `;
+    card.querySelector(".btn-load").addEventListener("click", () => applyPresetById(preset.id));
+    const delBtn = card.querySelector(".btn-del");
+    if (delBtn) {
+      delBtn.addEventListener("click", async () => {
+        try {
+          await api("DELETE", `/api/presets/${encodeURIComponent(preset.id)}`);
+          toast(`已删除预设「${preset.name}」`, "warn");
+          await refreshPresets();
+        } catch (err) {
+          toast(err.message, "danger");
+        }
+      });
+    }
+    grid.appendChild(card);
+  }
+}
+
+function applyPresetById(id) {
+  const preset = app.presets.find((p) => p.id === id);
+  if (!preset) return;
+  app.config = deepClone(preset.config);
+  renderAllControls();
+  schedulePreview();
+  toast(`已套用预设「${preset.name}」`);
+}
+
+/* ---------- Rendering: Cave Map, Diff & Preview ---------- */
+function renderCaveAndDiff() {
+  const p = app.preview;
+  const bar = document.getElementById("caveBar");
+  const legend = document.getElementById("caveLegend");
+  const summary = document.getElementById("caveSummaryLine");
+  const diffPills = document.getElementById("diffSummaryPills");
+  const diffDetail = document.getElementById("diffDetail");
+
+  if (!p || !p.cave_map) {
+    bar.innerHTML = "";
+    legend.innerHTML = "";
+    summary.textContent = p && !p.valid ? "当前配置校验未通过，无法生成内存分布。" : "暂无数据";
+    diffPills.innerHTML = "";
+    diffDetail.innerHTML = "";
+    return;
+  }
+
+  const cm = p.cave_map;
+  const maxGap = cm.free_gaps.reduce((acc, g) => Math.max(acc, g.size), 0);
+  summary.textContent = `总容量 ${cm.size} B · 已占用 ${cm.used_bytes} B · 空闲 ${cm.free_bytes} B · 最大连续空闲块 ${maxGap} B`;
+
+  const allSegs = [
+    ...cm.allocations.map((a) => ({ ...a, free: false })),
+    ...cm.free_gaps.map((g) => ({ ...g, free: true, module: "free" })),
+  ].sort((a, b) => parseInt(a.start_rva, 16) - parseInt(b.start_rva, 16));
+
+  bar.innerHTML = allSegs
+    .map((s) => {
+      const pct = (s.size / cm.size) * 100;
+      const color = s.free ? "" : CAVE_COLORS[s.module] || "#6f8299";
+      const title = s.free
+        ? `空闲区 ${s.start_rva}–${s.end_rva} (${s.size} B)`
+        : `${app.schema.modules[s.module]?.title || s.module}: ${s.start_rva}–${s.end_rva} (${s.size} B)`;
+      return `<div class="cave-seg ${s.free ? "cave-seg-free" : ""}" style="width:${pct.toFixed(4)}%;${color ? `background:${color}` : ""}" title="${escapeHtml(title)}"></div>`;
+    })
+    .join("");
+
+  const modTotals = new Map();
+  for (const a of cm.allocations) {
+    modTotals.set(a.module, (modTotals.get(a.module) || 0) + a.size);
+  }
+  legend.innerHTML =
+    Array.from(modTotals.entries())
+      .map(
+        ([mod, bytes]) => `
+        <span class="legend-item">
+          <span class="legend-swatch" style="background:${CAVE_COLORS[mod] || "#6f8299"}"></span>
+          <span>${escapeHtml(app.schema.modules[mod]?.title || mod)} (${bytes} B)</span>
+        </span>`
+      )
+      .join("") +
+    `<span class="legend-item"><span class="legend-swatch cave-seg-free" style="border:1px solid #394657"></span><span>空闲 (${cm.free_bytes} B)</span></span>`;
+
+  if (p.diff) {
+    const d = p.diff;
+    diffPills.innerHTML = `
+      <span class="pill pill-mono">未变 ${d.unchanged}</span>
+      ${d.changed.length ? `<span class="pill pill-warn pill-mono">修改 ${d.changed.length}</span>` : ""}
+      ${d.removed.length ? `<span class="pill pill-danger pill-mono">禁用 ${d.removed.length}</span>` : ""}
+      ${d.added.length ? `<span class="pill pill-ok pill-mono">新增 ${d.added.length}</span>` : ""}
+      ${d.no_ops.length ? `<span class="pill pill-info pill-mono">原版等值 ${d.no_ops.length}</span>` : ""}
+    `;
+    const chips = [
+      ...d.changed.map((r) => `<span class="rva-chip chip-changed">改 ${escapeHtml(r)}</span>`),
+      ...d.removed.map((r) => `<span class="rva-chip chip-removed">关 ${escapeHtml(r)}</span>`),
+      ...d.added.map((r) => `<span class="rva-chip chip-added">增 ${escapeHtml(r)}</span>`),
+    ];
+    diffDetail.innerHTML = chips.length
+      ? chips.join("")
+      : `<span class="muted">当前补丁表与 v3.3 97 条标准基线逐字节一致。</span>`;
+  }
+}
+
+function renderCodePreview() {
+  const el = document.getElementById("codePreview");
+  if (!app.preview || !app.preview.files) {
+    el.textContent = app.preview && !app.preview.valid
+      ? `配置校验失败：\n${app.preview.errors.join("\n")}`
+      : "暂无预览内容";
+    return;
+  }
+  el.textContent = app.preview.files[app.activePreviewFile] ?? "";
+}
+
+/* ---------- Rendering: Game Directory Inspection & Backups ---------- */
+function renderGameInspection() {
+  const d = app.inspectData;
+  const grid = document.getElementById("gameFilesGrid");
+  const statusPill = document.getElementById("inspectStatusPill");
+  const logBox = document.getElementById("patchLogSummary");
+  const backupsEl = document.getElementById("backupsList");
+  const backupPill = document.getElementById("backupCountPill");
+  const logSel = document.getElementById("runtimeLogSelect");
+
+  if (!d) return;
+  const hasExe = d.files["BF1OFFLINE.exe"]?.exists;
+  const hasBot = d.files["bf1bot.dll"]?.exists;
+  statusPill.textContent = hasExe && hasBot ? "已识别游戏目录" : "部分核心文件缺失";
+  statusPill.className = `pill ${hasExe && hasBot ? "pill-ok" : "pill-warn"}`;
+
+  grid.innerHTML = Object.entries(d.files)
+    .map(([name, info]) => {
+      return `
+        <div class="file-status-item ${info.exists ? "exists" : "missing"}">
+          <span class="file-status-name">${escapeHtml(name)}</span>
+          <span class="file-status-meta">${info.exists ? (info.size != null ? fmtBytes(info.size) : "目录存在") : "未找到"}</span>
+        </div>`;
+    })
+    .join("");
+
+  if (d.patch_log) {
+    const pl = d.patch_log;
+    logBox.classList.remove("hidden");
+    const wd = pl.watchdog ? `applied=${pl.watchdog.applied} / total=${pl.watchdog.total}` : "未记录";
+    const sh = pl.spot_hooks
+      ? `${pl.spot_hooks.status || "ok"}${pl.spot_hooks.watchdog ? ` (intact ${pl.spot_hooks.watchdog.intact}/${pl.spot_hooks.watchdog.total})` : ""}`
+      : "未启用";
+    const sc = pl.spot_config
+      ? `步${pl.spot_config.inf}m / 车${pl.spot_config.veh}m / AA${pl.spot_config.aa}m · 冷却 ${pl.spot_config.bot_cd}/${pl.spot_config.target_cd}ms`
+      : "默认 v3.3";
+    const ss = pl.spot_stats
+      ? `总计 ${pl.spot_stats.total}（步 ${pl.spot_stats.infantry} / 车 ${pl.spot_stats.vehicle} / AA ${pl.spot_stats.aa}）`
+      : "暂无采样";
+    logBox.innerHTML = `
+      <div><strong>最新代理日志（PID ${escapeHtml(pl.pid ?? "?")} · ${escapeHtml(pl.version || "build " + (pl.build ?? "?"))}）</strong></div>
+      <div>Watchdog：<code>${escapeHtml(wd)}</code> · 还原告警：<code>${pl.reverted.length}</code></div>
+      <div>标记钩子：<code>${escapeHtml(sh)}</code> · 引擎：<code>${escapeHtml(pl.spot_engine || "—")}</code></div>
+      <div>生效参数：<code>${escapeHtml(sc)}</code></div>
+      <div>最新标记统计：<code>${escapeHtml(ss)}</code></div>
+    `;
+  } else {
+    logBox.classList.add("hidden");
+  }
+
+  backupPill.textContent = `${d.backups.length} 份`;
+  if (!d.backups.length) {
+    backupsEl.innerHTML = `<div class="empty-state">尚无历史备份，首次安全部署时将自动创建。</div>`;
+  } else {
+    backupsEl.innerHTML = "";
+    for (const bk of d.backups) {
+      const row = document.createElement("div");
+      row.className = "backup-row";
+      row.innerHTML = `
+        <div>
+          <div class="backup-id">${escapeHtml(bk.id)}</div>
+          <div class="backup-files">备份文件：${escapeHtml(bk.files.join(", ") || "（新建前为空）")}</div>
+        </div>
+        <button type="button" class="btn btn-outline-warn btn-sm">回滚到此版本</button>
+      `;
+      row.querySelector("button").addEventListener("click", async () => {
+        try {
+          const res = await api("POST", "/api/game-dir/rollback", {
+            game_dir: d.game_dir,
+            backup_id: bk.id,
+          });
+          toast(`已回滚至备份 ${res.backup_id}`);
+          await inspectGameDir(d.game_dir);
+        } catch (err) {
+          toast(err.message, "danger");
+        }
+      });
+      backupsEl.appendChild(row);
+    }
+  }
+
+  // Runtime logs dropdown
+  if (d.runtime_logs && d.runtime_logs.length) {
+    logSel.innerHTML = d.runtime_logs
+      .map(
+        (l) =>
+          `<option value="${escapeHtml(l.path)}">${escapeHtml(l.name)} (${fmtBytes(l.size)})</option>`
+      )
+      .join("");
+  } else {
+    logSel.innerHTML = `<option value="">（未在 reports/ 下发现 runtime_*.log）</option>`;
+  }
+}
+
+function renderLogVerification(res) {
+  const box = document.getElementById("logVerifyResult");
+  const grid = document.getElementById("logKpiGrid");
+  const raw = document.getElementById("logRawReport");
+  box.classList.remove("hidden");
+
+  const m = res.metrics || {};
+  const ev = m.events || {};
+  const mv = m.movement || {};
+  const ss = res.spot_stats;
+  const kpis = [
+    {
+      label: "活动窗口",
+      value: m.active_minutes != null ? `${m.active_minutes.toFixed(2)} min` : "—",
+      sub: `人机数: ${(m.effective_bots || []).join(", ") || "未记录"}`,
+    },
+    {
+      label: "手雷准备 / 投掷",
+      value: `${ev.grenade_prepare?.count ?? 0} / ${ev.grenade_native_throw_input?.count ?? 0}`,
+      sub: ev.grenade_prepare?.per_minute != null ? `${ev.grenade_prepare.per_minute.toFixed(1)}/min` : "—",
+    },
+    {
+      label: "医疗 / 弹药投放",
+      value: `${ev.heal?.count ?? 0} / ${ev.ammo?.count ?? 0}`,
+      sub: `救人: ${ev.revive?.count ?? 0}`,
+    },
+    {
+      label: "载具补位 / 自动上车",
+      value: `${ev.vehicle_crew_plan?.count ?? 0} / ${m.autoboard_confirmed ?? 0}`,
+      sub: `迫击炮部署: ${m.telemetry?.mortar_deploy_begin ?? 0}`,
+    },
+    {
+      label: "卡死次数 / 中位耗时",
+      value: `${mv.stalls ?? 0}`,
+      sub: mv.stall_median_seconds != null ? `中位 ${mv.stall_median_seconds.toFixed(2)} s` : "无卡死记录",
+    },
+    {
+      label: "原生标记（spot_stats）",
+      value: ss ? `${ss.total}` : "—",
+      sub: ss ? `步${ss.infantry} / 车${ss.vehicle} / AA${ss.aa}` : "同 PID 未见标记统计",
+    },
+  ];
+  grid.innerHTML = kpis
+    .map(
+      (k) => `
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(k.label)}</div>
+        <div class="kpi-value">${escapeHtml(k.value)}</div>
+        <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+      </div>`
+    )
+    .join("");
+  raw.textContent = res.report || "";
+}
+
+function renderAllControls() {
+  renderWeaponMatrix();
+  renderAllModuleGrids();
+  renderWeaponExtensions();
+  renderSpotAndModTab();
+  renderNavBadges();
+}
+
+/* ---------- Actions & API Flows ---------- */
+async function refreshPresets() {
+  const data = await api("GET", "/api/presets");
+  app.presets = data.presets || [];
+  renderPresets();
+}
+
+async function inspectGameDir(dir) {
+  if (!dir || !dir.trim()) {
+    toast("请先输入游戏根目录路径", "warn");
+    return;
+  }
+  try {
+    const data = await api("POST", "/api/game-dir/inspect", { game_dir: dir.trim() });
+    app.gameDir = data.game_dir;
+    document.getElementById("gameDirInput").value = data.game_dir;
+    app.inspectData = data;
+    renderGameInspection();
+    toast("游戏目录扫描完成");
+  } catch (err) {
+    toast(err.message, "danger");
+  }
+}
+
+async function saveToRepo() {
+  try {
+    const res = await api("POST", "/api/save-repo", { config: app.config });
+    app.savedSignature = JSON.stringify(app.config);
+    updateDirtyIndicator();
+    document.getElementById("configSourceBadge").textContent = "来源: patches/";
+    toast(`已保存到仓库 patches/（共 ${res.row_count} 条补丁 + bf1bot_spot.ini）`);
+  } catch (err) {
+    toast(err.message, "danger");
+  }
+}
+
+async function deployToGame() {
+  const dir = document.getElementById("gameDirInput").value.trim();
+  if (!dir) {
+    switchTab("deploy");
+    document.getElementById("gameDirInput").focus();
+    toast("请先填写目标游戏根目录后再部署", "warn");
+    return;
+  }
+  try {
+    const res = await api("POST", "/api/game-dir/deploy", {
+      config: app.config,
+      game_dir: dir,
+      write_mod_config: document.getElementById("chkWriteModConfig").checked,
+      copy_proxy_dll: document.getElementById("chkCopyProxyDll").checked,
+    });
+    toast(`部署成功！已写入 ${res.written.join(", ")}（备份 ID: ${res.backup_id}）`);
+    await inspectGameDir(res.game_dir);
+  } catch (err) {
+    toast(err.message, "danger");
+  }
+}
+
+function bindEvents() {
+  // Sidebar navigation
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  // Top bar actions
+  document.getElementById("btnApplyPreset").addEventListener("click", () => {
+    applyPresetById(document.getElementById("quickPresetSelect").value);
+  });
+  document.getElementById("btnResetDefault").addEventListener("click", () => {
+    app.config = deepClone(app.schema.default_config);
+    renderAllControls();
+    schedulePreview();
+    toast("已恢复 v3.3 默认配置");
+  });
+  document.getElementById("btnSaveRepo").addEventListener("click", saveToRepo);
+  document.getElementById("btnSaveRepoSecondary").addEventListener("click", saveToRepo);
+  document.getElementById("btnQuickDeploy").addEventListener("click", () => {
+    if (document.getElementById("gameDirInput").value.trim()) {
+      switchTab("deploy");
+      deployToGame();
+    } else {
+      switchTab("deploy");
+      document.getElementById("gameDirInput").focus();
+      toast("请在下方输入游戏根目录并确认选项后部署", "warn");
+    }
+  });
+
+  // Quick weapon toolbar buttons
+  document.getElementById("btnToggleBanMortar").addEventListener("click", () => {
+    const mortar = app.config.modules.mortar_nerf;
+    if (mortar.enabled && mortar.team_limit === 0) {
+      mortar.team_limit = 1;
+      toast("已恢复每队 1 席迫击炮");
+    } else {
+      mortar.enabled = true;
+      mortar.team_limit = 0;
+      mortar.disable_auto_refill = true;
+      toast("已禁止人机架设迫击炮（每队上限 0）", "warn");
+    }
+    renderAllModuleGrids();
+    schedulePreview();
+  });
+
+  document.getElementById("btnToggleHeavyMg").addEventListener("click", () => {
+    const fw = app.config.modules.fixed_weapons;
+    fw.enabled = true;
+    fw.allow_heavy_mg = !fw.allow_heavy_mg;
+    renderAllModuleGrids();
+    schedulePreview();
+    toast(fw.allow_heavy_mg ? "已允许人机使用定点重机枪" : "已禁用定点重机枪（保留 AA 与野战炮）");
+  });
+
+  // Save custom preset
+  const form = document.getElementById("savePresetForm");
+  document.getElementById("btnOpenSavePreset").addEventListener("click", () => {
+    form.classList.toggle("hidden");
+    if (!form.classList.contains("hidden")) {
+      document.getElementById("presetNameInput").focus();
+    }
+  });
+  document.getElementById("btnCancelSavePreset").addEventListener("click", () => {
+    form.classList.add("hidden");
+  });
+  document.getElementById("btnConfirmSavePreset").addEventListener("click", async () => {
+    const name = document.getElementById("presetNameInput").value.trim();
+    const desc = document.getElementById("presetDescInput").value.trim();
+    if (!name) {
+      toast("请输入预设名称", "warn");
+      return;
+    }
+    try {
+      const saved = await api("POST", "/api/presets", { name, description: desc, config: app.config });
+      document.getElementById("presetNameInput").value = "";
+      document.getElementById("presetDescInput").value = "";
+      form.classList.add("hidden");
+      await refreshPresets();
+      document.getElementById("quickPresetSelect").value = saved.id;
+      toast(`已保存自定义预设「${saved.name}」`);
+    } catch (err) {
+      toast(err.message, "danger");
+    }
+  });
+
+  // Preview file tabs
+  document.querySelectorAll(".code-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      app.activePreviewFile = btn.dataset.file;
+      document.querySelectorAll(".code-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      renderCodePreview();
+    });
+  });
+  document.getElementById("btnCopyPreview").addEventListener("click", () => {
+    const text = document.getElementById("codePreview").textContent;
+    navigator.clipboard.writeText(text).then(() => toast(`已复制 ${app.activePreviewFile}`));
+  });
+
+  // Game dir actions
+  document.getElementById("btnInspectDir").addEventListener("click", () => {
+    inspectGameDir(document.getElementById("gameDirInput").value);
+  });
+  document.getElementById("btnLoadFromGame").addEventListener("click", async () => {
+    const dir = document.getElementById("gameDirInput").value.trim();
+    if (!dir) {
+      toast("请先输入游戏根目录", "warn");
+      return;
+    }
+    try {
+      const res = await api("POST", "/api/game-dir/load", { game_dir: dir });
+      app.config = res.config;
+      renderAllControls();
+      schedulePreview();
+      toast("已从游戏目录载入当前生效配置");
+    } catch (err) {
+      toast(err.message, "danger");
+    }
+  });
+  document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
+
+  // Runtime log verify
+  document.getElementById("btnVerifyLog").addEventListener("click", async () => {
+    const manual = document.getElementById("manualLogPathInput").value.trim();
+    const selected = document.getElementById("runtimeLogSelect").value.trim();
+    const gameDir = document.getElementById("gameDirInput").value.trim();
+    const payload = {};
+    if (manual || selected) payload.log_path = manual || selected;
+    if (gameDir) payload.game_dir = gameDir;
+    if (!payload.log_path && !payload.game_dir) {
+      toast("请先扫描游戏目录或指定一份 runtime_*.log 路径", "warn");
+      return;
+    }
+    try {
+      const res = await api("POST", "/api/logs/verify", payload);
+      renderLogVerification(res);
+      toast(`已完成日志验收（PID ${res.pid ?? "?"}）`);
+    } catch (err) {
+      toast(err.message, "danger");
+    }
+  });
+}
+
+async function init() {
+  bindEvents();
+  try {
+    const [schema, state, presetsData, proxyStatus] = await Promise.all([
+      api("GET", "/api/schema"),
+      api("GET", "/api/state"),
+      api("GET", "/api/presets"),
+      api("POST", "/api/proxy/status"),
+    ]);
+    app.schema = schema;
+    app.config = state.config;
+    app.savedSignature = JSON.stringify(state.config);
+    app.presets = presetsData.presets || [];
+    app.proxyStatus = proxyStatus;
+
+    document.getElementById("brandSub").textContent =
+      `BF1BOT v0.3 · ${schema.version}（${schema.baseline_rows} 条热补丁 + 原生标记）`;
+    document.getElementById("configSourceBadge").textContent =
+      state.config_source === "repo" ? "来源: patches/" : "来源: 内置基线";
+
+    if (state.load_error) {
+      toast(`读取仓库配置异常，已回退基线：${state.load_error}`, "warn");
+    }
+    if (state.game_dir) {
+      app.gameDir = state.game_dir;
+      document.getElementById("gameDirInput").value = state.game_dir;
+    }
+
+    renderPresets();
+    renderAllControls();
+    await runPreview();
+
+    if (state.game_dir) {
+      inspectGameDir(state.game_dir).catch(() => {});
+    }
+  } catch (err) {
+    showGlobalBanner([`初始化失败：${err.message}`]);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", init);
