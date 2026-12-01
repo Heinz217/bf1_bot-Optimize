@@ -24,6 +24,7 @@ dinput8.dll
 
 # ---- 游戏运行日志 / 临时测试目录 ----
 *.log
+bf1bot_logs/
 reports/
 harness-test*/
 expect-test/
@@ -45,8 +46,7 @@ venv/
 Thumbs.db
 desktop.ini
 
-*.dll
-*.exe
-*.zip
-*.o
-*.log
+# ---- GUI 本地状态 / 用户预设 / 诊断日志 ----
+gui/.gui_state.json
+gui/presets/user/
+bf1bot_logs/

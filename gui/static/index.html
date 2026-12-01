@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BF1BOT AI 战术配置台 · v3.4</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5' stroke='%23ebb656' stroke-width='2' fill='%2311161c'/%3E%3Ccircle cx='14' cy='14' r='4.5' stroke='%23ebb656' stroke-width='1.8' fill='none'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <polygon points="14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5" stroke="currentColor" stroke-width="1.8" fill="rgba(212,155,59,0.14)"/>
+            <circle cx="14" cy="14" r="4.5" stroke="currentColor" stroke-width="1.6"/>
+            <line x1="14" y1="5" x2="14" y2="9.5" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="14" y1="18.5" x2="14" y2="23" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="5.5" y1="14" x2="9.5" y2="14" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="18.5" y1="14" x2="22.5" y2="14" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">BF1BOT AI 战术配置台</div>
+          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.4（107 条热补丁 + 原生标记）</div>
+        </div>
+      </div>
+
+      <div class="topbar-presets">
+        <label class="sr-only" for="quickPresetSelect">快速预设</label>
+        <select id="quickPresetSelect" class="select-compact" title="选择预设配置"></select>
+        <button id="btnApplyPreset" class="btn btn-ghost btn-sm" type="button">套用预设</button>
+        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.4 默认 107 条与标准标记参数">恢复默认</button>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="status-cluster">
+          <span class="pill pill-neutral" id="pillValidation">校验中…</span>
+          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 107 条</span>
+          <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
+        </div>
+        <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到仓库</button>
+        <button id="btnQuickDeploy" class="btn btn-primary" type="button">部署到游戏</button>
+      </div>
+    </header>
+
+    <!-- Validation Error Banner -->
+    <div id="globalBanner" class="global-banner hidden" role="alert"></div>
+
+    <!-- Main Layout -->
+    <div class="workspace">
+      <!-- Left Navigation Rail -->
+      <aside class="sidebar" aria-label="功能导航">
+        <nav class="nav-list">
+          <button class="nav-item active" data-tab="weapons" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="10" cy="10" r="6.5"/>
+                <circle cx="10" cy="10" r="2"/>
+                <path d="M10 1.5v3M10 15.5v3M1.5 10h3M15.5 10h3"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>武器与装备权限</strong>
+              <small>手雷 · 迫击炮 · 定点 · 反AA</small>
+            </span>
+            <span class="nav-badge" id="navBadgeWeapons">4/4</span>
+          </button>
+
+          <button class="nav-item" data-tab="support_vehicles" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
+                <path d="M10 7.5v5M7.5 10h5"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>支援与载具补位</strong>
+              <small>医疗弹药 · 席位 · 自动上车</small>
+            </span>
+            <span class="nav-badge" id="navBadgeSupport">3/3</span>
+          </button>
+
+          <button class="nav-item" data-tab="tactics" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M3 15l4.5-4.5 3 3L17 6"/>
+                <path d="M13 6h4v4"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>前线部署与翻越脱困</strong>
+              <small>动态部署 · 推进 · 绕障 · 翻越</small>
+            </span>
+            <span class="nav-badge" id="navBadgeTactics">4/4</span>
+          </button>
+
+          <button class="nav-item" data-tab="spot_mod" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M2 10s3.2-5 8-5 8 5 8 5-3.2 5-8 5-8-5-8-5z"/>
+                <circle cx="10" cy="10" r="2.2"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>自动标记与模组开关</strong>
+              <small>ActiveSpot INI · config.txt</small>
+            </span>
+            <span class="nav-badge" id="navBadgeSpot">ON</span>
+          </button>
+
+          <div class="nav-divider"></div>
+
+          <button class="nav-item" data-tab="preview" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <rect x="3" y="3" width="14" height="14" rx="2"/>
+                <path d="M6.5 7.5h7M6.5 10.5h7M6.5 13.5h4.5"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>预设、内存与文件预览</strong>
+              <small>代码洞穴 · 差异 · 导出文本</small>
+            </span>
+            <span class="nav-badge" id="navBadgeDiff">0 改</span>
+          </button>
+
+          <button class="nav-item" data-tab="deploy" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M10 3v9M6.5 8.5L10 12l3.5-3.5"/>
+                <path d="M3.5 14.5v1.5a1 1 0 001 1h11a1 1 0 001-1v-1.5"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>游戏部署与日志验收</strong>
+              <small>自动备份 · 回滚 · 遥测分析</small>
+            </span>
+          </button>
+
+          <button class="nav-item" data-tab="applogs" type="button">
+            <span class="nav-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M4 4h12v12H4z"/>
+                <path d="M7 8h6M7 11h6M7 14h3.5"/>
+              </svg>
+            </span>
+            <span class="nav-label">
+              <strong>运行诊断日志</strong>
+              <small>bf1bot_logs · 追踪号 · 脱敏</small>
+            </span>
+            <span class="nav-badge" id="navBadgeLogs">0 错</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="mini-meter">
+            <div class="mini-meter-head">
+              <span>.text 尾区空间</span>
+              <span class="mono" id="sidebarCaveText">--%</span>
+            </div>
+            <div class="mini-meter-track">
+              <div class="mini-meter-fill" id="sidebarCaveFill" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="sidebar-meta">
+            <span id="configSourceBadge">来源: 读取中</span>
+            <span id="dirtyIndicator" class="dirty-dot hidden">未保存修改</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Content Stage -->
+      <main class="content" id="mainContent">
+        <!-- TAB 1: Weapons & Equipment -->
+        <section class="tab-panel active" id="tab-weapons">
+          <div class="panel-header">
+            <div>
+              <h1>武器与装备权限控制</h1>
+              <p>可视化管理人机可使用与受限的武器/装备体系（手雷、迫击炮、定点重机枪/AA/野战炮、飞机反 AA），并支持原子级安全开关。</p>
+            </div>
+            <div class="panel-header-tools">
+              <button id="btnToggleBanMortar" class="btn btn-outline-warn btn-sm" type="button">一键禁迫击炮</button>
+              <button id="btnToggleHeavyMg" class="btn btn-ghost btn-sm" type="button">切换定点重机枪</button>
+            </div>
+          </div>
+
+          <!-- Weapon Matrix Overview -->
+          <div class="weapon-matrix" id="weaponMatrix"></div>
+
+          <!-- Weapon Module Cards -->
+          <div class="card-grid" id="weaponsModuleGrid"></div>
+
+          <!-- Weapon Extensions Reserved / Available Slots -->
+          <div class="section-block">
+            <div class="section-title-row">
+              <div>
+                <h2>单兵枪械与投掷物扩展槽位</h2>
+                <p>架构支持自动发现 <code>patches/extensions/*.json</code> 扩展包；当前未逆向项以预留槽位展示。</p>
+              </div>
+            </div>
+            <div class="ext-grid" id="weaponExtensionsGrid"></div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Support & Vehicles -->
+        <section class="tab-panel" id="tab-support_vehicles">
+          <div class="panel-header">
+            <div>
+              <h1>医疗弹药支援与载具补位</h1>
+              <p>控制医疗兵/支援兵的主动丢包阈值与冷却，以及普通载具补位席位数、本地玩家司机自动补员和存活人机就近上车规则。</p>
+            </div>
+          </div>
+          <div class="card-grid" id="supportVehiclesGrid"></div>
+        </section>
+
+        <!-- TAB 3: Tactics & Movement -->
+        <section class="tab-panel" id="tab-tactics">
+          <div class="panel-header">
+            <div>
+              <h1>行动模式前线推进、卡死脱困与低障碍翻越</h1>
+              <p>调节行动模式据点分散部署权重、进攻小队过时目标清理、卡死检测与侧向绕行灵敏度，以及 v3.4 低障碍翻越探测线与高度窗口。</p>
+            </div>
+          </div>
+          <div class="card-grid" id="tacticsGrid"></div>
+        </section>
+
+        <!-- TAB 4: AutoSpot & Mod Config -->
+        <section class="tab-panel" id="tab-spot_mod">
+          <div class="panel-header">
+            <div>
+              <h1>v3.3 原生自动标记与原模组开关</h1>
+              <p>配置代理层 <code>bf1bot_spot.ini</code> 的 ActiveSpot 距离和冷却，以及原模组 <code>config.txt</code> 与 <code>[Bots]</code> 模块总开关。</p>
+            </div>
+          </div>
+
+          <div class="two-col-layout">
+            <div class="card" id="spotConfigCard"></div>
+            <div class="stack-col">
+              <div class="card" id="proxyStatusCard"></div>
+              <div class="card" id="modConfigCard"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Presets, Cave Map & Preview -->
+        <section class="tab-panel" id="tab-preview">
+          <div class="panel-header">
+            <div>
+              <h1>预设管理、代码洞穴与实时生成预览</h1>
+              <p>实时校验全部字节补丁的等长性、RVA 零重叠与原子完整性，查看 <code>.text</code> 尾区分配并预览最终生成的文件内容。</p>
+            </div>
+          </div>
+
+          <!-- Presets Section -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>战术预设方案</h3>
+                <p class="muted">内置 4 套校验通过的方案，也可将当前微调保存为个人预设（存放在 <code>gui/presets/user/</code>，不入库）。</p>
+              </div>
+              <button id="btnOpenSavePreset" class="btn btn-secondary btn-sm" type="button">+ 保存当前为预设</button>
+            </div>
+            <div id="savePresetForm" class="inline-form hidden">
+              <input id="presetNameInput" type="text" placeholder="预设名称（例如：纯步兵高强度）" maxlength="100">
+              <input id="presetDescInput" type="text" placeholder="简短说明（可选）" maxlength="200">
+              <button id="btnConfirmSavePreset" class="btn btn-primary btn-sm" type="button">保存预设</button>
+              <button id="btnCancelSavePreset" class="btn btn-ghost btn-sm" type="button">取消</button>
+            </div>
+            <div class="preset-grid" id="presetGrid"></div>
+          </div>
+
+          <!-- Code Cave Memory Map -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>.text 尾部代码洞穴占用图（0x22725C – 0x227FFF）</h3>
+                <p class="muted" id="caveSummaryLine">加载中…</p>
+              </div>
+              <div class="diff-pills" id="diffSummaryPills"></div>
+            </div>
+            <div class="cave-bar" id="caveBar"></div>
+            <div class="cave-legend" id="caveLegend"></div>
+            <div class="diff-detail" id="diffDetail"></div>
+          </div>
+
+          <!-- File Output Preview -->
+          <div class="card">
+            <div class="card-head">
+              <div class="code-tabs" id="previewFileTabs">
+                <button class="code-tab active" data-file="bf1bot_patches.txt" type="button">bf1bot_patches.txt</button>
+                <button class="code-tab" data-file="bf1bot_spot.ini" type="button">bf1bot_spot.ini</button>
+                <button class="code-tab" data-file="config.txt" type="button">config.txt</button>
+                <button class="code-tab" data-file="all.json" type="button">all.json</button>
+              </div>
+              <button id="btnCopyPreview" class="btn btn-ghost btn-sm" type="button">复制当前文件</button>
+            </div>
+            <pre class="code-preview" id="codePreview">加载中…</pre>
+          </div>
+        </section>
+
+        <!-- TAB 6: Deploy, Backup & Log Verification -->
+        <section class="tab-panel" id="tab-deploy">
+          <div class="panel-header">
+            <div>
+              <h1>游戏目录部署、安全回滚与对局验收</h1>
+              <p>每次部署都会自动备份原有文件到 <code>.bf1bot_gui_backups/</code>，且绝不触碰 <code>BF1OFFLINE.exe</code>、<code>bf1bot.dll</code> 与导航包。</p>
+            </div>
+          </div>
+
+          <!-- Game Dir Selector -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>目标游戏根目录</h3>
+                <p class="muted">填入《战地 1》离线模组所在目录（含 <code>BF1OFFLINE.exe</code> 与 <code>bf1bot.dll</code>）。</p>
+              </div>
+            </div>
+            <div class="dir-bar">
+              <input id="gameDirInput" type="text" placeholder="例如：D:\Games\Battlefield 1">
+              <button id="btnInspectDir" class="btn btn-secondary" type="button">扫描目录</button>
+              <button id="btnLoadFromGame" class="btn btn-ghost" type="button">从游戏读取配置</button>
+            </div>
+
+            <div class="deploy-options">
+              <label class="check-label">
+                <input type="checkbox" id="chkWriteModConfig">
+                <span>同步更新 <code>config.txt</code>（仅修改非空项，保留原有注释与未知键）</span>
+              </label>
+              <label class="check-label">
+                <input type="checkbox" id="chkCopyProxyDll">
+                <span>同步复制已编译的 <code>proxy/dinput8.dll</code></span>
+                <small id="copyProxyHint" class="muted"></small>
+              </label>
+            </div>
+
+            <div class="deploy-actions">
+              <button id="btnDeployGame" class="btn btn-primary" type="button">安全部署当前配置到游戏目录</button>
+              <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到本仓库 patches/</button>
+            </div>
+          </div>
+
+          <div class="two-col-layout mb-16">
+            <!-- Game Dir Status -->
+            <div class="card">
+              <div class="card-head">
+                <h3>目录文件与最新代理日志</h3>
+                <span class="pill pill-neutral" id="inspectStatusPill">未扫描</span>
+              </div>
+              <div id="gameFilesGrid" class="file-status-grid">
+                <div class="empty-state">请输入游戏目录并点击「扫描目录」。</div>
+              </div>
+              <div id="patchLogSummary" class="patch-log-box hidden"></div>
+            </div>
+
+            <!-- Backups & Rollback -->
+            <div class="card">
+              <div class="card-head">
+                <h3>历史备份与一键回滚</h3>
+                <span class="pill pill-mono" id="backupCountPill">0 份</span>
+              </div>
+              <div id="backupsList" class="backup-list">
+                <div class="empty-state">扫描游戏目录后显示 GUI 创建的历史备份。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Runtime Log Verification -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>对局遥测验收（verify_runtime_log）</h3>
+                <p class="muted">解析 <code>reports/runtime_&lt;pid&gt;.log</code> 与同 PID 的 <code>bf1bot_patch.log</code>（含 v3.3 <code>spot_stats</code>）。</p>
+              </div>
+            </div>
+            <div class="dir-bar mb-12">
+              <select id="runtimeLogSelect" class="select-grow">
+                <option value="">（先扫描游戏目录以列出 runtime_*.log，或右侧手工指定路径）</option>
+              </select>
+              <input id="manualLogPathInput" type="text" placeholder="或直接粘贴单个 runtime_*.log 完整路径">
+              <button id="btnVerifyLog" class="btn btn-primary" type="button">分析日志</button>
+            </div>
+            <div id="logVerifyResult" class="log-verify-result hidden">
+              <div class="kpi-grid" id="logKpiGrid"></div>
+              <details class="report-details" open>
+                <summary>查看完整文本验收报告</summary>
+                <pre class="code-preview" id="logRawReport"></pre>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 7: App Diagnostics Logs (bf1bot_logs) -->
+        <section class="tab-panel" id="tab-applogs">
+          <div class="panel-header">
+            <div>
+              <h1>运行诊断与全链路追溯日志（<code>bf1bot_logs/</code>）</h1>
+              <p>记录每次校验、编译、保存、部署、回滚与前后端异常，通过 <code>session_id</code> / <code>request_id</code> 定位问题根因；已自动脱敏，不收集用户名、邮箱、凭据与绝对隐私路径。</p>
+            </div>
+            <div class="panel-header-tools">
+              <button id="btnRefreshAppLogs" class="btn btn-secondary btn-sm" type="button">刷新日志</button>
+              <button id="btnCopyDiagReport" class="btn btn-ghost btn-sm" type="button">复制脱敏报告</button>
+              <button id="btnDownloadDiagReport" class="btn btn-primary btn-sm" type="button">下载诊断报告</button>
+            </div>
+          </div>
+
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>日志存储与会话概览</h3>
+                <p class="muted" id="appLogSessionMeta">加载中…</p>
+              </div>
+              <div class="diff-pills" id="appLogCountPills"></div>
+            </div>
+            <div class="file-status-grid" id="appLogFilesGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>事件追踪流水（按时间倒序）</h3>
+              <span class="pill pill-info">自动隐私脱敏</span>
+            </div>
+            <div class="log-filter-bar">
+              <select id="logFilterLevel" title="按日志级别筛选">
+                <option value="ALL">全部级别</option>
+                <option value="ERROR">仅 ERROR</option>
+                <option value="WARNING">仅 WARNING</option>
+                <option value="INFO">仅 INFO</option>
+                <option value="DEBUG">仅 DEBUG</option>
+              </select>
+              <select id="logFilterCategory" title="按根因分类筛选">
+                <option value="">全部根因分类</option>
+                <option value="validation_error">validation_error · 参数校验</option>
+                <option value="config_parse_error">config_parse_error · 配置解析</option>
+                <option value="io_error">io_error · 文件读写</option>
+                <option value="security_guard">security_guard · 安全拦截</option>
+                <option value="subprocess_error">subprocess_error · 子进程失败</option>
+                <option value="client_error">client_error · 前端异常</option>
+                <option value="internal_error">internal_error · 内部错误</option>
+              </select>
+              <input id="logFilterReqId" type="text" placeholder="按 request_id 精确过滤（如 req_...）">
+              <input id="logFilterQuery" type="text" placeholder="关键词检索（事件 / 消息 / 阶段 / 根因）">
+              <button id="btnApplyLogFilter" class="btn btn-secondary btn-sm" type="button">筛选</button>
+              <button id="btnClearLogFilter" class="btn btn-ghost btn-sm" type="button">重置</button>
+            </div>
+            <div id="appLogEventsList" class="app-log-list">
+              <div class="empty-state">加载运行日志中…</div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

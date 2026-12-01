@@ -2,6 +2,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -348,7 +349,35 @@ static unsigned spot_count[SPOT_TYPES];
 static SpotRecent spot_recent[128];
 static Addr spot_player[255], spot_context;
 static unsigned spot_players, spot_local_team;
+static int spot_enabled;
+static float spot_ranges[SPOT_TYPES] = {175.0f,425.0f,500.0f};
+static unsigned spot_bot_cooldown_ms = 6000, spot_target_cooldown_ms = 7500;
 
+static unsigned spot_ini_uint(const WCHAR *ini, const WCHAR *key, unsigned fallback,
+                              long minimum, long maximum) {
+  WCHAR value[64], *end;
+  DWORD n = GetPrivateProfileStringW(L"bf1bot", key, L"", value,
+                                     (DWORD)(sizeof(value) / sizeof(value[0])), ini);
+  if (!n || n == (DWORD)(sizeof(value) / sizeof(value[0])) - 1) return fallback;
+  errno = 0;
+  long number = wcstol(value, &end, 10);
+  if (end == value) return fallback;
+  while (*end == L' ' || *end == L'\t') ++end;
+  if (*end && *end != L';' && *end != L'#') return fallback;
+  if (errno == ERANGE) return number < 0 ? (unsigned)minimum : (unsigned)maximum;
+  if (number < minimum) return (unsigned)minimum;
+  if (number > maximum) return (unsigned)maximum;
+  return (unsigned)number;
+}
+
+static void spot_load_config(const WCHAR *ini) {
+  spot_enabled = GetPrivateProfileIntW(L"bf1bot", L"enable_auto_spot", 0, ini) == 1;
+  spot_ranges[SPOT_INF] = (float)spot_ini_uint(ini, L"spot_infantry_range_m", 175, 30, 350);
+  spot_ranges[SPOT_VEH] = (float)spot_ini_uint(ini, L"spot_vehicle_range_m", 425, 50, 800);
+  spot_ranges[SPOT_AA] = (float)spot_ini_uint(ini, L"spot_aa_range_m", 500, 50, 1000);
+  spot_bot_cooldown_ms = spot_ini_uint(ini, L"spot_bot_cooldown_ms", 6000, 1000, 30000);
+  spot_target_cooldown_ms = spot_ini_uint(ini, L"spot_target_cooldown_ms", 7500, 1000, 30000);
+}
 static bool spot_read(Addr a, void *out, SIZE_T length) {
   SIZE_T got;
   return a >= 0x10000 && ReadProcessMemory(GetCurrentProcess(), (const void *)a, out, length, &got)
@@ -503,10 +532,13 @@ static SpotRecent *spot_cooldown(Addr target, unsigned slot, unsigned kind, ULON
   }
   return free_slot;
 }
+static bool spot_within(SpotVec a, SpotVec b, float range) {
+  float x=a.x-b.x, y=a.y-b.y, z=a.z-b.z;
+  return x*x+y*y+z*z <= range*range;
+}
+
 static bool spot_near(SpotVec a, SpotVec b, unsigned kind) {
-  static const float limit[] = {175.0f, 425.0f, 500.0f};
-  float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
-  return x * x + y * y + z * z <= limit[kind] * limit[kind];
+  return spot_within(a,b,spot_ranges[kind]);
 }
 
 static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
@@ -526,14 +558,14 @@ static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
       || before.type >= 5 || before.type == 2 || before.begin != comp + 0x98
       || before.end < before.begin || before.end > before.begin + 64 || ((before.end - before.begin) & 7)) return;
   /* The native setter owns weak references, the Active timer and the replicated dirty state. */
-  ((void (*)(Addr, Addr))(spot_game + ACTIVE_SPOT))(comp, player);
-  if (!spot_read(comp + 0x70, &after, sizeof(after)) || after.type != 1 || !(after.time > before.time)) return;
-  *recent = (SpotRecent){target, now + 7500};
-  spot_bot_until[slot] = now + 6000;
-  spot_priority_until[kind] = now + (kind == SPOT_INF ? 500 : 250);
-  if (kind == SPOT_AA) {
-    spot_priority_until[SPOT_INF] = now + 1000;
-    spot_priority_until[SPOT_VEH] = now + 500;
+  ((void (*)(Addr,Addr))(spot_game+ACTIVE_SPOT))(comp,player);
+  if (!spot_read(comp+0x70,&after,sizeof(after)) || after.type!=1 || !(after.time>before.time)) return;
+  *recent = (SpotRecent){target,now+spot_target_cooldown_ms};
+  spot_bot_until[slot]=now+spot_bot_cooldown_ms;
+  spot_priority_until[kind]=now+(kind==SPOT_INF ? 500 : 250);
+  if (kind==SPOT_AA) {
+    spot_priority_until[SPOT_INF]=now+1000;
+    spot_priority_until[SPOT_VEH]=now+500;
   }
   ++spot_count[kind];
 }
@@ -590,7 +622,8 @@ static bool spot_mounted_enemy_soldier(Addr target) {
   return false;
 }
 static void spot_mounted(Addr owner, Addr target, const SpotVec *a, const SpotVec *b) {
-  if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || !spot_near(*a, *b, SPOT_AA) ||
+  float range = fmaxf(spot_ranges[SPOT_INF], fmaxf(spot_ranges[SPOT_VEH], spot_ranges[SPOT_AA]));
+  if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || !spot_within(*a, *b, range) ||
       !TryAcquireSRWLockExclusive(&spot_lock)) {
     return;
   }
@@ -711,7 +744,11 @@ rollback:
 
 /* Stage 1 install: check INI flag and BF1BOT's 3 CALL sites only; native EXE checks are deferred until Stage 2. */
 static void spot_install(HMODULE mod) {
-  if (GetPrivateProfileIntW(L"bf1bot", L"enable_auto_spot", 0, g_spotpath) != 1) {
+  spot_load_config(g_spotpath);
+  plog("spot_config inf=%u veh=%u aa=%u bot_cd=%u target_cd=%u",
+       (unsigned)spot_ranges[SPOT_INF], (unsigned)spot_ranges[SPOT_VEH],
+       (unsigned)spot_ranges[SPOT_AA], spot_bot_cooldown_ms, spot_target_cooldown_ms);
+  if (!spot_enabled) {
     plog("spot_hooks disabled: enable_auto_spot is off");
     return;
   }
@@ -1611,14 +1648,14 @@ extern HRESULT WINAPI DllUnregisterServer(void);
 HRESULT WINAPI DirectInput8Create(HINSTANCE hinst, DWORD dwVersion, const IID *riidltf, LPVOID *ppvOut, LPUNKNOWN punkOuter) {
   HMODULE r = real_dinput8();
   if (!r) return E_FAIL;
-  PFN_DirectInput8Create f = (PFN_DirectInput8Create)GetProcAddress(r, "DirectInput8Create");
+  PFN_DirectInput8Create f = (PFN_DirectInput8Create)(void (*)(void))GetProcAddress(r, "DirectInput8Create");
   if (!f) return E_FAIL;
   return f(hinst, dwVersion, riidltf, ppvOut, punkOuter);
 }
 void *WINAPI GetdfDIJoystick(void) {
   HMODULE r = real_dinput8();
   if (!r) return NULL;
-  PFN_GetdfDIJoystick f = (PFN_GetdfDIJoystick)GetProcAddress(r, "GetdfDIJoystick");
+  PFN_GetdfDIJoystick f = (PFN_GetdfDIJoystick)(void (*)(void))GetProcAddress(r, "GetdfDIJoystick");
   return f ? f() : NULL;
 }
 HRESULT WINAPI DllCanUnloadNow(void) {
