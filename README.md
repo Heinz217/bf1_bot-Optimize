@@ -1,0 +1,162 @@
+# BF1BOT 人机 AI 行为补丁工程（v3.2 / 97 条热补丁）
+
+> 针对《战地 1》离线人机模组 **BF1BOT_3779779 Pre-Alpha v0.3**（作者 Misaka_Mikoto_01，闭源）的**运行期热补丁**工程。
+> 本仓库只包含：补丁定义、补丁注入代理源码、分析脚本与文档。
+> **不包含**游戏本体、模组闭源 DLL、内存镜像、IDA 数据库或任何编译产物；使用者需自备正版游戏与模组。
+
+---
+
+## 1. 原理（一分钟版）
+
+模组的 dinput8.dll 是 Themida 加壳的原生 C++（人机 AI 全在里面），加载时会在自身模块内解密出可读的 x64 代码（RVA 0x1000–0x228000）。
+本工程用一个**同名代理 DLL** 顶替它：
+
+1. 把原模组 DLL 改名为 bf1bot.dll；
+2. 自写 dinput8.dll 在 DllMain 里 LoadLibrary 它（完成脱壳）；
+3. 按 bf1bot_patches.txt 在 **模块基址 + RVA** 处做**等长字节写**（不新增节、不改函数长度、不动栈布局）；
+4. 起 watchdog 复查，防止壳或后续写入把补丁还原；
+5. 导出原始 6 个 dinput8 导出并转发到 System32\dinput8.dll。
+
+因此：**不修改游戏与模组的任何原始文件**，补丁可逐条开关、可整包回退。
+
+---
+
+## 2. 当前进度（v3.2：97 条补丁）
+
+| 区块 | 条数 | 作用 |
+|---|---:|---|
+| v2 基础 | 32 | 手雷频率（距离 8–40 m、接触时长 0.8/0.4 s、目标数 >=1、冷却）、医疗/弹药主动投放（血量 <=95%、半径 15 m、备弹 <=40、冷却 6 s）、载具补位（去 MarkV/A7V 白名单、座位上限 8、玩家驾驶判定） |
+| 自动上车 | 10 | 存活人机就近补位、上车流程与占用确认 |
+| 削弱迫击炮 | 10 | 迫击炮部署/补弹节流与队伍上限 |
+| 飞机反 AA | 6 | 非驾驶席对地面 AA 的索敌与射击倾向 |
+| 动态部署 | 10 | 进攻/防守部署点选择与前线距离约束 |
+| 定点武器 | 11 | 固定机枪/AA/野战炮的接近与上座 |
+| 主动标记 | 0 | 预留（未找到可用的原生标记 action，未启用） |
+| 前线推进修复 | 9 | 进攻小队把"已完全归己方"的旧目标当作有效目标（原函数 E4190 一带） |
+| 卡死脱困 / 绕障 | 9 | 停滞判定加速、侧移脱困、翻越/绕行 |
+| **合计** | **97** | |
+
+**验证状态**
+
+- tools/apply_patches.py：对解密镜像应用 **applied 97, failed 0**
+- IDA 前后 PE 核验：10 处原地全指令边界、5 个跳板、93 条尾区指令全部通过
+- 宿主进程 watchdog：ok=97 fail=0，无 REVERTED
+- **实机行为验收：v3.2 尚待进行**（需要进游戏观察前线切换/绕障；v3.1 曾实机 79/79 通过）
+- 详细证据见 [docs/日志-根因-验证.md](docs/日志-根因-验证.md)、[docs/IDA-original.txt](docs/IDA-original.txt)、[docs/IDA-patched.txt](docs/IDA-patched.txt)
+
+---
+
+## 3. 目录结构
+
+    bf1bot-ai-patch/
+    ├─ proxy/                 补丁注入代理（C 源码）
+    │  ├─ proxy.c             加载 bf1bot.dll + 解析补丁表 + 打补丁 + watchdog + 导出转发
+    │  ├─ dinput8.def         导出表（6 个标准 dinput8 导出）
+    │  └─ build.ps1           MSYS2 gcc 编译脚本
+    ├─ patches/               补丁定义与分析报告
+    │  ├─ bf1bot_patches.txt  ★ v3.2 全量 97 条（RVA | EXPECT | BYTES | WHY）
+    │  ├─ all.json            同上的 JSON 版本（供 apply_patches.py 使用）
+    │  ├─ v32.s               v3.2 新增代码/跳板的汇编清单
+    │  ├─ grenades.md         手雷子系统分析
+    │  ├─ support.md          医疗/弹药子系统分析
+    │  └─ crew.md             载具补位子系统分析
+    ├─ tools/
+    │  ├─ apply_patches.py    应用补丁到解密镜像并重建 IDA 可读 PE
+    │  ├─ verify_runtime_log.py  解析游戏遥测日志、对比基线、输出验收指标
+    │  ├─ verify_ida.py       在 IDA 中核验补丁后的指令边界
+    │  ├─ build.py            从模块化定义生成 bf1bot_patches.txt
+    │  └─ test_paths.py       Unicorn 模拟下的路径/状态自测
+    ├─ dumpwork/              脱壳与内存取证工具（仅 .c 源码）
+    │  ├─ host.c              宿主进程：只 LoadLibrary 模组 DLL
+    │  ├─ host3.c             测试宿主：加载代理并 dump .text 校验
+    │  ├─ probe.c             验证"解密时机/稳定性"
+    │  └─ dumpmem.c           外部内存扫描 dumper（枚举模块 + 搜标记串）
+    └─ docs/
+       ├─ 实施流程.md         从零到可运行补丁的完整方法论复盘
+       ├─ 部署说明.md         安装/验收/回退步骤
+       ├─ 日志-根因-验证.md   现场证据、根因分析、验收数据
+       ├─ IDA-original.txt    原始指令边界（IDA 导出）
+       ├─ IDA-patched.txt     补丁后指令边界（IDA 导出）
+       └─ CHANGELOG.md        版本变更记录
+
+---
+
+## 4. 编译 proxy/dinput8.dll
+
+依赖：Windows x64 + MSYS2（ucrt64 工具链）。
+
+在 proxy/ 目录下执行**一行命令**：
+
+    & "C:\msys64\ucrt64\bin\gcc.exe" -O2 -shared -o dinput8.dll proxy.c dinput8.def -static-libgcc -lole32
+
+或直接跑脚本：
+
+    powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+> 注：不同 gcc 版本/参数产物体积可能略有差异（本地实测 37–40 KB），功能一致；仓库**不包含** DLL，编译产物已被 .gitignore 忽略。
+
+---
+
+## 5. 安装（部署到游戏）
+
+1. 完全退出游戏。
+2. 游戏根目录（默认 <BF1_GAME_DIR>）：
+   - 备份原 dinput8.dll → 改名为 dinput8.dll.bak-botfix；
+   - 复制同一份为 bf1bot.dll（模组本体，不改动）；
+   - 放入编译好的代理 dinput8.dll；
+   - 放入 patches/bf1bot_patches.txt。
+3. 正常启动游戏（BF1OFFLINE.exe），随后检查游戏目录下 bf1bot_patch.log：
+   - 期望 patch summary: ok=97 fail=0，watchdog end: applied=97 failed=0 total=97
+   - 不应出现 MISMATCH / REVERTED
+4. 进图后聊天框 !setbot 40，打 5–10 分钟，退出后跑验收脚本（见下）。
+
+**回退**：把 dinput8.dll.bak-botfix 改回 dinput8.dll 即可；补丁表里某一行行首加 # 可单独关闭。
+
+---
+
+## 6. 验收脚本用法
+
+    # 方式 A：环境变量指定日志目录
+    set BF1_REPORTS_DIR=<BF1_GAME_DIR>\reports
+    python tools\verify_runtime_log.py
+
+    # 方式 B：直接指定某一份日志
+    python tools\verify_runtime_log.py <BF1_GAME_DIR>\reports\runtime_12345.log
+
+脚本会对比内置基线（手雷、医疗、弹药、补位、迫击炮、定点武器等），并自动读取同 PID 的 bf1bot_patch.log 判断补丁是否 97 条全通过。
+
+tools/apply_patches.py（可选，开发者用）需要本地自行准备两份**不入库**的文件：
+
+- bin/dinput8_unpacked.bin：用 dumpwork/ 工具自行从内存 dump 的解密镜像；
+- bin/dinput8_code.pe：由该镜像重建的 IDA 可读 PE。
+
+    python tools\apply_patches.py patches\all.json --out-prefix v32
+
+---
+
+## 7. 本地路径与隐私说明
+
+- 文档中出现的 <BF1_GAME_DIR>、<WORKDIR>、<REPO_DIR>、<USER> 均为**占位符**，请替换为你自己的实际路径。
+- 所有脚本**不再硬编码**本机路径：verify_runtime_log.py 支持 BF1_REPORTS_DIR 或命令行参数；apply_patches.py 支持 BF1BOT_IMAGE / BF1BOT_TEMPLATE_PE / BF1BOT_OUT_DIR 或 --image/--template/--out-dir。
+- 仓库内**不含**任何账号、密钥、Cookie 或 API Key；提交前可用
+  git grep -nIE "api[_-]?key|secret|token|password|@qq|C:\\Users" 自查。
+
+---
+
+## 8. 无需运行游戏即可参与的周边任务
+
+1. **补丁开关 GUI**：解析 patches/bf1bot_patches.txt 的分组注释，做成勾选面板，生成新的补丁表（含依赖校验，例如常量池必须先写）。
+2. **补丁表 lint / CI 校验**：等长校验、RVA 重叠检测、EXPECT 与镜像比对、分组条数统计；可直接接入 GitHub Actions。
+3. **日志统计增强**：verify_runtime_log.py 增加 HTML/Markdown 报告、时间序列图、多局对比、异常告警。
+4. **自动构建脚本**：Windows/Linux 双端编译代理、自动打包 zip（zip 不入库，仅 CI artifact）。
+5. **跨平台分析工具**：把 dumpwork/ 的 Windows API 取证逻辑抽象成 Python（ReadProcessMemory → ptrace/lldb 适配）。
+6. **文档英文化 / 教程**：把 docs/实施流程.md 翻成英文，或做成图文教程、视频脚本。
+7. **补丁表可视化**：把 97 条补丁按模块/风险等级画成表格或依赖图。
+
+---
+
+## 9. 合规与免责
+
+- 本工程仅用于**单机/离线**人机模组的行为调优研究，不涉及联机、绕过反作弊或商业内容分发。
+- 不提供、不分发游戏本体或模组闭源文件；请自行通过合法途径获取游戏与模组。
+- 使用本补丁可能导致存档异常、游戏崩溃或账号风险，请自行评估并先备份。

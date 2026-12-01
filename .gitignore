@@ -1,0 +1,46 @@
+# ============================================================
+# BF1BOT AI Patch - 禁止入库清单
+# 本仓库只允许"纯源码 / 补丁配置 / 文档"，任何二进制与闭源产物一律排除
+# ============================================================
+
+# ---- 编译产物 / 二进制（含原模组闭源文件、内存镜像、IDA 数据库） ----
+*.dll
+*.exe
+*.bin
+*.pe
+*.idb
+*.i64
+*.pdb
+*.obj
+*.o
+*.lib
+*.so
+*.zip
+*.7z
+*.rar
+*.bak*
+bf1bot.dll
+dinput8.dll
+
+# ---- 游戏运行日志 / 临时测试目录 ----
+*.log
+reports/
+harness-test*/
+expect-test/
+_v32_tmp/
+build/
+out/
+
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

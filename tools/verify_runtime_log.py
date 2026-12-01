@@ -1,0 +1,251 @@
+"""BF1BOT offline acceptance. No argument: newest runtime_<pid>.log."""
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from statistics import median
+
+REPORTS = Path(os.environ.get("BF1_REPORTS_DIR", Path.cwd() / "reports"))
+BASE = dict(grenade_prepare=53, grenade_native_throw_input=43, heal=159, ammo=16,
+            flare=83, revive=2305, vehicle_crew_plan=10)
+V3_ROWS = 78
+V3_1_ROWS = 79
+V3_2_ROWS = 97
+V3_EVENTS = set("""mortar_deploy_begin mortar_native_shot mortar_replenished mortar_seat_exit
+vehicle_crew_autoboard vehicle_native_enter vehicle_approach_selected mounted_weapon mounted_native_discharge
+operations_defender_spawn_choice operations_defender_squad_spawn""".split())
+SPOT_EVENTS = {"spot", "spotting", "commorose", "mark_target", "enemy_spotted", "spot_native_input"}
+TELEMETRY = V3_EVENTS | SPOT_EVENTS
+RECORDED_MIN = 798203/60000  # runtime_22636.log, same bot-active windows
+HEADER = re.compile(r"^ms=(\d+) thread=\d+ (\w+)")
+FIELDS = re.compile(r"(\w+)=([^\s]+)")
+MOVEMENT = set("""operations_retreat_phase_begin operations_retreat_phase_end navigation_goal
+frontline_task_invalidated navigation_stuck infantry_obstruction_probe vault_native_accepted vault_result
+route_local_recovery_begin route_local_recovery_result corridor_path_suspended""".split())
+SWITCH_MS = 30000
+
+def vehicle_class(model):
+    if not model or model == "unknown":
+        return "未知"
+    m = model.lower()
+    big = any(k in m for k in ("armoredtrain", "armouredtrain", "ironduke", "char2c", "char_2c"))
+    air = ("zeppelin" in m or "airship" in m) and not ("astratorres" in m or "coastalairship" in m)
+    return "巨兽" if big or air else "普通"
+
+def family(model):
+    m = model.lower()
+    groups = (
+        ("MG", ("vickershmg", "heavy_machine_gun", "dummydualmgs", "stationarymg", "maxim_hmg")),
+        ("AA", ("qf1", "stationaryaa")),
+        ("野战炮", ("fieldgun", "fk_96", "howitzer", "fortressturret")),
+        ("飞机", ("scoutplane", "2seater", "bomber", "halberstadt", "caproni", "bristol", "albatros",
+                  "gothagiv", "spad_s", "rumpler", "salmson", "fokker", "sopwith", "plane", "hansa_", "airco_", "ilya")),
+    )
+    return next((kind for kind, names in groups if any(n in m for n in names)), "其他" if m else "未知")
+
+def read_log(lines, extra=None, movement=None):
+    counts, plans, active, models, bots = Counter(), [], {}, {}, set()
+    last = start = None
+    match = 1
+    played = 0
+    for line in lines:
+        h = HEADER.match(line)
+        if not h:
+            continue
+        ms, event = int(h[1]), h[2]
+        last = ms if last is None else max(last, ms)
+        if movement is not None and (event in MOVEMENT or event == "sparta_level_unload_cleanup"):
+            movement.append((ms, event, dict(FIELDS.findall(line))))
+        if event == "sparta_level_unload_cleanup":
+            if start is not None:
+                played += max(0, ms-start)
+            start = None
+            active.clear()
+            models.clear()
+            match += 1
+            continue
+        if event not in BASE and event not in TELEMETRY and event not in ("support_begin", "vehicle_crew_request",
+                "vehicle_occupancy_confirmed", "vehicle_crew_release", "vehicle_crew_delivery",
+                "native_vehicle_census", "setbot_command", "alpha_infantry_spawn_actual", "bots_spawn_requested"):
+            continue
+        d = dict(FIELDS.findall(line))
+        if extra is not None:
+            count, detail, objectives, points, ranges = extra
+            if event in TELEMETRY:
+                count[event] += 1
+            if event == "mortar_deploy_begin":
+                count["mortar_limit_"+d["team_limit"]] += 1
+            if event == "vehicle_crew_autoboard":
+                detail.append(line.strip())
+            if event in ("vehicle_native_enter", "vehicle_approach_selected") and d.get("fixed") == "1":
+                count["fixed_approach" if event == "vehicle_approach_selected" else
+                      "fixed_enter" if d.get("confirmed") == "1" else "fixed_failed"] += 1
+                if event == "vehicle_native_enter" and d.get("confirmed") == "1":
+                    count["fixed_"+family(models.get(d["entity"], (0,""))[1])] += 1
+            if event == "operations_defender_spawn_choice":
+                objectives[match,d["objective"]] += 1
+                points[match,d["point"]] += 1
+                ranges.append(float(d["front_distance"]))
+            if event in ("mounted_weapon", "mounted_native_discharge") and int(d["seat"]) > 0:
+                source = family(models.get(d["entity"], (0,""))[1])
+                if d["target"].strip("0") and source == "飞机":
+                    target = family(models.get(d["target"], (0,""))[1])
+                    count["air_"+event+"_"+target] += 1
+                if d["target"].strip("0") and source == "未知":
+                    count["air_source_unknown"] += 1
+        if event == "support_begin":
+            event = d.get("kind")
+        if event in BASE or event == "alpha_infantry_spawn_actual" or (event == "bots_spawn_requested" and d.get("result") == "0"):
+            if start is None:
+                start = ms
+        if event in BASE:
+            counts[event] += 1
+        if event == "setbot_command":
+            bots.add(d["effective"])
+        if event == "native_vehicle_census":
+            models[d["entity"]] = ms, d["model"]
+        if event == "vehicle_crew_plan":
+            entity = d["entity"]
+            seen, model = models.get(entity, (-10000, ""))
+            model = d.get("model", model if 0 <= ms-seen <= 5000 else "")
+            p = dict(ms=ms, index=d["index"], entity=entity, seat=d["seat"],
+                     model=model, local=d.get("driver_local", "?"), request="—", occupied=False)
+            plans.append(p)
+            active[p["index"]] = p
+        if event in ("vehicle_crew_request", "vehicle_occupancy_confirmed", "vehicle_crew_release", "vehicle_crew_delivery"):
+            p = active.get(d["index"])
+            if not p or p["entity"] != d["entity"] or ms < p["ms"]:
+                continue
+            if event in ("vehicle_crew_release", "vehicle_crew_delivery"):
+                del active[d["index"]]
+            elif d["seat"] == p["seat"]:
+                if event == "vehicle_crew_request":
+                    p["request"] = d["result"]
+                elif p["request"] == "0" and d.get("player","").strip("0") and d["player"] == d.get("occupant"):
+                    p["occupied"] = True
+    if start is not None:
+        played += last-start
+    return counts, plans, played/60000, bots
+
+def movement_stats(records):
+    counts = Counter()
+    stalls, phases, goals, repeated = [], [], {}, {}
+    phase = None
+    for ms, event, data in records:
+        counts[event] += 1
+        if event == "sparta_level_unload_cleanup":
+            goals.clear()
+            repeated.clear()
+            phase = None
+        elif event == "operations_retreat_phase_begin":
+            prior = {key: goal for key,(t,goal) in goals.items() if 0 <= ms-t <= SWITCH_MS}
+            phase = dict(serial=data["serial"], begin=ms, end=None, prior=prior, delays={}, stale=set())
+            phases.append(phase)
+        elif event == "operations_retreat_phase_end" and phase and data["serial"] == phase["serial"]:
+            phase["end"] = ms
+        elif event == "navigation_goal":
+            key, goal = (data["team"],data["index"]), data["goal"]
+            goals[key] = ms, goal
+            if phase and 0 <= ms-phase["begin"] <= SWITCH_MS and key in phase["prior"] and key not in phase["delays"]:
+                if goal == phase["prior"][key]:
+                    phase["stale"].add(key)
+                else:
+                    phase["delays"][key] = (ms-phase["begin"])/1000
+        elif event == "navigation_stuck":
+            stalls.append(float(data["measured_seconds"]))
+            key = data["index"], data["goal"]
+            if key in repeated and 0 <= ms-repeated[key] <= 10000:
+                counts["repeat_stuck"] += 1
+            repeated[key] = ms
+        elif event == "vault_result":
+            counts["vault_crossed"] += data["crossed"] == "1"
+        elif event == "route_local_recovery_result":
+            counts["recovery_moved"] += data["moved"] == "1"
+    return counts, stalls, phases
+
+def print_movement(records):
+    counts, stalls, phases = movement_stats(records)
+    print("\nv3.2 推进与脱困（旧版日志也可对照）")
+    print(f"  原生任务作废：{counts['frontline_task_invalidated']}；目标选择记录：{counts['navigation_goal']}")
+    for phase in phases:
+        ds = list(phase["delays"].values())
+        stale = len(phase["stale"]-phase["delays"].keys())
+        unknown = len(phase["prior"])-len(ds)-stale
+        delay = f"中位 {median(ds):.2f}s / 最慢 {max(ds):.2f}s" if ds else "无可配对记录"
+        window = f"{phase['begin']}–{phase['end']}" if phase["end"] is not None else str(phase['begin'])
+        print(f"  战区序号 {phase['serial']} ({window} ms)：30s 内已换目标 {len(ds)}（{delay}）；仍重报旧目标 {stale}；无后续目标样本 {unknown}")
+    if not phases:
+        print("  未见战区切换；目标切换延迟无样本。")
+    print("  仅配对切换前后 30s 中同队同槽的目标输出；没有记录不算滞留。")
+    seconds = f"；检测中位 {median(stalls):.2f}s" if stalls else ""
+    print(f"  卡死 {len(stalls)}；10s 内同槽同目标重复 {counts['repeat_stuck']}{seconds}；障碍探测 {counts['infantry_obstruction_probe']}")
+    print(f"  翻越接受 {counts['vault_native_accepted']}，成功跨过 {counts['vault_crossed']}/{counts['vault_result']}；"
+          f"侧移触发 {counts['route_local_recovery_begin']}，位移成功 {counts['recovery_moved']}/{counts['route_local_recovery_result']}；"
+          f"共享路径暂避 {counts['corridor_path_suspended']}")
+
+def main(path):
+    count, detail, objectives, points, ranges = Counter(), [], Counter(), Counter(), []
+    movement = []
+    with path.open(encoding="utf8", errors="replace") as f:
+        counts, plans, minutes, bots = read_log(f, (count, detail, objectives, points, ranges), movement)
+    print(f"{path.name} | bot 活动窗口 {minutes:.2f} min | setbot effective={','.join(sorted(bots)) or '未记录'}")
+    print("时长：各局首次出生请求成功、实际出生或目标事件，至卸图或日志末尾。")
+    print("对照：指定 90 bot / 30 min；原 runtime_22636.log 实记 effective=63，活动 13.30 min、全日志 15.98 min。")
+    print('事件                              次数  本次/min  指定基线/min  历史实录/min  相对指定基线')
+    for key, total in BASE.items():
+        rate = counts[key]/minutes if minutes else None
+        result = f"{rate:8.2f}  {total/30:12.2f}  {total/RECORDED_MIN:12.2f}  {rate/(total/30):.2f}x" if minutes else f"     N/A  {total/30:12.2f}  {total/RECORDED_MIN:12.2f}  N/A"
+        print(f"{key:<30} {counts[key]:5d}  {result}")
+    for title, subset in (("非战争巨兽", [p for p in plans if vehicle_class(p['model']) == '普通']),
+                          ("玩家驾驶（座位 0 已核对）", [p for p in plans if p['local'] == '1'])):
+        print(f"\n{title}：{len(subset)} 条计划")
+        for p in subset:
+            print(f"  ms={p['ms']} bot={p['index']} entity={p['entity']} seat={p['seat']} "
+                  f"model={p['model']} driver_local={p['local']} request={p['request']} "
+                  f"同座占用确认={'是' if p['occupied'] else '未见'}")
+    print(f"巨兽进入普通补位={sum(vehicle_class(p['model']) == '巨兽' for p in plans)}；"
+          f"型号未知={sum(vehicle_class(p['model'])=='未知' for p in plans)}；司机身份未记录={sum(p['local']=='?' for p in plans)}。")
+    if not plans:
+        print("未观察到补位计划；本次不能判定玩家补位是否生效。")
+    print("\nv3 指标（迫击炮 v2 实测对照：191 次部署、536 发、104 次自动补弹 / 14.89 min）")
+    for name in ("mortar_deploy_begin", "mortar_native_shot", "mortar_replenished", "mortar_seat_exit"):
+        rate = f"{count[name]/minutes:.2f}/min" if minutes else "N/A"
+        print(f"  {name}: {count[name]} ({rate})")
+    caps = ", ".join(f"{k.rsplit('_',1)[1]} 席={v} 次" for k,v in sorted(count.items()) if k.startswith("mortar_limit_"))
+    print(f"  迫击炮部署记录的队伍上限：{caps or '未见'}")
+    print(f"  存活 bot 就近补位确认：{len(detail)} 次")
+    for line in detail:
+        print("    " + line)
+    weapons = ", ".join(f"{k}={count['fixed_'+k]}" for k in ("AA","MG","野战炮","其他","未知"))
+    print(f"  定点武器：接近 {count['fixed_approach']}，原生上座成功 {count['fixed_enter']}（{weapons}），失败 {count['fixed_failed']}")
+    for event, label in (("mounted_weapon","选敌采样"), ("mounted_native_discharge","实际出弹采样")):
+        prefix = "air_"+event+"_"
+        n = sum(v for k,v in count.items() if k.startswith(prefix))
+        print(f"  飞机非驾驶席{label}：{n}（目标 AA {count[prefix+'AA']}，目标未识别 {count[prefix+'未知']}）")
+    print(f"  非驾驶席有目标但载具型号未知：{count['air_source_unknown']} 条，不归因飞机")
+    print(f"  行动防守部署：{sum(objectives.values())} 条 / {len(objectives)} 局内据点 / {len(points)} 局内部署点；小队部署记录 {count['operations_defender_squad_spawn']}")
+    if ranges:
+        rs = sorted(ranges)
+        print(f"    前线距离：中位 {rs[len(rs)//2]:.1f} m，范围 {rs[0]:.1f}–{rs[-1]:.1f} m")
+        for (game, obj), n in objectives.most_common():
+            print(f"    局 {game} objective={obj}：{n}")
+    print(f"  主动标记相关遥测：{sum(count[e] for e in SPOT_EVENTS)} 条（v3 未注入标记）")
+    print_movement(movement)
+    patchlog = path.parent.parent / "bf1bot_patch.log"
+    pid = path.stem.split('_')[-1]
+    if patchlog.is_file():
+        own = [line for line in patchlog.read_text(encoding="utf8",errors="replace").splitlines() if f"pid={pid}]" in line]
+        starts = [i for i,line in enumerate(own) if "proxy attach" in line]
+        own = own[starts[-1]:] if starts else []
+        actual = next((m for line in own if (m := re.search(r"watchdog end: applied=(\d+) failed=0 total=\1\s*$", line))), None)
+        if actual and not any("REVERTED" in line for line in own):
+            n = int(actual[1])
+            label = {V3_2_ROWS:"v3.2 全量", V3_1_ROWS:"v3.1 全量", V3_ROWS:"v3 全量",32:"v2 全量"}.get(n,"部分表")
+            print(f"同 PID 代理：{label} / {n} 条通过")
+        else:
+            print("同 PID 代理：未找到本次完整通过的 watchdog 记录")
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]) if len(sys.argv)>1 else max(
+        REPORTS.glob("runtime_[0-9]*.log"), key=lambda p:p.stat().st_mtime_ns))
+
