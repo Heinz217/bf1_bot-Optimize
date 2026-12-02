@@ -67,6 +67,31 @@ begin supply_candidate
 .Lsupply_bias: .float 128
 slots supply_candidate,3
 
+/* Native fixed_weapon input aggregation uses DIL as the permitted-fire bit.
+   Gate only kind 1 with the native airborne target bit, before inputs are merged. */
+begin aa_pause
+    test dil,dil
+    jz 1f
+    cmp dword ptr [rbp-0x6c],1
+    jne 1f
+    cmp byte ptr [rbp-0x7f],0
+    je 1f
+    push rcx
+    mov eax,[rbp-0x68]
+    imul eax,eax,7
+    mov rcx,[rip+r2_aa_pause_slots+8]
+    add eax,[rcx]
+    and eax,31
+    mov rcx,[rip+r2_aa_pause_slots]
+    cmp eax,[rcx]
+    pop rcx
+    jae 1f
+    xor dil,dil
+1:  mov rax,[rip+r2_aa_pause_slots+16]
+    mov rax,[rax]
+    jmp [rip+r2_aa_pause_slots+24]
+slots aa_pause,4
+
 begin supply_begin
     save
     mov rcx,r14

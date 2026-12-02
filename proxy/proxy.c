@@ -1723,7 +1723,7 @@ R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
 R2_DECL(p1_reserved);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
-R2_DECL(supply_candidate); R2_DECL(supply_begin);
+R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
   unsigned rva,len,feature;
@@ -1776,6 +1776,13 @@ static GameplayHook supply_hooks[] = {
  {0x11f1ba,5,1,"\xe8\x21\xa1\xf8\xff",R2_VENEER(supply_begin),(Addr)supply_begin,{0xa92e0,0x11f1bf},{0}},
 };
 #define SUPPLY_NHOOK (sizeof(supply_hooks)/sizeof(*supply_hooks))
+
+static unsigned aa_pause_ticks;
+static bool aa_pause_active;
+static GameplayHook aa_pause_hook = {
+  0x84d47,7,1,"\x48\x8b\x05\x12\x56\xe4\x00",R2_VENEER(aa_pause),(Addr)&aa_pause_ticks,
+  {MOD_TICK,0xeca360,0x84d4e},{0}
+};
 
 static GameplayHook crate_hooks[] = {
  {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),0,{0xf6a3b},{0}},
@@ -1889,6 +1896,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
@@ -2260,6 +2268,10 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
     names_active = gameplay_install((Addr)m,1,&name_hook,1,"bot_names");
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
   }
+  aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
+  if (aa_pause_ticks>16) aa_pause_ticks=6;
+  if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
+
   p1_mod=(Addr)m;
   for (int i=0;i<g_npatch;++i) {
     if (g_patches[i].rva==0x11f01e && g_patches[i].applied) {
