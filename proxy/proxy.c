@@ -1258,7 +1258,8 @@ static void repair_metric(unsigned field) {
 
 typedef struct {
   const char *reason;
-  ULONGLONG ms;
+  ULONGLONG ms, start_tick, end_tick;
+  Addr entity;
   float dist2, spd0, spd1;
   SpotVec p0, p1;
   unsigned bot;
@@ -1271,9 +1272,9 @@ static void repair_summary(void) {
   static unsigned printed;
   while (printed<6 && __atomic_load_n(&recovery_samples[printed].ready,__ATOMIC_ACQUIRE)) {
     RecoverySample *d=&recovery_samples[printed++];
-    plog("veh_unstuck_dbg reason=%s ms=%llu dist=%.3f spd0=%.3f spd1=%.3f bot=%u p0=(%.1f,%.1f) p1=(%.1f,%.1f)",
+    plog("veh_unstuck_dbg reason=%s ms=%llu dist=%.3f spd0=%.3f spd1=%.3f bot=%u p0=(%.3f,%.3f) p1=(%.3f,%.3f) entity=%p start_tick=%llu end_tick=%llu",
          d->reason,d->ms,sqrtf(d->dist2),d->spd0,d->spd1,d->bot,
-         d->p0.x,d->p0.z,d->p1.x,d->p1.z);
+         d->p0.x,d->p0.z,d->p1.x,d->p1.z,(void *)d->entity,d->start_tick,d->end_tick);
   }
   LONG count[R2_NSTATS];
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
@@ -1401,6 +1402,7 @@ typedef struct {
   Addr world,key;
   SpotVec obstruction, move_from, last_pos;
   ULONGLONG until, last, move_at, tick_at, cooldown_until;
+  uint64_t start_tick, last_sample_tick;
   unsigned attempt;
   unsigned long long stall_ms;
   unsigned char phase;      /* 0 idle, 1 reversing, 2 straightening pull */
@@ -1424,7 +1426,8 @@ static void recovery_end(VehicleRecovery *s, unsigned bot, ULONGLONG now, bool i
       RecoverySample *d=&recovery_samples[i];
       d->reason=ok ? (interrupted ? "early_ok" : "ok") : interrupted ? "abort" : "short";
       d->ms=now-s->last; d->dist2=s->dist2; d->spd0=s->spd0; d->spd1=s->spd1;
-      d->bot=bot; d->p0=s->obstruction; d->p1=s->last_pos;
+      d->bot=bot; d->entity=s->key; d->p0=s->obstruction; d->p1=s->last_pos;
+      d->start_tick=s->start_tick; d->end_tick=s->last_sample_tick;
       __atomic_store_n(&d->ready,1,__ATOMIC_RELEASE);
     }
   }
@@ -1432,7 +1435,7 @@ static void recovery_end(VehicleRecovery *s, unsigned bot, ULONGLONG now, bool i
   s->cooldown_until=now+8000;
 }
 
-static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float steer) {
+static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float steer, const CrewSnapshot *hull) {
   if (bot>=256) return drive_pair(throttle,steer);
   Addr world=world_now(repair_mod), vehicle=spot_ptr((Addr)r);
   ULONGLONG now=GetTickCount64();
@@ -1442,25 +1445,36 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
     *s=(VehicleRecovery){.world=world,.key=vehicle};
   }
   if (!world || !vehicle) return drive_pair(throttle,steer);
-  SpotVec pos;
   float speed;
-  memcpy(&pos,r+0x30,sizeof(pos));
-  memcpy(&speed,r+0xc3c,sizeof(speed));
   int routes;
+  memcpy(&speed,r+0xc3c,sizeof(speed));
   memcpy(&routes,r+0xc54,sizeof(routes));
-  if (s->phase && isfinite(pos.x) && isfinite(pos.z)) {
-    s->last_pos=pos;
-    s->dist2=distance_xz2(pos,s->obstruction);
-    s->spd1=speed;
-  }
-  /* Native combat, arrival, crew delivery and no route are not wall stalls. */
-  if (r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0) {
-    if (s->phase) recovery_end(s,bot,now,true);
-    s->attempt=0; s->stall_ms=0;
-    s->move_at=0; s->tick_at=0;
+  bool inactive=r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0;
+  bool candidate=!inactive && now>=s->cooldown_until && fabsf(throttle)>0.15f &&
+                 isfinite(speed) && speed<unstuck_speed_max;
+  if (!s->phase && !candidate) {
+    if (inactive) s->attempt=0;
+    s->stall_ms=0; s->move_at=0; s->tick_at=0;
     return drive_pair(throttle,steer);
   }
-  if (!isfinite(pos.x) || !isfinite(pos.z)) return drive_pair(throttle,steer);
+
+  /* The native driver already holds this frame's vehicle snapshot. Its steering
+     target can change independently while the hull stays still (and vice versa). */
+  bool sampled=hull && hull->entity==vehicle && isfinite(hull->pos.x) &&
+               isfinite(hull->pos.y) && isfinite(hull->pos.z);
+  if (s->phase && sampled) {
+    s->last_pos=hull->pos;
+    s->dist2=distance_xz2(hull->pos,s->obstruction);
+    memcpy(&s->last_sample_tick,(const void *)(repair_mod+MOD_TICK),sizeof(s->last_sample_tick));
+    if (isfinite(speed)) s->spd1=speed;
+  }
+  if (inactive || !sampled) {
+    if (s->phase) recovery_end(s,bot,now,true);
+    if (inactive) s->attempt=0;
+    s->stall_ms=0; s->move_at=0; s->tick_at=0;
+    return drive_pair(throttle,steer);
+  }
+  SpotVec pos=hull->pos;
 
   /* Recovery cycle: reverse on full lock, then a short straightening pull. */
   if (s->until) {
@@ -1472,14 +1486,11 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
       return drive_pair(0.55f,0.0f);
     }
     recovery_end(s,bot,now,false);
+    s->stall_ms=0; s->move_at=0; s->tick_at=0;
+    return drive_pair(throttle,steer);
   }
 
   /* Leave the route in native hands; only continuous low-speed drive time counts. */
-  if (now<s->cooldown_until || !(fabsf(throttle)>0.15f && speed<unstuck_speed_max)) {
-    s->stall_ms=0;
-    s->move_at=0; s->tick_at=0;
-    return drive_pair(throttle,steer);
-  }
   ULONGLONG dt = s->tick_at ? now-s->tick_at : 16;
   if (dt > 250) dt = 250;
   s->tick_at = now;
@@ -1497,6 +1508,8 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   /* Flip the steering sign on every retry at the same spot. */
   s->turn = s->attempt ? -s->turn : (steer>=0 ? -1.0f : 1.0f);
   s->obstruction=s->last_pos=pos;
+  memcpy(&s->start_tick,(const void *)(repair_mod+MOD_TICK),sizeof(s->start_tick));
+  s->last_sample_tick=s->start_tick;
   s->spd0=s->spd1=speed; s->dist2=0;
   s->last=now;
   s->phase=1;
@@ -1589,9 +1602,9 @@ static void repair_takeover_count(unsigned confirmed, unsigned vehicle_class) {
   perf_exit(t, &v35_calls, &v35_qpc_sum);
   spot_flush(GetTickCount64());
 }
-static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer) {
+static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer, const CrewSnapshot *hull) {
   LONG64 t = spot_enter();
-  uint64_t out = repair_drive_calc(r, bot, throttle, steer);
+  uint64_t out = repair_drive_calc(r, bot, throttle, steer, hull);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
   spot_flush(GetTickCount64());
   return out;
@@ -2120,6 +2133,12 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   plog("patch summary: ok=%d fail=0 skipped=0", g_npatch);
   spot_install(m);
   vehicle_install(m);
+  if (repair_unstuck &&
+      (!spot_bytes((Addr)m+0x92370,"\x4d\x8b\xf8\x4c\x89\x45\xb0",7) ||
+       !spot_bytes((Addr)m+0x923ca,"\xf3\x45\x0f\x10\x77\x50",6))) {
+    repair_unstuck=false;
+    plog("vehicle unstuck disabled: native driver snapshot layout mismatch");
+  }
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");

@@ -76,32 +76,41 @@ int main(void) {
   /* (0) native combat / no route is never a stall, even at full throttle */
   rec[0xea2]=1;
   wall=10000;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   wall+=2001;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   rec[0xea2]=0;
+
+  /* A constant waypoint with a moving hull must never look like a wall stall. */
+  for (int i=0;i<12;++i) {
+    wall+=260; v.pos.z+=1.6f;
+    expect_pair(repair_drive(rec,0,1,.2f,&v),1,.2f);
+  }
+  assert(!repair_counts[R2_UNSTUCK]);
+  v.pos.z=0;
 
   /* Neither stale coordinates at speed nor steering alone may trigger. */
   wall=20000;
   *(float *)(rec+0xc3c)=2.5f;
-  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,1,.2f),1,.2f); }
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f); }
   *(float *)(rec+0xc3c)=0;
-  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,.2f),0,.2f); }
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,.2f,&v),0,.2f); }
   assert(repair_counts[R2_UNSTUCK]==0);
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=700; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=100; expect_pair(repair_drive(rec,1,0.02f,0),0.02f,0);
-  wall+=450; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=1200; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+  wall+=700; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+  wall+=100; expect_pair(repair_drive(rec,1,0.02f,0,&v),0.02f,0);
+  wall+=450; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+  *(float *)(rec+0x30)=200;  /* route target moved; the vehicle stayed put */
+  wall+=1200; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);
   assert(repair_counts[R2_UNSTUCK]==1);
-  wall+=1000; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);   /* reverse, full lock */
-  wall+=1801; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);     /* forward, straighten */
+  wall+=1000; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);   /* reverse, full lock */
+  wall+=1801; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,0.0f);     /* forward, straighten */
   *(uint64_t *)(rec+0xc68)=12345;
   rec[0xd88]=42;
-  wall+=801;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=801;  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   assert(repair_counts[R2_SHORT]==1);
   assert(*(int *)(rec+0xc54)==10 && *(uint64_t *)(rec+0xc68)==12345 && rec[0xd88]==42 && !discarded);
-  for (int i=0;i<16;++i) { wall+=499; expect_pair(repair_drive(rec,1,1,.2f),1,.2f); }
+  for (int i=0;i<16;++i) { wall+=499; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f); }
   assert(repair_counts[R2_UNSTUCK]==1);
 
   /* (2) 0.7 m/s wall scrape with < 1.5 m net movement still triggers */
@@ -109,12 +118,14 @@ int main(void) {
   *(int *)(rec+0xc54)=11;
   *(float *)(rec+0xc3c)=0.7f;
   wall=40000;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);
   assert(repair_counts[R2_UNSTUCK]==2);
-  *(float *)(rec+0x30)=3;
+  v.pos.x=3;  /* same route target, real hull movement */
+  *(uint64_t *)(mod+MOD_TICK)=1007;
+  ++wall;  /* tick changed inside the topology/world cache interval */
   rec[0xea2]=1;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   assert(repair_counts[R2_UNSTUCK_OK]==1 && !repair_counts[R2_ABORT]);
   rec[0xea2]=0;
   *(float *)(rec+0xc3c)=0.0f;
@@ -125,26 +136,43 @@ int main(void) {
   wall=50000;
   const float turn[4]={-1.0f,1.0f,-1.0f,1.0f};
   for (int k=0;k<4;++k) {
-    expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-    wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,turn[k]);
-    wall+=2800; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);
-    wall+=800;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+    expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+    wall+=1250; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,turn[k]);
+    wall+=2800; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,0.0f);
+    wall+=800;  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
     wall+=8000;
   }
   assert(repair_counts[R2_UNSTUCK]==6);
   /* 5th stall: the per-cycle cap is reached -> plain driving, no reverse */
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   assert(repair_counts[R2_UNSTUCK]==6);
 
   assert(sample_count==6 && repair_counts[R2_SHORT]==5);
   RecoverySample *sample=&recovery_samples[1];
   assert(!strcmp(sample->reason,"early_ok") && sample->dist2==9);
-  assert(sample->bot==1 && sample->p0.x==0 && sample->p1.x==3);
+  assert(sample->bot==1 && sample->entity==test_vehicle && sample->p0.x==0 && sample->p1.x==3);
+  assert(sample->start_tick==1000 && sample->end_tick==1007);
+  assert(recovery_samples[0].p0.x==0 && recovery_samples[0].p1.x==0 && recovery_samples[0].dist2==0);
   vehicle_recovery[1].phase=1;
   *(Addr *)rec=0;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   assert(repair_counts[R2_ABORT]==1 && sample_count==6);
+  /* A stale snapshot for another entity, a missing snapshot or a nonfinite position
+     cannot trigger recovery or be counted as a successful endpoint. */
+  *(Addr *)rec=test_vehicle;
+  wall+=20000;
+  expect_pair(repair_drive(rec,3,1,.2f,&v),1,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,3,1,.2f,&v),-.95f,-1);
+  CrewSnapshot wrong=v;
+  wrong.entity++; wrong.pos.x+=100;
+  wall+=16; expect_pair(repair_drive(rec,3,1,.2f,&wrong),1,.2f);
+  assert(repair_counts[R2_ABORT]==2 && repair_counts[R2_UNSTUCK_OK]==1);
+  assert(vehicle_recovery[3].last_pos.x==v.pos.x);
+  wall+=9000; expect_pair(repair_drive(rec,3,1,.2f,NULL),1,.2f);
+  v.pos.x=NAN;
+  wall+=1250; expect_pair(repair_drive(rec,3,1,.2f,&v),1,.2f);
+  assert(vehicle_recovery[3].stall_ms==0 && sample_count==6);
   OpsPoint p[]={
     {.team=1,.valid=1,.non_base=1,.front_distance=30},
     {.team=1,.valid=1,.non_base=1,.front_distance=15,.nearby=35},
@@ -170,5 +198,5 @@ int main(void) {
   repair_repush(1,1,&pos,2);
   assert(reroute==1); // no repeated clears during cooldown
   puts("PASS: seat grace/confirmation, foot search, parked combat, high-speed and no-throttle gates, sustained low speed,");
-  puts("      route preservation, 8s cooldown, mirrored turn flip and 4-attempt cap, Ops spawn, corridor repush");
+  puts("      hull/target separation, same-entity endpoints, route preservation, 8s cooldown, retries, Ops spawn, corridor repush");
 }

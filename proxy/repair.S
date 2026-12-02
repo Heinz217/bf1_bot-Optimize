@@ -85,7 +85,12 @@ begin unstick
     mov edx,[rbp-0x74]
     movaps xmm2,xmm15
     movaps xmm3,xmm10
+    /* The native driver saves its current CrewSnapshot argument at [rbp-0x50]. */
+    sub rsp,0x30
+    mov rax,[rbp-0x50]
+    mov [rsp+0x20],rax
     call [rip+r2_unstick_slots]
+    add rsp,0x30
     movd xmm15,eax
     shr rax,32
     movd xmm10,eax
