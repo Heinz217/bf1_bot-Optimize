@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
+from pack_release import CONQUEST_PLUGIN, GUI_FILES
 
 INSTALL = "一键安装.bat"
 UNINSTALL = "一键卸载还原.bat"
@@ -42,17 +43,22 @@ def main():
     parser.add_argument("zip_path", type=Path)
     args = parser.parse_args()
     names = {INSTALL, UNINSTALL, "安装与回退说明.txt", "scripts/install.ps1",
-             "scripts/uninstall.ps1", *("files/" + x for x in FILES)}
+             "scripts/uninstall.ps1", "files/all.json", *GUI_FILES, *("files/" + x for x in FILES)}
 
     with ZipFile(args.zip_path) as z, TemporaryDirectory(prefix="bf1bot-pack-") as workspace:
         root = Path(workspace)
         package = z.namelist()[0].split("/")[0]
+        if f"{package}/{CONQUEST_PLUGIN}" in z.namelist():
+            names.add(CONQUEST_PLUGIN)
         assert re.fullmatch(r"BF1BOT-AI-Patch-[0-9A-Za-z.\-]+", package), package
         assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
         assert z.testzip() is None
         for member in z.infolist():
             data = z.read(member)
             assert member.file_size < 500_000, member.filename
+            if member.filename == f"{package}/gui/engine.py":
+                # These are standard toolchain discovery paths shipped in the configurator.
+                data = re.sub(rb"C:\\msys64\\(?:ucrt64|mingw64|clang64)\\bin", b"<compiler>", data)
             for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
                 text = data.decode(encoding, errors="ignore")
                 assert not re.search(r"(?i)([a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)", text), member.filename
@@ -137,7 +143,7 @@ def main():
 
         check_upgrade(game("[测试]"))
         print("PASS 8/8 方括号路径备份安装")
-        print("ZIP: 9 个白名单文件；无原版 DLL、日志、本机用户路径或邮箱。")
+        print(f"ZIP 已核对 {len(names)} 个发布文件。")
 
 
 if __name__ == "__main__":

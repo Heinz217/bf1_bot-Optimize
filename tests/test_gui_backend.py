@@ -540,6 +540,21 @@ class HTTPTests(unittest.TestCase):
             self.assertRegex(self.last_request_id or "", r"^req_[0-9a-f]{12}$")
             return json.loads(content) if content and response.getheader("Content-Type").startswith("application/json") else content
 
+    def test_conquest_export_preference(self):
+        path = self.state_path.parent / "BF1BotPatch" / "conquest-target.txt"
+        with patch.dict(engine.os.environ, LOCALAPPDATA=str(self.state_path.parent)):
+            self.assertEqual(self.request("GET", "/api/conquest-target"), {"target": 1000})
+            self.assertFalse(path.exists())
+            for score in (1, 100000, 1500):
+                self.assertEqual(self.request("POST", "/api/conquest-target", {"target": score}), {"target": score})
+                self.assertEqual(path.read_bytes(), f"{score}\n".encode("ascii"))
+            for invalid in (0, 100001, 1.5, True, "500"):
+                self.request("POST", "/api/conquest-target", {"target": invalid}, status=400)
+            self.assertEqual(self.request("GET", "/api/conquest-target"), {"target": 1500})
+            path.write_bytes(b"1500\n" + b" " * 64 + b"invalid")
+            self.request("GET", "/api/conquest-target", status=400)
+            self.assertEqual(self.request("POST", "/api/conquest-target", {"target": 500}), {"target": 500})
+
     def test_live_routes_mutations_and_path_traversal(self):
         self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
         self.assertEqual(self.request("GET", "/"), b"Smoke test fixture")

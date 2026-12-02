@@ -11,6 +11,13 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = Path.home() / "Desktop" / "BF1BOT-AI-Patch-v3.5-r2-test.zip"
 DEFAULT_OBJDUMP = Path(r"C:\msys64\ucrt64\bin\objdump.exe")
 ROOT_FOLDER = "BF1BOT-AI-Patch-v3.5-r2-test"
+GUI_FILES = (
+    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/baseline_v35.json",
+    "gui/launch_gui.bat", "gui/launch_gui.ps1", "gui/static/index.html", "gui/static/app.js",
+    "gui/static/styles.css", "gui/presets/v34_default.json", "gui/presets/no_mortar_infantry.json",
+    "gui/presets/vanilla_conservative.json", "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
+)
+CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -88,7 +95,7 @@ def verify_release_text_files(release_dir: Path) -> None:
             raise AssertionError(f"File must use CRLF: {p}")
 
 
-def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path) -> None:
+def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None) -> None:
     patches_txt = REPO / "patches" / "bf1bot_patches.txt"
     spot_ini = REPO / "patches" / "bf1bot_spot.ini"
     release_dir = REPO / "release"
@@ -109,6 +116,12 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path) -> None:
         f"{ROOT_FOLDER}/files/bf1bot_tweaks.ini": REPO / "patches" / "bf1bot_tweaks.ini",
     }
 
+    entries.update({f"{ROOT_FOLDER}/{name}": REPO / name for name in GUI_FILES})
+    entries[f"{ROOT_FOLDER}/files/all.json"] = REPO / "patches" / "all.json"
+    if conquest_plugin is not None:
+        if conquest_plugin.name != "BF1ConquestScore.dll" or not conquest_plugin.is_file():
+            raise ValueError("Expected a compiled BF1ConquestScore.dll")
+        entries[f"{ROOT_FOLDER}/{CONQUEST_PLUGIN}"] = conquest_plugin
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(out_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for arc_name, src in entries.items():
@@ -119,8 +132,8 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path) -> None:
         if bad_member is not None:
             raise AssertionError(f"Corrupted zip entry: {bad_member}")
         infos = zf.infolist()
-        if len(infos) != 9:
-            raise AssertionError(f"Expected 9 entries, got {len(infos)}")
+        if len(infos) != len(entries):
+            raise AssertionError(f"Expected {len(entries)} entries, got {len(infos)}")
         for info in infos:
             low = info.filename.lower()
             if low.endswith(("bf1bot.dll", ".exe", ".log")) or info.file_size > 500_000:
@@ -139,8 +152,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output zip path")
     parser.add_argument("--objdump", type=Path, default=DEFAULT_OBJDUMP, help="Path to objdump.exe")
     parser.add_argument("--proxy", type=Path, default=REPO / "proxy" / "dinput8.dll", help="Compiled proxy DLL")
+    parser.add_argument("--conquest-plugin", type=Path, help="Optional compiled Frosty Editor plugin")
     args = parser.parse_args()
-    build_zip(args.out, args.objdump, args.proxy)
+    build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin)
     return 0
 
 

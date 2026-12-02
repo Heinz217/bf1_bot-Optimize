@@ -16,6 +16,7 @@
 *.md    text eol=lf
 *.ini   text eol=lf
 *.txt   text eol=lf
+release/*.txt text eol=crlf
 *.json  text eol=lf
 *.yml   text eol=lf
 *.yaml  text eol=lf

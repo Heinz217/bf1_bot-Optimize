@@ -47,9 +47,10 @@ def family(model):
     )
     return next((kind for kind, names in groups if any(n in m for n in names)), "其他" if m else "未知")
 
-def read_log(lines, extra=None, movement=None):
+def read_log(lines, extra=None, movement=None, air_deployment=None):
     counts, plans, active, models, bots = Counter(), [], {}, {}, set()
     last = start = None
+    air = None
     match = 1
     played = 0
     for line in lines:
@@ -61,6 +62,7 @@ def read_log(lines, extra=None, movement=None):
         if movement is not None and (event in MOVEMENT or event == "sparta_level_unload_cleanup"):
             movement.append((ms, event, dict(FIELDS.findall(line))))
         if event == "sparta_level_unload_cleanup":
+            air = None
             if start is not None:
                 played += max(0, ms-start)
             start = None
@@ -68,6 +70,25 @@ def read_log(lines, extra=None, movement=None):
             models.clear()
             match += 1
             continue
+        if air_deployment is not None:
+            if event in ("navigation_resource", "navigation_resource_unavailable"):
+                d = dict(FIELDS.findall(line))
+                air = None
+                if d.get("mode") == "AirAssault0" and d.get("map"):
+                    air = dict(map=d["map"], navigation_missing=event.endswith("_unavailable") or d.get("loaded") == "0",
+                               peak_points=None, wait_events=0)
+                    air_deployment.append(air)
+            elif air is not None:
+                if event == "vehicle_deployment_census":
+                    points_seen = dict(FIELDS.findall(line)).get("points", "")
+                    if points_seen.isdecimal():
+                        air["peak_points"] = max(air["peak_points"] or 0, int(points_seen))
+                elif event == "bots_spawn_wait" and "reason=no_enabled_team_spawn" in line.split():
+                    air["wait_events"] += 1
+                elif event == "vehicle_navigation_resource":
+                    d = dict(FIELDS.findall(line))
+                    if d.get("mode", "AirAssault0") != "AirAssault0" or d.get("map", air["map"]) != air["map"]:
+                        air = None
         if event not in BASE and event not in TELEMETRY and event not in ("support_begin", "vehicle_crew_request",
                 "vehicle_occupancy_confirmed", "vehicle_crew_release", "vehicle_crew_delivery",
                 "native_vehicle_census", "setbot_command", "alpha_infantry_spawn_actual", "bots_spawn_requested"):
@@ -225,9 +246,9 @@ def print_movement(records):
 
 def main(path):
     count, detail, objectives, points, ranges = Counter(), [], Counter(), Counter(), []
-    movement = []
+    movement, air_deployment = [], []
     with path.open(encoding="utf8", errors="replace") as f:
-        counts, plans, minutes, bots = read_log(f, (count, detail, objectives, points, ranges), movement)
+        counts, plans, minutes, bots = read_log(f, (count, detail, objectives, points, ranges), movement, air_deployment)
     print(f"{path.name} | bot 活动窗口 {minutes:.2f} min | setbot effective={','.join(sorted(bots)) or '未记录'}")
     print("时长：各局首次出生请求成功、实际出生或目标事件，至卸图或日志末尾。")
     print("对照：指定 90 bot / 30 min；原 runtime_22636.log 实记 effective=63，活动 13.30 min、全日志 15.98 min。")
@@ -271,6 +292,13 @@ def main(path):
             print(f"    局 {game} objective={obj}：{n}")
     print(f"  主动标记相关遥测：{sum(count[e] for e in SPOT_EVENTS)} 条（v3 未注入标记）")
     print_movement(movement)
+    if air_deployment:
+        print("\n空中突击部署（按服务端地图加载）")
+        for i, air in enumerate(air_deployment, 1):
+            navigation = "缺失" if air["navigation_missing"] else "已加载"
+            peak = "未记录" if air["peak_points"] is None else air["peak_points"]
+            print(f"  第 {i} 次 {air['map']}，导航资源{navigation}，载具部署点峰值 {peak}，"
+                  f"等待可用阵营出生点 {air['wait_events']} 次")
     patchlog = path.parent.parent / "bf1bot_patch.log"
     pid = path.stem.split('_')[-1]
     if patchlog.is_file():

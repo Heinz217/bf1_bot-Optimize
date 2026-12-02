@@ -27,7 +27,7 @@ MAX_JSON = 256 * 1024
 CLIENT_MAX_JSON = 16 * 1024
 CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "action", "request_id")
 AUDIT_PATHS = frozenset({
-    "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save",
+    "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
     "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
@@ -350,6 +350,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, engine.get_schema()
             if path == "/api/state":
                 return 200, self.server.state()
+            if path == "/api/conquest-target":
+                return 200, engine.read_conquest_target()
             if path == "/api/presets":
                 return 200, {"presets": engine.list_presets()}
             if path == "/api/app-logs":
@@ -411,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
         return dict(logged=written, event_id=event_id, request_id=self.request_id)
 
     def _post(self, path, body):
+        if path == "/api/conquest-target":
+            return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
             result = engine.preview_config(_required(body, "config"))
             if not result["valid"]:

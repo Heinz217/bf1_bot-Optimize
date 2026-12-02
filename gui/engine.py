@@ -24,9 +24,10 @@ from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
 REPO = GUI.parent
-PATCHES = REPO / "patches"
+PACKAGED = not (REPO / "patches").is_dir() and (REPO / "files" / "bf1bot_patches.txt").is_file()
+PATCHES = REPO / ("files" if PACKAGED else "patches")
 PRESETS = GUI / "presets"
-PROXY = REPO / "proxy"
+PROXY = REPO / ("files" if PACKAGED else "proxy")
 CAVE_START, CAVE_END = 0x22725C, 0x227FFF  # inclusive
 PATCH_FILE, SPOT_FILE, MOD_FILE = "bf1bot_patches.txt", "bf1bot_spot.ini", "config.txt"
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
@@ -41,7 +42,7 @@ RVA = re.compile(r"0x[0-9a-f]{1,8}", re.IGNORECASE)
 BYTE_LIST = re.compile(r"(?:[0-9a-f]{2}|\?\?)(?:[ \t,]+(?:[0-9a-f]{2}|\?\?))*", re.IGNORECASE | re.ASCII)
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 MODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
-GAME_MODES = ("Conquest0", "Breakthrough0", "Rush0", "Domination0", "TeamDeathMatch0", "Frontlines0")
+GAME_MODES = ("Conquest0", "Breakthrough0", "Rush0", "Domination0", "TeamDeathMatch0", "Frontlines0", "AirAssault0")
 BOT_SWITCHES = ("Grenades", "Support", "Vehicles", "Behemoths", "Aircraft")
 MODULE_LABELS = {
     "dense_contact": "进点投掷节奏", "driver_retry": "弃车重试冷却",
@@ -171,9 +172,9 @@ SPOT_PARAMETERS = {
     "spot_mounted_interval_ms": integer(250, 0, 5000, "乘员射线标记两轮之间的最小间隔（毫秒，0 = 关闭）"),
 }
 RESERVED_EXTENSIONS = (
-    dict(id="primary_weapon_rules", title="主武器禁用规则", status="reserved",
+    dict(id="primary_weapon_rules", title="主武器扩展包", status="reserved",
          description="可安装额外的主武器规则包。"),
-    dict(id="secondary_weapon_rules", title="副武器禁用规则", status="reserved",
+    dict(id="secondary_weapon_rules", title="副武器扩展包", status="reserved",
          description="可安装额外的副武器规则包。"),
     dict(id="special_throwable_rules", title="特殊投掷物细化规则", status="reserved",
          description="需要对闭源模组的投掷物分类及各分支进行逆向验证。"),
@@ -1107,6 +1108,33 @@ def _snapshot(directory, names):
     return result
 
 
+def _conquest_preference():
+    local = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(local) / "BF1BotPatch" / "conquest-target.txt"
+
+
+def read_conquest_target():
+    try:
+        with _conquest_preference().open("rb") as handle:
+            raw = handle.read(65)
+    except FileNotFoundError:
+        return {"target": 1000}
+    value = raw.strip()
+    if len(raw) <= 64 and re.fullmatch(rb"[0-9]{1,6}", value) and 1 <= int(value) <= 100000:
+        return {"target": int(value)}
+    raise ConfigError("已保存的征服分数无效，请输入 1 至 100000 的整数并重新保存")
+
+
+def save_conquest_target(target):
+    if type(target) is not int or not 1 <= target <= 100000:
+        raise ConfigError("征服基础目标分数须为 1 至 100000 之间的整数")
+    with WRITE_LOCK:
+        path = _conquest_preference()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(path, f"{target}\n".encode("ascii"))
+    return {"target": target}
+
+
 def _commit(directory, desired, before, op):
     changed = []
     try:
@@ -1413,9 +1441,11 @@ def _analyze_runtime_log(log_path_or_game_dir, game_dir, op):
     op.stage, op.category = "parse", "config_parse_error"
     patch_log = read_patch_log(game_dir / LOG_FILE, pid) if pid is not None else None
     count, detail, objectives, points, ranges, movement = Counter(), [], Counter(), Counter(), [], []
+    air_deployment = []
     try:
         with selected.open(encoding="utf-8", errors="replace") as handle:
-            counts, plans, minutes, bots = runtime.read_log(handle, (count, detail, objectives, points, ranges), movement)
+            counts, plans, minutes, bots = runtime.read_log(handle, (count, detail, objectives, points, ranges),
+                                                           movement, air_deployment)
         movement_counts, stalls, phases = runtime.movement_stats(movement)
         from_stuck, from_candidate = runtime.vault_delays(movement)
     except (KeyError, ValueError) as exc:
@@ -1450,6 +1480,7 @@ def _analyze_runtime_log(log_path_or_game_dir, game_dir, op):
         vehicle_crew_plans=plans,
         autoboard_confirmed=len(detail),
         deployment=dict(choices=sum(objectives.values()), objectives=len(objectives), points=len(points),
+                        air_assault=air_deployment,
                         squad_spawns=count["operations_defender_squad_spawn"],
                         front_distance_m=dict(min=min(ranges), median=median(ranges), max=max(ranges)) if ranges else None),
         movement=dict(

@@ -245,6 +245,16 @@
             <div class="stack-col">
               <div class="card" id="proxyStatusCard"></div>
               <div class="card" id="rulesCard"></div>
+              <form class="card" id="conquestForm">
+                <div class="card-head"><h3>征服胜利条件</h3></div>
+                <label for="conquestTarget">基础目标分数</label>
+                <div class="dir-bar">
+                  <input id="conquestTarget" type="number" min="1" max="100000" step="1" required>
+                  <button class="btn btn-primary" type="submit">保存导出分数</button>
+                </div>
+                <p class="muted">保存后，在 Frosty Editor 的 Tools → Export BF1 conquest score... 导出 .fbmod，再用 Frosty Mod Manager 启用。地图的原有分数倍率仍生效。</p>
+                <output id="conquestStatus" role="status"></output>
+              </form>
               <div class="card" id="modConfigCard"></div>
             </div>
           </div>

@@ -73,6 +73,14 @@ python gui/server.py --port 18765
 
 详细用法见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
 
+#### 调整征服胜利分数
+
+1. 将 `BF1ConquestScore.dll` 放入 Frosty Editor 1.0.6.3 的 `Plugins` 目录，启动编辑器并打开完整的《战地 1》安装目录。
+2. 在配置台「对局设置与自动标记 → 征服胜利条件」保存基础目标分数（1–100000，首次预填 1000）。
+3. 在空白 Frosty 工程里选择 **Tools → Export BF1 conquest score...**，确认分数并导出 `.fbmod`。在 Frosty Mod Manager 中导入并启用该包。更改分数后需重新导出并启用新版。
+
+插件调整普通征服与小型征服布局的基础胜分，两队计分器和回合结算沿用游戏原有的分数倍率。
+
 ### 方式三：手动安装与回退
 - **手动安装**：退出游戏 → 将原版 `dinput8.dll` 改名为 `bf1bot.dll` → 复制 `dinput8.dll`（代理）、`bf1bot_patches.txt`、`bf1bot_spot.ini`、`bf1bot_tweaks.ini` 至游戏根目录。
 - **一键回退**：退出游戏后双击 `一键卸载还原.bat`（或删除上述 4 个文件与 `bf1bot_patch.log`，并将 `bf1bot.dll` 改回 `dinput8.dll`）。
@@ -108,6 +116,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
 ```
 
 构建脚本会静态链接生成仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll` 的代理 DLL，并自动通过 `objdump` 校验导入表及 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准导出符号。
+
+征服分数插件单独编译，使用 Frosty Editor 1.0.6.3 目录内的 SDK。以下命令生成 `BF1ConquestScore.dll`：
+
+```powershell
+.\tools\conquest\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
+```
 
 ---
 

@@ -133,6 +133,7 @@ const MODE_LABELS = {
   Domination0: "Domination0 · 抢攻",
   TeamDeathMatch0: "TeamDeathMatch0 · 团队死斗",
   Frontlines0: "Frontlines0 · 前线",
+  AirAssault0: "AirAssault0 · 空中突击",
 };
 
 const CAVE_COLORS = {
@@ -1257,6 +1258,13 @@ function renderLogVerification(res) {
       sub: ss ? `步${ss.infantry} / 车${ss.vehicle} / AA${ss.aa}` : "同 PID 未见标记统计",
     },
   ];
+  for (const [i, round] of (m.deployment?.air_assault || []).entries()) {
+    kpis.push({
+      label: `空中突击 · ${round.map} · 第 ${i + 1} 次加载`,
+      value: round.peak_points == null ? "未记录载具部署点" : `载具部署点峰值 ${round.peak_points}`,
+      sub: `${round.navigation_missing ? "空战导航不可用" : "已读取空战导航"} · 等待队伍出生点 ${round.wait_events} 次`,
+    });
+  }
   grid.innerHTML = kpis
     .map(
       (k) => `
@@ -1441,6 +1449,27 @@ async function deployToGame() {
 }
 
 function bindEvents() {
+  const conquestInput = document.getElementById("conquestTarget");
+  const conquestStatus = document.getElementById("conquestStatus");
+  const conquestForm = document.getElementById("conquestForm");
+  const submitScore = conquestForm.querySelector("button");
+  submitScore.disabled = true;
+  api("GET", "/api/conquest-target").then(({target}) => {
+    if (!conquestInput.value) conquestInput.value = target;
+  }).catch(err => { conquestStatus.textContent = err.message; })
+    .finally(() => { submitScore.disabled = false; });
+  conquestForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    submitScore.disabled = true;
+    try {
+      const {target} = await api("POST", "/api/conquest-target", {target: conquestInput.valueAsNumber});
+      conquestStatus.textContent = `已保存 ${target} 分。下次在 Frosty 导出时使用。`;
+    } catch (err) {
+      conquestStatus.textContent = err.message;
+    } finally {
+      submitScore.disabled = false;
+    }
+  });
   // Sidebar navigation
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
