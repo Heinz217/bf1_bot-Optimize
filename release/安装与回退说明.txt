@@ -49,7 +49,7 @@
   - patch summary: ok=113 fail=0 skipped=0
   - spot_hooks installed=3
   - vehicle_hooks watchdog intact=2 total=2
-  - v35_hooks watchdog intact=6 total=6（默认开启时）
+  - v35_hooks watchdog intact=9 total=9（默认开启时）
   - 进局后每 30 秒：v35_stats（接管、补驾、脱困、部署改选、前压重算）
   - watchdog end: applied=113 failed=0 total=113
   - 进局后出现：spot_engine ready native_active=0x153DC00

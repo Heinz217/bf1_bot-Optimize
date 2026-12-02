@@ -356,6 +356,6 @@ Write-Host "使用方法：直接运行游戏目录下的 BF1OFFLINE.exe（进�
 Write-Host "验证生效：启动后可查看游戏目录 bf1bot_patch.log，正常应包含："
 Write-Host "          patch summary: ok=113 fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"
-Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=6"
+Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=9"
 Write-Host "          spot_engine ready native_active=0x153DC00"
 exit 0
