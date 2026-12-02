@@ -31,6 +31,7 @@
 
 ### 2. 代理层扩展（`dinput8.dll`）
 - **原生自动标记**：友军人机在视线（LOS）内发现目标后调用服务端原生 `ActiveSpot`，由游戏原生渲染 3D / 小地图标记，不修改 HUD，支持距离、冷却与全局频控。
+- **玩家医疗与弹药支援**：玩家受伤或备弹不足时，相应兵种会在两倍支援搜索半径内优先走近投包（默认 30 米）。医疗、弹药可各由一名人机响应。
 - **载具与行动模式增强**：步兵主动靠近慢速友军载具补位、司机位空缺接管、载具卡死两段式脱困、行动模式前线推进修复。坦克等待寻路或刚收到路线时，乘员和司机在原生弃车时限后各有最多 8 秒等待路线推进。
 - **玩家优先（P1 测试版）**：前台 `F1–F8` 接管 AI 座位、行动模式坦克/飞机刷新后默认 5 秒玩家优先窗口、满员换队预留席位与行动换图阵营记忆。
 - **离线规则与性能调优**：支持可选的随机人机呼号、支援兵优先弹药箱、X3D / Intel 大小核 CPU 亲和度调度与电源节流关闭。
@@ -54,7 +55,7 @@
 4. 启动 `BF1OFFLINE.exe`。
 
 ### 方式二：使用本地 Web 配置台
-需要 Python 3.10+。双击仓库根目录的 `launch_gui.bat`，或运行：
+需要 Python 3.10+。双击 `gui/launch_gui.bat`，或运行：
 
 ```powershell
 python gui/server.py --port 18765
@@ -63,7 +64,7 @@ python gui/server.py --port 18765
 如需部署仓库外部编译好的 `dinput8.dll`，可传入路径：
 
 ```powershell
-.\launch_gui.bat --proxy-dll "D:\BF1Builds\dinput8.dll"
+.\gui\launch_gui.bat --proxy-dll "D:\BF1Builds\dinput8.dll"
 ```
 
 详细用法见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
@@ -109,8 +110,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
 ```text
 bf1_bot-Optimize/
 ├─ LICENSE                 # MIT 开源许可证
-├─ launch_gui.bat / .ps1   # 本地 Web 配置台启动脚本
-├─ gui/                    # Web 配置台（后端、前端、预设、日志模块）
+├─ gui/                    # Web 配置台（启动脚本、后端、前端、预设、日志模块）
 ├─ proxy/                  # 代理加载器源码（C / 汇编 / 构建脚本 / 测试）
 ├─ patches/                # 113 条补丁表、默认 INI 配置与逆向笔记
 ├─ release/                # 一键安装与卸载脚本

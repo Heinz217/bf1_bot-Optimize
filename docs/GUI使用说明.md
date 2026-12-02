@@ -11,10 +11,10 @@
 任选以下一种方式启动：
 
 ```powershell
-# 方式 A：双击仓库根目录 launch_gui.bat
+# 方式 A：双击 gui\launch_gui.bat
 
 # 方式 B：PowerShell 启动
-powershell -ExecutionPolicy Bypass -File .\launch_gui.ps1
+powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 
 # 方式 C：命令行直接启动（可指定端口与游戏目录）
 python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
