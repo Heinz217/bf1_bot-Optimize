@@ -1193,7 +1193,7 @@ def deploy_to_game_dir(config, game_dir, options=None):
                 desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"]["mod_config"], update_mod_config)
             if copy_proxy:
                 op.stage = "snapshot"
-                source = PROXY / PROXY_FILE
+                source = _proxy_dll_path()
                 if not _safe_entry(source):
                     raise ConfigError(f"compiled proxy not found: {source}", category="not_found")
                 desired[PROXY_FILE] = source.read_bytes()
@@ -1514,8 +1514,15 @@ def proxy_status():
         return result
 
 
+PROXY_OVERRIDE = None
+
+
+def _proxy_dll_path():
+    return PROXY_OVERRIDE or PROXY / PROXY_FILE
+
+
 def _proxy_status():
-    dll = PROXY / PROXY_FILE
+    dll = _proxy_dll_path()
     source = PROXY / "proxy.c"
     source_info, dll_info = _file_info(source), _file_info(dll)
     gcc = shutil.which("gcc") or next(

@@ -901,13 +901,13 @@ function renderProxyStatusCard() {
   card.innerHTML = `
     <div class="card-head">
       <div>
-        <h3>代理 DLL 状态（proxy/dinput8.dll）</h3>
+        <h3>代理 DLL 状态</h3>
         <p class="muted">自定义自动标记距离与冷却由新版 <code>proxy.c</code> 读取；若仅使用默认 175/425/500m 与 6/7.5s 冷却，原 v3.3 代理仍可直接工作。</p>
       </div>
       <span class="pill ${badgeClass}">${badgeText}</span>
     </div>
     <div class="module-callout ${needsBuild ? "callout-warn" : "callout-ok"}">
-      ${hasDll ? `已编译产物体积：${fmtBytes(st.dll.size)}。` : "仓库按规则不包含编译后的 dinput8.dll。"}
+      ${hasDll ? `部署来源 <code>${escapeHtml(st.dll.path)}</code>（${fmtBytes(st.dll.size)}）。` : "仓库按规则不包含编译后的 dinput8.dll。"}
       ${st.gcc_available ? `已检测到 gcc：${escapeHtml(st.gcc_path)}` : "当前环境未检测到 MSYS2 gcc，请在安装 MSYS2 ucrt64 的环境下运行下方命令编译。"}
     </div>
     <div class="cmd-copy-row">

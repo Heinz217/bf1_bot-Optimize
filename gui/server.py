@@ -469,9 +469,13 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--game-dir")
+    parser.add_argument("--proxy-dll", type=Path, help="compiled dinput8.dll to deploy")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in 0..65535")
+    if args.proxy_dll and (args.proxy_dll.name.lower() != engine.PROXY_FILE or not args.proxy_dll.is_file()):
+        parser.error("--proxy-dll must point to an existing dinput8.dll")
+    engine.PROXY_OVERRIDE = args.proxy_dll.resolve() if args.proxy_dll else None
     with create_server(args.port, game_dir=args.game_dir) as server:
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
