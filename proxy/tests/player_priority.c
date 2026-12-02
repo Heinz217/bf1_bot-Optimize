@@ -161,6 +161,31 @@ static void test_teams(void) {
   assert(choice.team==2);
 }
 
+static void test_supply(void) {
+  BYTE record[0x478]={0};
+  Addr task=(Addr)record, soldier=0x1122;
+  *(Addr *)(task+8)=human;
+  *(Addr *)(task+0x10)=soldier;
+  *(unsigned *)(task+0x18)=2;
+  *(uint64_t *)(p1_mod+MOD_TICK)=*(uint64_t *)(task+0x30)=100;
+  assert(supply_candidate(human,2,soldier)==1 && supply_candidate(human,3,soldier)==1);
+  assert(!supply_candidate(bot,2,soldier) && !supply_candidate(guest,3,soldier));
+  assert(!supply_candidate(human,1,soldier));
+  supply_begin(task,4);
+  assert(supply_candidate(human,2,soldier)==-1 && supply_candidate(human,3,soldier)==1);
+  assert(supply_candidate(human,2,soldier+1)==1); /* respawn */
+  *(unsigned *)(task+0x20)=3;
+  assert(supply_candidate(human,2,soldier)==1);
+  *(unsigned *)(task+0x20)=0;
+  *(unsigned *)(task+0x18)=3;
+  supply_begin(task,4);
+  assert(supply_candidate(human,2,soldier)==1 && supply_candidate(human,3,soldier)==-1);
+  *(uint64_t *)(p1_mod+MOD_TICK)=581;
+  assert(supply_candidate(human,3,soldier)==1);
+  *(uint64_t *)(p1_mod+MOD_TICK)=1; /* new round */
+  assert(supply_candidate(human,3,soldier)==1);
+}
+
 int main(void) {
   p1_mod=repair_mod=(Addr)VirtualAlloc(NULL,0xf00000,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
   spot_game=(Addr)VirtualAlloc(NULL,0x8000000,MEM_RESERVE,PAGE_NOACCESS);
@@ -177,6 +202,6 @@ int main(void) {
   *(Addr *)(guest+0x38)=98765;
   *(Addr *)(p1_mod+0xbb1c00)=bot; *(unsigned *)(p1_mod+0xbadc18)=1;
   assign(human,1); assign(guest,1);
-  test_seats(); test_deployment(); test_teams();
+  test_supply(); test_seats(); test_deployment(); test_teams();
   puts("PASS: player seat reclaim, deployment refresh windows, team exchange/rollback and Operations side restore");
 }

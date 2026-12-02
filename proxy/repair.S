@@ -45,6 +45,38 @@ r2_\name\()_end:
     pop rax
 .endm
 
+/* Only eligible, living allies reach this stock radius/score comparison.
+   ECX is scratch after the stock eligibility test. EAX still holds reserve ammo. */
+begin supply_candidate
+    save
+    mov rcx,rsi
+    mov edx,[rbp-0x5c]
+    mov r8,rdi
+    call [rip+r2_supply_candidate_slots]
+    mov [rsp+0xb0],eax
+    restore
+    test ecx,ecx
+    js 2f
+    jz 1f
+    addss xmm1,xmm1
+    subss xmm0,[rip+.Lsupply_bias]
+1:  comiss xmm1,xmm7
+    jb 2f
+    jmp [rip+r2_supply_candidate_slots+8]
+2:  jmp [rip+r2_supply_candidate_slots+16]
+.Lsupply_bias: .float 128
+slots supply_candidate,3
+
+begin supply_begin
+    save
+    mov rcx,r14
+    mov edx,esi
+    call [rip+r2_supply_begin_slots]
+    restore
+    call [rip+r2_supply_begin_slots+8]
+    jmp [rip+r2_supply_begin_slots+16]
+slots supply_begin,3
+
 begin promote
     mov r8,r13
     call [rip+r2_promote_slots]

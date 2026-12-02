@@ -91,7 +91,7 @@ PARAMETERS = {
     },
     "support": {
         "heal_health_threshold": decimal(95.0, 50.0, 99.0, "低于此血量时允许医疗支援"),
-        "search_radius_m": decimal(15.0, 6.0, 25.0, "支援搜索半径（米）"),
+        "search_radius_m": decimal(15.0, 6.0, 25.0, "队友支援搜索半径（米），本地玩家为两倍"),
         "max_vertical_diff_m": decimal(4.0, 1.5, 10.0, "支援目标高度差上限（米）"),
         "ammo_reserve_threshold": integer(40, 10, 100, "允许弹药支援的备弹门槛"),
         "cooldown_ticks": integer(360, 120, 1200, "医疗与弹药支援冷却（tick，60 tick 约 1 秒）"),

@@ -1723,6 +1723,7 @@ R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
 R2_DECL(p1_reserved);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
+R2_DECL(supply_candidate); R2_DECL(supply_begin);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
   unsigned rva,len,feature;
@@ -1745,6 +1746,36 @@ static GameplayHook repair_hooks[] = {
 };
 #define R2_NHOOK (sizeof(repair_hooks)/sizeof(*repair_hooks))
 static unsigned repair_mask;
+
+/* Native per-bot support records are static for the lifetime of bf1bot.dll.
+   Remember only tasks that made it through the stock equipment/recipient scan. */
+static Addr supply_assignment[2];
+static bool supply_active;
+
+static int supply_candidate(Addr player, unsigned kind, Addr soldier) {
+  if ((kind!=2 && kind!=3) || !local_identity(player)) return 0;
+  Addr task=__atomic_load_n(&supply_assignment[kind-2],__ATOMIC_ACQUIRE);
+  if (task && spot_ptr(task+8)==player && spot_ptr(task+0x10)==soldier &&
+      spot_int(task+0x18)==kind && spot_int(task+0x20)<3) {
+    uint64_t start=spot_ptr(task+0x30), now=spot_ptr(p1_mod+MOD_TICK);
+    if (now>=start && now-start<=480) return -1;
+  }
+  return 1;
+}
+
+static void supply_begin(Addr task, unsigned bot) {
+  unsigned kind=spot_int(task+0x18);
+  if ((kind==2 || kind==3) && local_identity(spot_ptr(task+8))) {
+    __atomic_store_n(&supply_assignment[kind-2],task,__ATOMIC_RELEASE);
+    plog("player_supply_begin bot=%u kind=%s",bot,kind==2 ? "heal" : "ammo");
+  }
+}
+
+static GameplayHook supply_hooks[] = {
+ {0x11f026,5,1,"\x0f\x2f\xcf\x72\x6b",R2_VENEER(supply_candidate),(Addr)supply_candidate,{0x11f02b,0x11f096},{0}},
+ {0x11f1ba,5,1,"\xe8\x21\xa1\xf8\xff",R2_VENEER(supply_begin),(Addr)supply_begin,{0xa92e0,0x11f1bf},{0}},
+};
+#define SUPPLY_NHOOK (sizeof(supply_hooks)/sizeof(*supply_hooks))
 
 static GameplayHook crate_hooks[] = {
  {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),0,{0xf6a3b},{0}},
@@ -1858,6 +1889,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
@@ -2229,6 +2261,12 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
   }
   p1_mod=(Addr)m;
+  for (int i=0;i<g_npatch;++i) {
+    if (g_patches[i].rva==0x11f01e && g_patches[i].applied) {
+      supply_active=gameplay_install(p1_mod,1,supply_hooks,SUPPLY_NHOOK,"player_supply");
+      break;
+    }
+  }
   deploy_grace_ms=GetPrivateProfileIntW(L"operations",L"vehicle_spawn_grace_ms",5000,g_tweakpath);
   if (deploy_grace_ms>30000) deploy_grace_ms=5000;
   if (deploy_grace_ms) p1_features|=P1_DEPLOY;
