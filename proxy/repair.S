@@ -405,6 +405,12 @@ begin p1_call
     jmp [rip+r2_p1_call_slots+8]
 slots p1_call,2
 
+begin path_step
+    mov r9,[rdi+0x1570]
+    call [rip+r2_path_step_slots]
+    jmp [rip+r2_path_step_slots+8]
+slots path_step,2
+
 .macro deployment name, row
 begin \name
     mov rdx,\row

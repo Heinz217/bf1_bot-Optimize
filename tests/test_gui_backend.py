@@ -100,7 +100,7 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])
         for mode in ("auto", "force", "all", "off"):
             with self.subTest(mode=mode):
-                self.round_trip({"performance": {key: mode}})
+                self.round_trip({"performance": {key: mode, "spread_infantry_path_work": mode == "auto"}})
         self.assertFalse(engine.preview_config({"performance": {key: "high"}})["valid"])
         config = engine.normalize_config({
             "elite_kits": {"enabled": True, "max_per_team": 2, "respawn_cooldown_s": 37, "classes": "AntiTank,Runner"},

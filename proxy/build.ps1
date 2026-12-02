@@ -16,7 +16,19 @@ if (-not (Test-Path -LiteralPath $objdump)) {
 }
 Push-Location $PSScriptRoot
 try {
-    & $Gcc -O2 -Wall -Wextra -Wno-cast-function-type -shared -static -static-libgcc '-mcrtdll=ucrtbase' -o $Out proxy.c repair.S dinput8.def
+    $revision = 'unknown'
+    $repoRoot = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
+    $safeRoot = 'safe.directory=' + $repoRoot.Replace('\','/')
+    if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $gitRevision = & git -c $safeRoot -C $repoRoot rev-parse --short=12 HEAD
+        if ($LASTEXITCODE -eq 0 -and $gitRevision -match '^[0-9a-f]{12,40}$') {
+            $revision = $gitRevision
+            # Source edits to the proxy distinguish local builds of the same commit.
+            $changes = & git -c $safeRoot -C $repoRoot status --porcelain -- proxy/
+            if ($changes) { $revision += '-dirty' }
+        }
+    }
+    & $Gcc -O2 -Wall -Wextra -Wno-cast-function-type -shared -static -static-libgcc '-mcrtdll=ucrtbase' "-DBF1BOT_PATCH_REV=$revision" -o $Out proxy.c repair.S dinput8.def
     if ($LASTEXITCODE -ne 0) { throw "gcc exited with $LASTEXITCODE" }
 
     $pe = & $objdump -p $Out

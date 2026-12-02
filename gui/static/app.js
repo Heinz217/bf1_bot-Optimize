@@ -65,6 +65,7 @@ const PARAM_LABELS = {
   respawn_cooldown_s: "名额冷却（秒）",
   classes: "可部署职业",
   prefer_vcache_or_pcores: "CPU 亲和度模式",
+  spread_infantry_path_work: "分摊步兵寻路",
   banned_weapons: "禁用 AI 武器",
   soldier_damage_percent: "士兵承伤倍率（%）",
   prefer_ammo_crate: "支援兵优先携带并自动投放弹药箱",
@@ -377,7 +378,7 @@ function renderTopStatus() {
     const config = p.config;
     const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
       || Object.keys(base.elite_kits).some(k => config.elite_kits[k] !== base.elite_kits[k])
-      || config.performance.prefer_vcache_or_pcores !== base.performance.prefer_vcache_or_pcores
+      || Object.keys(base.performance).some(k => config.performance[k] !== base.performance[k])
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || config.mod_config.mode !== base.mod_config.mode
       || config.mod_config.bots !== base.mod_config.bots
@@ -878,8 +879,8 @@ function renderSpotAndModTab() {
   eliteCard.appendChild(eliteList);
 
   const performance = document.getElementById("performanceSettings");
-  performance.replaceChildren(createParamControl(app.config.performance, "prefer_vcache_or_pcores",
-    app.schema.performance.prefer_vcache_or_pcores, false));
+  performance.replaceChildren(...Object.entries(app.schema.performance).map(([key, spec]) =>
+    createParamControl(app.config.performance, key, spec, false)));
 
   // 3. Mod config card
   const modCard = document.getElementById("modConfigCard");

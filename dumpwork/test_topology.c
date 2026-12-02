@@ -41,7 +41,7 @@ static void case_symmetric(void) {
   printf("PASS 2/6 symmetric reason=%s applied=%d\n", d.reason, d.applied);
 }
 
-/* 3) Intel 8P+16E, 24 LP, no HT: pick the 8 P-cores (max EfficiencyClass), 50%% guard removed. */
+/* 3) Intel 8P+16E: auto leaves all 24 available. Force selects the P-cores. */
 static void case_intel_hybrid(void) {
   TopoInput in; base(&in, 0xFFFFFFull);
   in.l3_count = 1;
@@ -50,6 +50,9 @@ static void case_intel_hybrid(void) {
   for (unsigned i = 0; i < 8; ++i) { in.cores[i].eff = 2; in.cores[i].mask = 1ull << i; }
   for (unsigned i = 0; i < 16; ++i) { in.cores[8+i].eff = 1; in.cores[8+i].mask = 1ull << (8 + i); }
   TopoDecision d = topo_decide(&in);
+  assert(!d.applied && d.eff_tiers == 2 && !strcmp(d.reason, "hybrid_scheduler"));
+  in.mode=TOPO_FORCE;
+  d=topo_decide(&in);
   assert(d.applied == 1 && !strcmp(d.mode, "eff"));
   assert(d.mask == 0xFFull && d.phys == 8 && d.lps == 8 && d.eff_tiers == 2);
   printf("PASS 3/6 hybrid mode=%s pick=0x%llX phys=%u lps=%u tiers=%u\n",
@@ -59,6 +62,7 @@ static void case_intel_hybrid(void) {
 /* 4) 2P+8E thin laptop: fewer than 4 physical cores -> give up. */
 static void case_too_few(void) {
   TopoInput in; base(&in, 0xFFFull);
+  in.mode=TOPO_FORCE;
   in.l3_count = 1;
   in.l3[0].size_kb = 12 * 1024; in.l3[0].mask = 0xFFFull;
   in.core_count = 10;

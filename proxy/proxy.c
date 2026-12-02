@@ -21,6 +21,11 @@ typedef HRESULT (WINAPI *PFN_DllUnregisterServer)(void);
 typedef int (WINAPI *PFN_MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
 
 #define PATH_CAP 32768
+#ifndef BF1BOT_PATCH_REV
+#define BF1BOT_PATCH_REV unknown
+#endif
+#define PATCH_STRING_INNER(value) #value
+#define PATCH_STRING(value) PATCH_STRING_INNER(value)
 static HMODULE g_self = NULL;
 static HMODULE g_real = NULL;
 static INIT_ONCE g_real_once = INIT_ONCE_STATIC_INIT;
@@ -1256,6 +1261,40 @@ static unsigned unstuck_trigger_ms = 1200, unstuck_reverse_ms = 2800, unstuck_fo
 static unsigned unstuck_max_attempts = 4;
 static float unstuck_speed_max = 0.85f, unstuck_min_move_m = 1.5f;
 static Addr repair_mod;
+/* Each native search is owned by its simulation thread. Its open set lives
+   across ticks, and the caller expires the request at 300 ticks. */
+static _Thread_local struct {
+  uint64_t tick;
+  unsigned generation, calls, previous;
+} path_work;
+static volatile LONG path_full_steps, path_reduced_steps;
+
+static int infantry_path_step(Addr query, int nodes, double milliseconds, uint64_t started) {
+  const uint64_t tick=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED);
+  const unsigned generation=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
+  if (tick!=path_work.tick || generation!=path_work.generation) {
+    path_work.previous=generation==path_work.generation && tick>path_work.tick &&
+                       tick-path_work.tick==1 ? path_work.calls : 0;
+    path_work.tick=tick;
+    path_work.generation=generation;
+    path_work.calls=0;
+  }
+  unsigned calls=++path_work.calls;
+  unsigned demand=calls>path_work.previous ? calls : path_work.previous;
+  /* Share three stock slices as contention grows. Keep making progress on
+     every call, and grant the original budget for the latter half of a
+     request's lifetime so a long route can finish before native expiry. */
+  double budget=milliseconds;
+  if (demand>3 && started<=tick && tick-started<150) {
+    double share=2.4/demand;
+    if (share<0.25) share=0.25;
+    if (share<budget) budget=share;
+  }
+  InterlockedIncrement(budget<milliseconds ? &path_reduced_steps : &path_full_steps);
+  typedef int (*NativeStep)(Addr,int,double);
+  return ((NativeStep)(repair_mod+0x120e0))(query,nodes,budget);
+}
+
 static volatile LONG repair_counts[R2_NSTATS];
 static void repair_metric(unsigned field) {
   InterlockedIncrement(repair_counts + field);
@@ -2253,6 +2292,7 @@ R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(board_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
 R2_DECL(escape_angles); R2_DECL(escape_probe); R2_DECL(escape_last_turn);
 R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
+R2_DECL(path_step);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
 R2_DECL(p1_dispatch);
@@ -2269,6 +2309,10 @@ typedef struct {
   unsigned continuation[3];
   BYTE applied[12];
 } GameplayHook;
+static bool path_step_active;
+static GameplayHook path_step_hook = {
+  0xe6e0f,5,1,"\xe8\xcc\xb2\xf2\xff",R2_VENEER(path_step),(Addr)infantry_path_step,{0xe6e14},{0}
+};
 static GameplayHook repair_hooks[] = {
  {0x85181,5,1,"\xe8\x6a\x60\x06\x00",R2_VENEER(promote),(Addr)repair_promote,{0x85186,0x85548},{0}},
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
@@ -2463,6 +2507,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
@@ -2470,12 +2515,16 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
-  if (repair_mask || spot_hooks_on || vehicle_hooks_on) {
+  if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
     Sleep(15000);
     for (;;) {
       process_cpu_usage(&cpu);
       spot_flush();
+      if (path_step_active) {
+        LONG full=InterlockedExchange(&path_full_steps,0), reduced=InterlockedExchange(&path_reduced_steps,0);
+        if (full || reduced) plog("infantry_path_steps full=%ld reduced=%ld",full,reduced);
+      }
       if (repair_mask && spot_ptr(repair_mod+0xbadbe8)) repair_summary();
       Sleep(30000);
     }
@@ -2583,6 +2632,13 @@ static TopoDecision topo_decide(const TopoInput *in) {
   }
   d.eff_tiers = tiers;
 
+  /* A process affinity mask is inherited by the game. Leave all available
+     cores to the scheduler on hybrids unless the user explicitly requests
+     the preferred-core mask. */
+  if (eff_ok && in->mode == TOPO_AUTO) {
+    d.reason = "hybrid_scheduler";
+    return d;
+  }
   if (l3_ok && eff_ok) { d.mask = in->l3[best_i].mask & eff_mask; d.mode = "l3+eff"; }
   else if (l3_ok) { d.mask = in->l3[best_i].mask; d.mode = "l3"; }
   else if (eff_ok) { d.mask = eff_mask; d.mode = "eff"; }
@@ -2860,6 +2916,12 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   if (!patch_commit(m)) return false;
   plog("patch summary: ok=%d fail=0 skipped=0", g_npatch);
   configure_motion_log_sampling(m, image_size);
+  if (GetPrivateProfileIntW(L"performance",L"spread_infantry_path_work",1,g_tweakpath)==1) {
+    if (spot_bytes((Addr)m+0xe6e07,"\xba\x00\x08\x00\x00\x48\x8b\x0f",8) &&
+        spot_bytes((Addr)m+0xe6e80,"\x48\x2b\x87\x70\x15\x00\x00\x48\x3d\x2c\x01\x00\x00",13))
+      path_step_active=gameplay_install((Addr)m,1,&path_step_hook,1,"infantry_path_budget");
+    if (!path_step_active) plog("infantry_path_budget unavailable");
+  }
   spot_install(m);
   vehicle_install(m);
   if (repair_unstuck &&
@@ -3086,7 +3148,7 @@ static void init_mod(void) {
     OutputDebugStringW(L"BF1BOT: proxy path unavailable; System32 passthrough");
     return;
   }
-  plog("=== dinput8 proxy attach (v3.4.2) ===");
+  plog("=== dinput8 proxy attach revision=%s ===",PATCH_STRING(BF1BOT_PATCH_REV));
 
   HMODULE pinned = NULL;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

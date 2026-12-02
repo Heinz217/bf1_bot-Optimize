@@ -166,9 +166,10 @@ ELITE_PARAMETERS = {
 }
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
-        "自动优先大缓存或性能核，并保留现有亲和度限制。强制优选在现有限制内筛选。"
+        "自动让 Windows 在大小核上调度，双缓存区大小不同时优先大缓存。强制优选在现有限制内选择性能核或大缓存。"
         "全部核心在单处理器组申请全部逻辑 CPU。关闭时沿用进程现有设置。",
         choices=("auto", "force", "all", "off")),
+    "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片。"),
 }
 INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
 
@@ -932,11 +933,11 @@ def update_tweaks(text, config):
     rules = {key: (key, str(int(value)) if isinstance(value, bool) else str(value)) for key, value in config["rules"].items()
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
     text = _update_ini_section(text, {}, "rules", rules)
-    key = "prefer_vcache_or_pcores"
-    mode = config["performance"][key]
-    if mode != "auto" or any(section == "performance" and match and match[2].lower() == key
-                             for section, match, _ in _ini_lines(text)):
-        text = _update_ini_section(text, {}, "performance", {key: (key, mode)})
+    existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "performance" and match}
+    performance = {key: (key, str(int(value)) if isinstance(value, bool) else value)
+                   for key, value in config["performance"].items()
+                   if key in existing or value != PERFORMANCE_PARAMETERS[key]["default"]}
+    text = _update_ini_section(text, {}, "performance", performance)
     elite = config["elite_kits"]
     return _update_ini_section(text, {}, "elite_kits", {
         key: (key, str(int(value)) if isinstance(value, bool) else str(value))
@@ -975,7 +976,13 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
-            if section == "performance" and match and not performance and match[2].lower() == "prefer_vcache_or_pcores":
+            if section == "performance" and match and match[2].lower() not in performance:
+                key = match[2].lower()
+                if key == "spread_infantry_path_work":
+                    performance[key] = _win32_uint(match[3], 1) == 1
+                    continue
+                if key != "prefer_vcache_or_pcores":
+                    continue
                 value = _unquote(match[3]).strip().lower()
                 # The native reader accepts legacy boolean forms of off.
                 if value in ("force", "all"):
