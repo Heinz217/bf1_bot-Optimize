@@ -57,6 +57,12 @@ const MODULE_META = {
 
 const PARAM_LABELS = {
   random_bot_names: "随机人机名",
+  ban_assault: "禁用 AI 突击兵",
+  ban_medic: "禁用 AI 医疗兵",
+  ban_support: "禁用 AI 支援兵",
+  ban_scout: "禁用 AI 侦察兵",
+  banned_weapons: "禁用 AI 武器",
+  soldier_damage_percent: "士兵承伤倍率（%）",
   prefer_ammo_crate: "支援兵优先携带并自动投放弹药箱",
   max_distance_m: "距离上限",
   contact_mode: "接触时长模式",
@@ -391,6 +397,11 @@ function renderNavBadges() {
 /* ---------- Rendering: Weapon Capability Matrix ---------- */
 function renderWeaponMatrix() {
   if (!app.config) return;
+  const infantry = document.getElementById("infantryLoadout");
+  infantry.replaceChildren();
+  for (const key of ["ban_assault", "ban_medic", "ban_support", "ban_scout", "banned_weapons"]) {
+    infantry.appendChild(createParamControl(app.config.rules, key, app.schema.rules[key], false));
+  }
   const m = app.config.modules;
   const spot = app.config.spot;
   const modSw = app.config.mod_config.bots_switches;
@@ -575,6 +586,26 @@ function renderModuleCard(modId) {
 function createParamControl(targetObj, key, spec, disabled) {
   const row = document.createElement("div");
   const label = PARAM_LABELS[key] || key;
+
+  if (spec.type === "weapon_ids") {
+    row.className = "param-row";
+    const caption = document.createElement("label");
+    caption.className = "param-label";
+    caption.textContent = label;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.id = "rule-" + key;
+    caption.htmlFor = input.id;
+    input.value = targetObj[key];
+    input.disabled = disabled;
+    input.placeholder = "RemingtonM10, ColtM1911";
+    input.addEventListener("input", () => { targetObj[key] = input.value; schedulePreview(); });
+    const help = document.createElement("div");
+    help.className = "param-desc";
+    help.textContent = spec.description;
+    row.append(caption, input, help);
+    return row;
+  }
 
   if (spec.type === "bool") {
     row.className = "param-row param-inline";
@@ -786,6 +817,7 @@ function renderSpotAndModTab() {
   const rulesList = document.createElement("div");
   rulesList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.rules)) {
+    if (key.startsWith("ban_") || key === "banned_weapons") continue;
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);

@@ -189,6 +189,10 @@
 
           <!-- Weapon Matrix Overview -->
           <div class="weapon-matrix" id="weaponMatrix"></div>
+          <div class="card">
+            <div class="card-head"><h3>AI 步兵与枪械禁用</h3></div>
+            <div class="param-list" id="infantryLoadout"></div>
+          </div>
 
           <!-- Weapon Module Cards -->
           <div class="card-grid" id="weaponsModuleGrid"></div>
@@ -198,7 +202,7 @@
             <div class="section-title-row">
               <div>
                 <h2>单兵枪械与投掷物扩展槽位</h2>
-                <p>架构支持自动发现 <code>patches/extensions/*.json</code> 扩展包；当前未逆向项以预留槽位展示。</p>
+                <p>从 <code>patches/extensions/</code> 读取附加规则包。</p>
               </div>
             </div>
             <div class="ext-grid" id="weaponExtensionsGrid"></div>

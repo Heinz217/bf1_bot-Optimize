@@ -99,6 +99,20 @@ begin aa_pause
     jmp [rip+r2_aa_pause_slots+24]
 slots aa_pause,4
 
+/* Only the stock soldier/health-vtable branch reaches this site. The input
+   selector uses its original aligned local; the stock call and HP reads stay. */
+begin soldier_damage
+    save
+    mov rcx,r12
+    lea rdx,[rsp+0x250]  /* entry RSP+0x190 after save's 0xc0 bytes */
+    call [rip+r2_soldier_damage_slots]
+    mov [rsp+0xa0],rax   /* restored as the native third argument R8 */
+    restore
+    mov rax,[rip+r2_soldier_damage_slots+8]
+    mov rax,[rax]
+    jmp [rip+r2_soldier_damage_slots+16]
+slots soldier_damage,3
+
 begin supply_begin
     save
     mov rcx,r14
@@ -353,6 +367,38 @@ begin crate_filter
     jz 2b
 1:  jmp [rip+r2_crate_filter_slots+8]
 slots crate_filter,3
+
+/* Stock ordinary infantry primary/secondary candidates, on both native
+   passes. A veto branches to the same next-candidate path as a stock veto. */
+begin weapon_filter
+    cmp r12d,2
+    je 1f
+    ja 2f
+    cmp dword ptr [rsp+0x7c],3
+    ja 2f
+    save
+    lea rcx,[rbp+0x540]
+    call [rip+r2_weapon_filter_slots]
+    test al,al
+    jnz 3f
+    restore
+2:  jmp [rip+r2_weapon_filter_slots+16]
+3:  restore
+    jmp [rip+r2_weapon_filter_slots+24]
+1:  jmp [rip+r2_weapon_filter_slots+8]
+slots weapon_filter,4
+
+begin weapon_verify
+    save
+    mov rcx,rsi
+    mov rdx,rbx
+    mov r8d,[rsp+0xc0+0x40]
+    mov r9d,[rsp+0xc0+0x7c]
+    call [rip+r2_weapon_verify_slots]
+    mov r14b,al
+    restore
+    jmp [rip+r2_weapon_verify_slots+8]
+slots weapon_verify,2
 
 begin p1_call
     call [rip+r2_p1_call_slots]

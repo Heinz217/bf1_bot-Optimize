@@ -2084,6 +2084,33 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 }
 
 #include "player_priority.inc"
+#include "loadout_rules.inc"
+
+static float soldier_damage_scale = 1.0f;
+static bool soldier_damage_active;
+
+static unsigned soldier_damage_percent(const WCHAR *ini) {
+  WCHAR value[32], *end;
+  DWORD n=GetPrivateProfileStringW(L"rules",L"soldier_damage_percent",L"",value,32,ini);
+  if (!n || n==31) return 100;
+  long percent=wcstol(value,&end,10);
+  if (end==value || percent<50 || percent>200) return 100;
+  while (*end==L' ' || *end==L'\t') ++end;
+  return (!*end || *end==L';' || *end==L'#') ? (unsigned)percent : 100;
+}
+
+/* The native damage wrapper owns an aligned 0xd0-byte stack record. It may
+   already contain the engine-facing flags and attribution for this hit. */
+static const BYTE *scale_soldier_hit(const BYTE *hit, BYTE *local) {
+  if (hit!=local && (!hit || !read_exact(hit,local,0xc6))) return hit;
+  float amount;
+  memcpy(&amount,local+0x88,sizeof(amount));
+  if (!(amount>0) || !isfinite(amount)) return hit;
+  float scaled=amount*soldier_damage_scale;
+  if (!isfinite(scaled) || scaled==amount) return hit;
+  memcpy(local+0x88,&scaled,sizeof(scaled));
+  return local;
+}
 
 static unsigned name_offset, name_step;
 static bool names_active, crate_active;
@@ -2116,6 +2143,8 @@ R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
 R2_DECL(p1_dispatch);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
+R2_DECL(weapon_filter); R2_DECL(weapon_verify);
+R2_DECL(soldier_damage);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
@@ -2193,6 +2222,16 @@ static GameplayHook crate_hooks[] = {
  {0xf6bd3,7,1,"\x45\x85\xf6\x75\x08\x84\xc0",R2_VENEER(crate_filter),(Addr)is_ammo_crate,{0xf6be0,0xf6d64},{0}}
 };
 #define CRATE_NHOOK (sizeof(crate_hooks)/sizeof(*crate_hooks))
+static GameplayHook soldier_damage_hook = {
+  0x6aa47,10,1,"\x48\x8b\x05\x32\x5c\x83\x00\x4d\x8b\xc4",R2_VENEER(soldier_damage),(Addr)scale_soldier_hit,
+  {0x8a0680,0x6aa51},{0}
+};
+static GameplayHook loadout_hooks[] = {
+ {0xf64d4,5,3,"\xe8\x37\x62\xf8\xff",R2_VENEER(p1_call),(Addr)bot_infantry_class,{0xf64d9},{0}},
+ {0xf6ac8,10,2,"\x41\x83\xfc\x02\x0f\x85\x95\x00\x00\x00",R2_VENEER(weapon_filter),(Addr)weapon_is_banned,{0xf6ad2,0xf6b67,0xf6d64},{0}},
+ {0xf7162,5,2,"\x41\xb6\x01\xeb\x03",R2_VENEER(weapon_verify),(Addr)verify_infantry_weapons,{0xf716a},{0}}
+};
+#define LOADOUT_NHOOK (sizeof(loadout_hooks)/sizeof(*loadout_hooks))
 
 static GameplayHook name_hook = {
   0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}
@@ -2307,6 +2346,8 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
+  if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
+  if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask || spot_hooks_on || vehicle_hooks_on) {
@@ -2665,6 +2706,13 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
+  unsigned loadout=loadout_rules_config();
+  unsigned damage_percent=soldier_damage_percent(g_tweakpath);
+  if (damage_percent!=100) {
+    soldier_damage_scale=(float)damage_percent/100.0f;
+    soldier_damage_active=gameplay_install((Addr)m,1,&soldier_damage_hook,1,"soldier_damage");
+  }
+  if (loadout && gameplay_install((Addr)m,loadout,loadout_hooks,LOADOUT_NHOOK,"bot_loadout")) loadout_mask=loadout;
   if (GetPrivateProfileIntW(L"rules",L"prefer_ammo_crate",0,g_tweakpath)==1) {
     crate_active = gameplay_install((Addr)m,1,crate_hooks,CRATE_NHOOK,"ammo_crate");
     if (!crate_active) plog("ammo_crate disabled: EXPECT or relay failed");

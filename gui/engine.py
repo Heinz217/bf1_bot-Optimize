@@ -151,7 +151,12 @@ PARAMETERS = {
 RULE_PARAMETERS = {
     "prefer_ammo_crate": boolean(False, "支援兵在可用装备中优先选弹药箱，并沿用原生缺弹检测及投放冷却。"),
     "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
+    **{f"ban_{key}": boolean(False, f"普通 AI 步兵重新部署时禁用{label}，至少保留一个兵种。")
+       for key, label in (("assault", "突击兵"), ("medic", "医疗兵"), ("support", "支援兵"), ("scout", "侦察兵"))},
+    "banned_weapons": field("weapon_ids", "", "输入主、副武器的型号目录名或变体资源名，用英文逗号分隔。例如 RemingtonM10, ColtM1911。最多 16 项。"),
+    "soldier_damage_percent": integer(100, 50, 200, "玩家和 AI 士兵受到的正伤害，100% 为原版，200% 为双倍。原生防护和友伤规则继续生效。"),
 }
+INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
 
 SPOT_PARAMETERS = {
     "enable_auto_spot": boolean(True, "启用主动标记。文件缺少此键时代理默认关闭。"),
@@ -167,9 +172,9 @@ SPOT_PARAMETERS = {
 }
 RESERVED_EXTENSIONS = (
     dict(id="primary_weapon_rules", title="主武器禁用规则", status="reserved",
-         description="需要对闭源模组的主武器筛选和装备路径进行逆向验证。"),
+         description="可安装额外的主武器规则包。"),
     dict(id="secondary_weapon_rules", title="副武器禁用规则", status="reserved",
-         description="需要对闭源模组的副武器筛选和装备路径进行逆向验证。"),
+         description="可安装额外的副武器规则包。"),
     dict(id="special_throwable_rules", title="特殊投掷物细化规则", status="reserved",
          description="需要对闭源模组的投掷物分类及各分支进行逆向验证。"),
 )
@@ -476,6 +481,13 @@ def _object(value, allowed, path):
 
 def _check_field(value, spec, path):
     kind = spec["type"]
+    if kind == "weapon_ids":
+        if value == "":
+            return ""
+        ids = [s.strip(" \t") for s in value.split(",")] if isinstance(value, str) else []
+        if not 1 <= len(ids) <= 16 or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,63}", s) for s in ids):
+            raise ConfigError("禁用武器须填写 1–16 个以英文逗号分隔的资源标识，每项限 63 个字母、数字、连字符或下划线。")
+        return ",".join(ids)
     valid = {
         "bool": lambda: type(value) is bool,
         "int": lambda: type(value) is int and spec["min"] <= value <= spec["max"],
@@ -542,8 +554,11 @@ def normalize_config(config, extensions=None):
             if missing:
                 raise ConfigError(f"weapon_extensions.{key} requires {', '.join(missing)}")
             chosen[key] = True
+    rules = _normalize_fields(config.get("rules", {}), RULE_PARAMETERS, "rules")
+    if all(rules[key] for key in INFANTRY_BANS):
+        raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
-                rules=_normalize_fields(config.get("rules", {}), RULE_PARAMETERS, "rules"),
+                rules=rules,
                 mod_config=_normalize_mod(config.get("mod_config", {})), weapon_extensions=chosen)
 
 
@@ -886,7 +901,7 @@ def update_tweaks(text, config):
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
     text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
-    rules = {key: (key, str(int(value))) for key, value in config["rules"].items()
+    rules = {key: (key, str(int(value)) if isinstance(value, bool) else str(value)) for key, value in config["rules"].items()
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
     return _update_ini_section(text, {}, "rules", rules)
 
@@ -922,7 +937,15 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
                 if key not in seen_rules:
-                    rules[key] = _win32_int(_unquote(match[3]))
+                    value = _unquote(match[3])
+                    spec = RULE_PARAMETERS[key]
+                    if spec["type"] == "bool":
+                        rules[key] = _win32_int(value)
+                    elif spec["type"] == "int":
+                        number = int(value) if INTEGER_TEXT.fullmatch(value) and len(value) <= 10 else spec["default"]
+                        rules[key] = number if spec["min"] <= number <= spec["max"] else spec["default"]
+                    else:
+                        rules[key] = value
                     seen_rules.add(key)
             if section != "mortar" or not match:
                 continue

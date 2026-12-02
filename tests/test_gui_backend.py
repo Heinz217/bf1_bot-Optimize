@@ -71,6 +71,16 @@ ms=61000 thread=1 sparta_level_unload_cleanup
 
 
 class CompilerTests(unittest.TestCase):
+    def test_infantry_restrictions_round_trip(self):
+        rules = {"ban_scout": True, "banned_weapons": "RemingtonM10, U_M1911", "soldier_damage_percent": 200}
+        built = self.round_trip({"rules": rules})
+        self.assertIn("ban_scout=1", built["files"][engine.TWEAK_FILE])
+        self.assertIn("banned_weapons=RemingtonM10,U_M1911", built["files"][engine.TWEAK_FILE])
+        self.assertIn("soldier_damage_percent=200", built["files"][engine.TWEAK_FILE])
+        for invalid in ({key: True for key in engine.INFANTRY_BANS},
+                        {"banned_weapons": "a/b"}, {"banned_weapons": "a,"}):
+            self.assertFalse(engine.preview_config({"rules": invalid})["valid"])
+
     def round_trip(self, config):
         result = engine.preview_config(config)
         self.assertTrue(result["valid"], result["errors"])

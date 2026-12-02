@@ -625,6 +625,68 @@ static void test_motor_boarding(void) {
   puts("PASS native boarding gate, readback, on-foot cleanup, mounted promotion and ground driver dispatch");
 }
 
+static int planned_class;
+static unsigned test_plan(Addr player,unsigned index,Addr kits,unsigned preferred) {
+  assert(player==(Addr)ally && index==4 && kits && preferred==2);
+  return (unsigned)planned_class;
+}
+
+static void test_infantry_loadout(void) {
+  BYTE kit_data[0x30]={0};
+  Addr table[]={UINT64_C(4)<<32,0x111,0x222,0x333,0x444};
+  FIELD(Addr,kit_data,0x28)=(Addr)(table+1);
+  assert(gameplay_install(p1_mod,3,loadout_hooks,LOADOUT_NHOOK,"frame-loadout"));
+  STUB(p1_mod,0x7c710,test_plan);
+  STUB(p1_mod,0xf64dd,frame_yes); /* Native f64d9 stores the selected class. */
+  banned_classes=5;
+  for (planned_class=0;planned_class<=7;planned_class++) {
+    reset_frame();
+    frame_gpr[CX]=(Addr)ally; frame_gpr[DX]=4; frame_gpr[R8]=(Addr)kit_data; frame_gpr[R9]=2;
+    assert(run(0xf64d4));
+    unsigned expected=(planned_class==0 || planned_class==2) ? 3 : (unsigned)planned_class;
+    assert((unsigned)frame_gpr[AX]==expected);
+  }
+  planned_class=2; table[4]=0; table[2]=0;
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==UINT32_MAX);
+  assert(!parse_weapon_ids(L"valid,") && !weapon_count);
+  assert(!parse_weapon_ids(L"bad/path") && !weapon_count);
+  assert(parse_weapon_ids(L"RemingtonM10, U_M1911") && weapon_count==2);
+  assert(weapon_is_banned("Gameplay/Weapons/SideArms/ColtM1911/U_M1911"));
+  assert(!weapon_is_banned("Gameplay/Weapons/Shotguns/RemingtonM100/U_Other"));
+
+  /* Enter the native candidate branch with its spawn-frame class slot set. */
+  unsigned entry=0x206000;
+  memcpy((void *)(p1_mod+entry),"\x44\x89\x54\x24\x7c",5); /* mov [rsp+7c],r10d */
+  STUB(p1_mod,entry+5,p1_mod+0xf6ac8);
+  STUB(p1_mod,0xf6d64,frame_no);
+  STUB(p1_mod,0xf6b67,frame_yes);
+  STUB(p1_mod,0xf6ad2,frame_yes);
+  for (unsigned slot=0;slot<=5;slot++) for (unsigned kit=0;kit<=6;kit++) {
+    reset_frame();
+    strcpy((char *)(bp+0x540),"XPack/Weapons/Shotguns/RemingtonM10/U_RemingtonM10_Slug");
+    frame_gpr[R12]=slot; frame_gpr[R10]=kit;
+    assert(run(entry)==(slot>=2 || kit>=4));
+  }
+  /* A stock default may survive when both candidate passes find no weapon. */
+  BYTE rows[2*0x60]={0}, primary[0x18]={0}, secondary[0x18]={0};
+  FIELD(Addr,rows,8)=(Addr)primary;
+  FIELD(Addr,rows,0x68)=(Addr)secondary;
+  FIELD(Addr,primary,0x10)=(Addr)"Gameplay/Weapons/SMG/MP18/U_MP18";
+  FIELD(Addr,secondary,0x10)=(Addr)"Gameplay/Weapons/SideArms/ColtM1911/U_M1911";
+  table[2]=0x222; table[4]=0x444;
+  banned_classes=5; planned_class=1;
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==1);
+  assert(!verify_infantry_weapons((Addr)rows,(Addr)(rows+sizeof(rows)),4,1));
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==3);
+  assert(!verify_infantry_weapons((Addr)rows,(Addr)(rows+sizeof(rows)),4,3));
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==UINT32_MAX);
+  FIELD(uint64_t,p1_mod,MOD_TICK)+=150;
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==1);
+  FIELD(Addr,secondary,0x10)=(Addr)"Gameplay/Weapons/SideArms/LugerP08/U_LugerP08";
+  assert(verify_infantry_weapons((Addr)rows,(Addr)(rows+sizeof(rows)),4,1));
+  puts("PASS native infantry class planning and both weapon slots; vehicle kits and gadgets keep their stock selection");
+}
+
 int main(int argc,char **argv) {
   if (argc!=2) { fprintf(stderr,"Usage: %s unpacked-rva-image.bin\n",argv[0]); return 2; }
   p1_mod=(Addr)VirtualAlloc(NULL,0x7200000,MEM_RESERVE,PAGE_NOACCESS);
@@ -661,5 +723,6 @@ int main(int argc,char **argv) {
   test_team_dispatch();
   test_team_response();
   test_motor_boarding();
+  test_infantry_loadout();
   return 0;
 }
