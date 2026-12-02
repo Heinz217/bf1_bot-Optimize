@@ -81,26 +81,28 @@ int main(void) {
   expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
   rec[0xea2]=0;
 
-  /* (3) deliberate parking: zero throttle AND zero steer never accumulates */
-  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
+  /* Neither stale coordinates at speed nor steering alone may trigger. */
   wall=20000;
-  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,0),0,0); }
+  *(float *)(rec+0xc3c)=2.5f;
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,1,.2f),1,.2f); }
+  *(float *)(rec+0xc3c)=0;
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,.2f),0,.2f); }
   assert(repair_counts[R2_UNSTUCK]==0);
-
-  /* (1) short throttle jitter must not reset the 1200 ms net-displacement window */
-  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
-  *(float *)(rec+0xc3c)=0.0f;
-  wall=30000;
   expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=700;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=100;  expect_pair(repair_drive(rec,1,0.02f,0),0.02f,0);      /* jitter only decays the bucket */
-  wall+=450;  expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);   /* 1250 ms -> trigger */
+  wall+=700; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=100; expect_pair(repair_drive(rec,1,0.02f,0),0.02f,0);
+  wall+=450; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=1200; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);
   assert(repair_counts[R2_UNSTUCK]==1);
   wall+=1000; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);   /* reverse, full lock */
   wall+=1801; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);     /* forward, straighten */
-  wall+=801;  expect_pair(repair_drive(rec,1,1,.2f),0,0);            /* native re-path */
+  *(uint64_t *)(rec+0xc68)=12345;
+  rec[0xd88]=42;
+  wall+=801;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
   assert(repair_counts[R2_SHORT]==1);
-  assert(!*(int *)(rec+0xc54) && discarded==1);
+  assert(*(int *)(rec+0xc54)==10 && *(uint64_t *)(rec+0xc68)==12345 && rec[0xd88]==42 && !discarded);
+  for (int i=0;i<16;++i) { wall+=499; expect_pair(repair_drive(rec,1,1,.2f),1,.2f); }
+  assert(repair_counts[R2_UNSTUCK]==1);
 
   /* (2) 0.7 m/s wall scrape with < 1.5 m net movement still triggers */
   memset(vehicle_recovery,0,sizeof(vehicle_recovery));
@@ -126,8 +128,8 @@ int main(void) {
     expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
     wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,turn[k]);
     wall+=2800; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);
-    wall+=800;  expect_pair(repair_drive(rec,1,1,.2f),0,0);
-    *(int *)(rec+0xc54)=12;
+    wall+=800;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+    wall+=8000;
   }
   assert(repair_counts[R2_UNSTUCK]==6);
   /* 5th stall: the per-cycle cap is reached -> plain driving, no reverse */
@@ -136,7 +138,9 @@ int main(void) {
   assert(repair_counts[R2_UNSTUCK]==6);
 
   assert(sample_count==6 && repair_counts[R2_SHORT]==5);
-  assert(!strcmp(recovery_samples[1].reason,"early_ok") && recovery_samples[1].dist2==9);
+  RecoverySample *sample=&recovery_samples[1];
+  assert(!strcmp(sample->reason,"early_ok") && sample->dist2==9);
+  assert(sample->bot==1 && sample->p0.x==0 && sample->p1.x==3);
   vehicle_recovery[1].phase=1;
   *(Addr *)rec=0;
   expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
@@ -165,6 +169,6 @@ int main(void) {
   wall+=4000;
   repair_repush(1,1,&pos,2);
   assert(reroute==1); // no repeated clears during cooldown
-  puts("PASS: seat grace/confirmation, foot search, parked combat, jitter leaky bucket, 1200ms window,");
-  puts("      full-lock reverse + straightening pull, mirrored turn flip and 4-attempt cap, Ops spawn, corridor repush");
+  puts("PASS: seat grace/confirmation, foot search, parked combat, high-speed and no-throttle gates, sustained low speed,");
+  puts("      route preservation, 8s cooldown, mirrored turn flip and 4-attempt cap, Ops spawn, corridor repush");
 }

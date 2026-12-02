@@ -1260,6 +1260,8 @@ typedef struct {
   const char *reason;
   ULONGLONG ms;
   float dist2, spd0, spd1;
+  SpotVec p0, p1;
+  unsigned bot;
   LONG ready;
 } RecoverySample;
 static RecoverySample recovery_samples[6];
@@ -1269,8 +1271,9 @@ static void repair_summary(void) {
   static unsigned printed;
   while (printed<6 && __atomic_load_n(&recovery_samples[printed].ready,__ATOMIC_ACQUIRE)) {
     RecoverySample *d=&recovery_samples[printed++];
-    plog("veh_unstuck_dbg reason=%s ms=%llu dist=%.3f spd0=%.3f spd1=%.3f",
-         d->reason,d->ms,sqrtf(d->dist2),d->spd0,d->spd1);
+    plog("veh_unstuck_dbg reason=%s ms=%llu dist=%.3f spd0=%.3f spd1=%.3f bot=%u p0=(%.1f,%.1f) p1=(%.1f,%.1f)",
+         d->reason,d->ms,sqrtf(d->dist2),d->spd0,d->spd1,d->bot,
+         d->p0.x,d->p0.z,d->p1.x,d->p1.z);
   }
   LONG count[R2_NSTATS];
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
@@ -1396,8 +1399,8 @@ static void repair_takeover_count_calc(unsigned confirmed, unsigned vehicle_clas
 
 typedef struct {
   Addr world,key;
-  SpotVec obstruction, move_from;
-  ULONGLONG until, last, move_at, tick_at;
+  SpotVec obstruction, move_from, last_pos;
+  ULONGLONG until, last, move_at, tick_at, cooldown_until;
   unsigned attempt;
   unsigned long long stall_ms;
   unsigned char phase;      /* 0 idle, 1 reversing, 2 straightening pull */
@@ -1412,7 +1415,7 @@ static uint64_t drive_pair(float throttle, float steer) {
   return data;
 }
 
-static void recovery_end(VehicleRecovery *s, ULONGLONG now, bool interrupted) {
+static void recovery_end(VehicleRecovery *s, unsigned bot, ULONGLONG now, bool interrupted) {
   bool ok=s->dist2>=9.0f;
   repair_metric(ok ? R2_UNSTUCK_OK : interrupted ? R2_ABORT : R2_SHORT);
   if (__atomic_load_n(&sample_count,__ATOMIC_RELAXED)<6) {
@@ -1421,10 +1424,12 @@ static void recovery_end(VehicleRecovery *s, ULONGLONG now, bool interrupted) {
       RecoverySample *d=&recovery_samples[i];
       d->reason=ok ? (interrupted ? "early_ok" : "ok") : interrupted ? "abort" : "short";
       d->ms=now-s->last; d->dist2=s->dist2; d->spd0=s->spd0; d->spd1=s->spd1;
+      d->bot=bot; d->p0=s->obstruction; d->p1=s->last_pos;
       __atomic_store_n(&d->ready,1,__ATOMIC_RELEASE);
     }
   }
   s->until=0; s->phase=0;
+  s->cooldown_until=now+8000;
 }
 
 static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float steer) {
@@ -1433,7 +1438,7 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   ULONGLONG now=GetTickCount64();
   VehicleRecovery *s=vehicle_recovery+bot;
   if (s->world!=world || s->key!=vehicle) {
-    if (s->phase) recovery_end(s,now,true);
+    if (s->phase) recovery_end(s,bot,now,true);
     *s=(VehicleRecovery){.world=world,.key=vehicle};
   }
   if (!world || !vehicle) return drive_pair(throttle,steer);
@@ -1444,14 +1449,15 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   int routes;
   memcpy(&routes,r+0xc54,sizeof(routes));
   if (s->phase && isfinite(pos.x) && isfinite(pos.z)) {
+    s->last_pos=pos;
     s->dist2=distance_xz2(pos,s->obstruction);
     s->spd1=speed;
   }
   /* Native combat, arrival, crew delivery and no route are not wall stalls. */
   if (r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0) {
-    if (s->phase) recovery_end(s,now,true);
+    if (s->phase) recovery_end(s,bot,now,true);
     s->attempt=0; s->stall_ms=0;
-    s->move_from=pos; s->move_at=now; s->tick_at=now;
+    s->move_at=0; s->tick_at=0;
     return drive_pair(throttle,steer);
   }
   if (!isfinite(pos.x) || !isfinite(pos.z)) return drive_pair(throttle,steer);
@@ -1465,32 +1471,19 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
       s->until=now+unstuck_forward_ms;
       return drive_pair(0.55f,0.0f);
     }
-    recovery_end(s,now,false); s->stall_ms=0;
-    s->move_from=pos; s->move_at=now; s->tick_at=now;
-    uint64_t retry=spot_ptr(repair_mod+MOD_TICK)+1, zero=0;
-    ((void (*)(unsigned))(repair_mod+0x110a80))(bot);
-    memcpy(r+0xc54,&zero,8);
-    memcpy(r+0xc68,&retry,8);
-    r[0xd88]=0;
-    return drive_pair(0,0);
+    recovery_end(s,bot,now,false);
   }
 
+  /* Leave the route in native hands; only continuous low-speed drive time counts. */
+  if (now<s->cooldown_until || !(fabsf(throttle)>0.15f && speed<unstuck_speed_max)) {
+    s->stall_ms=0;
+    s->move_at=0; s->tick_at=0;
+    return drive_pair(throttle,steer);
+  }
   ULONGLONG dt = s->tick_at ? now-s->tick_at : 16;
   if (dt > 250) dt = 250;
   s->tick_at = now;
-  bool parked = fabsf(throttle)<=0.01f && fabsf(steer)<=0.01f;
-  bool intent = fabsf(throttle)>=0.1f;
-  bool slow = !(speed >= unstuck_speed_max);
-  if (parked) {
-    /* Gunner, reload or waiting with no drive request is never a stall. */
-    s->stall_ms=0;
-    s->move_from=pos;
-    s->move_at=now;
-    return drive_pair(throttle,steer);
-  }
-  /* Leaky bucket: accumulate while trying but not making speed, decay on brief jitter. */
-  if (intent && slow) s->stall_ms += dt;
-  else if (s->stall_ms) s->stall_ms = s->stall_ms>dt/2 ? s->stall_ms-dt/2 : 0;
+  s->stall_ms += dt;
   if (!s->move_at) { s->move_from=pos; s->move_at=now; }
   float moved2 = distance_xz2(pos,s->move_from);
   bool real_move = moved2 >= unstuck_min_move_m*unstuck_min_move_m;
@@ -1503,7 +1496,7 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   if (s->attempt>=unstuck_max_attempts) return drive_pair(throttle,steer);
   /* Flip the steering sign on every retry at the same spot. */
   s->turn = s->attempt ? -s->turn : (steer>=0 ? -1.0f : 1.0f);
-  s->obstruction=pos;
+  s->obstruction=s->last_pos=pos;
   s->spd0=s->spd1=speed; s->dist2=0;
   s->last=now;
   s->phase=1;
@@ -1826,7 +1819,7 @@ static unsigned topo_popcount(ULONGLONG v) {
 static TopoDecision topo_decide(const TopoInput *in) {
   TopoDecision d;
   memset(&d, 0, sizeof(d));
-  d.mode = "off";
+  d.mode = "none";
   d.reason = "";
   if (in->group_count > 1) { d.reason = "multigroup"; return d; }
   if (!in->sys_mask) { d.reason = "no_mask"; return d; }
@@ -1989,7 +1982,7 @@ static void apply_topology(void) {
     d.reason = "ini";
   } else if (!topo_collect(&in)) {
     memset(&d, 0, sizeof(d));
-    d.mode = "off";
+    d.mode = "none";
     d.reason = "query";
   } else {
     in.force = mode==TOPO_FORCE;
@@ -2005,8 +1998,8 @@ static void apply_topology(void) {
   if (!applied && d.reason && d.reason[0]) snprintf(extra, sizeof(extra), " reason=%s", d.reason);
   char masks[80]="";
   if (in.sys_mask) snprintf(masks,sizeof(masks)," proc_mask=0x%llX sys_mask=0x%llX",in.proc_mask,in.sys_mask);
-  plog("perf_topology mode=%s l3=%uMB/%uMB eff_tiers=%u pick=0x%llX phys=%u lps=%u applied=%d%s%s",
-       d.mode ? d.mode : "off", d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
+  plog("perf_topology requested=%s mode=%s l3=%uMB/%uMB eff_tiers=%u pick=0x%llX phys=%u lps=%u applied=%d%s%s",
+       mode==TOPO_FORCE ? "force" : mode==TOPO_AUTO ? "auto" : "off", d.mode, d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
        (unsigned long long)d.mask, d.phys, d.lps, applied, extra, masks);
 }
 
