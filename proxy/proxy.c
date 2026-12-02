@@ -1737,8 +1737,9 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
 R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
-R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
+R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
+R2_DECL(p1_dispatch);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
@@ -1817,7 +1818,10 @@ static GameplayHook player_hooks[] = {
  {0x7d107,5,P1_DEPLOY,"\xe8\x44\x3b\xfc\xff",R2_VENEER(p1_plane),(Addr)player_deploy_enabled,{0x7d10c},{0}},
  {0xf0087,5,P1_DEPLOY,"\x41\xff\xd0\x84\xc0",R2_VENEER(p1_reserved),(Addr)player_reserved,{0xf008c},{0}},
  {0x14929a,7,P1_TEAM,"\x44\x3b\xe1\x44\x0f\x47\xe1",R2_VENEER(p1_room),(Addr)player_bot_limit,{0x1492a1},{0}},
- {0x1117a9,8,P1_TEAM,"\x49\x8b\xd5\x44\x8b\xc7\xff\xd0",R2_VENEER(p1_switch),(Addr)player_change_team,{0x1117b1},{0}},
+ {0x8a98c,5,P1_TEAM,"\xe8\x0f\xdb\xfe\xff",R2_VENEER(p1_call),(Addr)player_team_capture,{0x8a991},{0}},
+ {0x8a9cf,6,P1_TEAM,"\x49\x8b\xd6\x49\x8b\xcf",R2_VENEER(p1_dispatch),0,{0x8a9d5,0x8a9db},{0}},
+ {0x7574a,5,P1_TEAM,"\xe8\x91\x00\x05\x00",R2_VENEER(p1_call),(Addr)team_ui_event,{0x7574f},{0}},
+ {0x148cf1,5,P1_TEAM,"\xe8\x1a\x4e\x00\x00",R2_VENEER(p1_call),(Addr)team_disabled_tick,{0x148cf6},{0}},
  {0x8aa20,5,P1_TEAM,"\xe8\x0b\x6c\x08\x00",R2_VENEER(p1_call),(Addr)player_team_button,{0x8aa25},{0}},
  {0x7564b,5,P1_TEAM,"\xe8\x90\x01\x05\x00",R2_VENEER(p1_call),(Addr)player_leave,{0x75650},{0}},
  {0xc0ec4,5,P1_TEAM,"\xe8\x17\x49\x00\x00",R2_VENEER(p1_call),(Addr)player_leave,{0xc0ec9},{0}},

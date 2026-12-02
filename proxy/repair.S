@@ -290,15 +290,22 @@ begin p1_room
     mov edx,ecx
     mov ecx,r12d
     mov r8d,r13d
+    lea r9,[rbp-0x40]      /* native roster census indexed by team */
     call [rip+r2_p1_room_slots]
     mov r12d,eax
     restore
     jmp [rip+r2_p1_room_slots+8]
 slots p1_room,2
 
-begin p1_switch
-    mov rdx,r13
-    mov r8d,edi
-    call [rip+r2_p1_switch_slots]
-    jmp [rip+r2_p1_switch_slots+8]
-slots p1_switch,2
+/* Stock capture returns a boolean. A local admission that will answer later
+   returns 2. Clear both copies to skip this original dispatch and fallback. */
+begin p1_dispatch
+    cmp bl,2
+    je 1f
+    mov rdx,r14
+    mov rcx,r15
+    jmp [rip+r2_p1_dispatch_slots+8]
+1:  xor ebx,ebx
+    mov byte ptr [rsp+0x20],bl
+    jmp [rip+r2_p1_dispatch_slots+16]
+slots p1_dispatch,3

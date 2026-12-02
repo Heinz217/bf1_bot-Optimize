@@ -9,7 +9,7 @@
 #include <math.h>
 
 enum { AX,CX,DX,R8,R9,R10,R11,SI,DI,BP,R12,R13,R14,R15,BX };
-Addr frame_gpr[15], frame_entry;
+Addr frame_gpr[15], frame_entry, frame_roster, frame_manager;
 float frame_xmm[16];
 BYTE frame_branch;
 extern void run_game_frame(void), frame_yes(void), frame_no(void);
@@ -276,6 +276,147 @@ static void test_aa(void) {
   puts("PASS fixed gun native merge and digital/analog output, 6/32, phases, ground, other kinds and disabled");
 }
 
+static Addr test_slots[4];
+static unsigned detach_calls, remove_calls;
+static bool retain_body, retain_slot;
+static void unregister_input(Addr player) { assert(player==(Addr)ally); }
+static void stop_bot(unsigned index) { assert(index==1); }
+static void leave_squad(Addr service,Addr player,unsigned squad,unsigned flags) {
+  assert(service==spot_game+0x3a09840 && player==(Addr)ally && !squad && !flags);
+}
+static BYTE read_byte(Addr at) { return *(BYTE *)at; }
+static void detach_bot(Addr player) {
+  assert(player==(Addr)ally);
+  ++detach_calls;
+  if (!retain_body) {
+    FIELD(Addr,player,0x1d18)=FIELD(Addr,player,0x1d58)=0;
+    FIELD(BYTE,player,0x1d60)=0;
+  }
+}
+static void remove_bot(Addr manager,Addr player) {
+  assert(manager==frame_manager && player==(Addr)ally);
+  assert(FIELD(unsigned,player,0x1c34)==2 && !FIELD(Addr,player,0x1d18));
+  ++remove_calls;
+  if (!retain_slot) test_slots[3]=0;
+}
+static void native_shrink(unsigned tick) {
+  reset_frame();
+  frame_gpr[R8]=tick;
+  frame_gpr[R10]=2;
+  frame_gpr[R12]=1;
+  frame_gpr[R13]=4;
+  frame_gpr[R15]=0;
+  run(0x149453);
+}
+static void test_native_shrink(void) {
+  /* Enter the same stock roster-count gate used after the production limit.
+     Native cleanup must observe detachment AND an empty engine slot before
+     it clears the mod-owned tail, its team, and its per-index AI state. */
+  STUB(p1_mod,0x7f0a0,unregister_input);
+  STUB(p1_mod,0x1166f0,stop_bot);
+  STUB(p1_mod,0x40c50,read_byte);
+  STUB(p1_mod,0x40ed0,read_ptr);
+  STUB(p1_mod,0x149cee,frame_yes);
+  STUB(p1_mod,0x149c48,frame_no);
+  const unsigned offsets[]={0x7a798c0,0x6357310,0x62f1b60};
+  for(unsigned i=0;i<3;i++)
+    assert(VirtualAlloc((void *)((spot_game+offsets[i])&~(Addr)4095),4096,MEM_COMMIT,PAGE_EXECUTE_READWRITE));
+  STUB(spot_game,offsets[0],leave_squad);
+  STUB(spot_game,offsets[1],detach_bot);
+  STUB(spot_game,offsets[2],remove_bot);
+  frame_roster=(Addr)test_slots;
+  frame_manager=0xba55;
+  test_slots[0]=(Addr)human;
+  test_slots[3]=(Addr)ally;
+  FIELD(unsigned,ally,0x1c34)=2;
+  FIELD(unsigned,ally,0x1d08)=3;
+  FIELD(Addr,ally,0x38)=UINT64_C(0x4246314400000002);
+  FIELD(Addr,ally,0x1d18)=FIELD(Addr,ally,0x1d58)=(Addr)body;
+  FIELD(BYTE,ally,0x1d60)=1;
+  FIELD(unsigned,p1_mod,0xbadc18)=2;
+  FIELD(Addr,p1_mod,0xbb1c08)=(Addr)ally;
+  FIELD(unsigned,p1_mod,0xbb23f4)=2;
+  FIELD(Addr,p1_mod,0xebd448)=0x1234;
+  native_shrink(29);
+  assert(!detach_calls && !remove_calls);
+  retain_body=true;
+  native_shrink(30);
+  assert(detach_calls==1 && !remove_calls && FIELD(unsigned,p1_mod,0xbadc18)==2);
+  retain_body=false; retain_slot=true;
+  native_shrink(60);
+  assert(detach_calls==2 && remove_calls==1 && FIELD(Addr,p1_mod,0xbb1c08)==(Addr)ally);
+  assert(FIELD(unsigned,p1_mod,0xbb23f4)==2 && FIELD(Addr,p1_mod,0xebd448)==0x1234);
+  retain_slot=false;
+  native_shrink(90);
+  assert(remove_calls==2 && !test_slots[3] && test_slots[0]==(Addr)human);
+  assert(FIELD(unsigned,p1_mod,0xbadc18)==1 && !FIELD(Addr,p1_mod,0xbb1c08));
+  assert(!FIELD(unsigned,p1_mod,0xbb23f4) && !FIELD(Addr,p1_mod,0xebd448));
+  puts("PASS stock tail removal, detach and engine slot confirmation, AI roster/assignment cleanup");
+}
+
+static unsigned dispatched, fallback;
+static void before_dispatch(Addr dispatcher,Addr message) {
+  assert(dispatcher==0xbb && message==0xcc);
+}
+static void stock_dispatch(Addr dispatcher,Addr message) {
+  assert(dispatcher==0xbb && message==0xcc);
+  ++dispatched;
+}
+static void stock_fallback(void *request) { assert(request); ++fallback; }
+static void test_team_dispatch(void) {
+  assert(gameplay_install(p1_mod,P1_TEAM,player_hooks,P1_NHOOK,"frame-team"));
+  FIELD(Addr,p1_mod,0xe6a1f8)=(Addr)stock_dispatch;
+  STUB(p1_mod,0xea5f0,before_dispatch);
+  STUB(p1_mod,0x111630,stock_fallback);
+  STUB(p1_mod,0x8aa3d,frame_yes);
+  for(unsigned disposition=0;disposition<3;disposition++) {
+    reset_frame();
+    frame_gpr[AX]=disposition;
+    frame_gpr[R15]=0xbb;
+    frame_gpr[R14]=0xcc;
+    frame_gpr[SI]=0;
+    dispatched=fallback=0;
+    assert(run(0x8a991));
+    assert(dispatched==(disposition!=2) && fallback==(disposition==1));
+  }
+  puts("PASS deferred team capture bypasses both native dispatch and fallback, other messages keep stock behavior");
+}
+
+/* The offline mod's reply builder backs the team selection dialog. Capture
+   the payload at the game send boundary, including the actual team readback. */
+static int reply_result;
+static unsigned reply_team, replies, destroyed;
+
+static void init_reply(Addr msg, unsigned realm, unsigned type, unsigned target) {
+  assert(msg && realm==0x802ae469 && type==0xcad89984 && target==0xff);
+}
+static BYTE send_reply(Addr connection, Addr msg) {
+  assert(connection==0x98760 && FIELD(Addr,msg,0)==spot_game+0x2cfae80);
+  reply_result=FIELD(int,msg,0x4c);
+  reply_team=FIELD(unsigned,msg,0x50);
+  ++replies;
+  return 1;
+}
+static void destroy_reply(Addr msg) {
+  assert(FIELD(Addr,msg,0)==spot_game+0x2cfae80);
+  ++destroyed;
+}
+
+static void test_team_response(void) {
+  const unsigned offsets[]={0x66215c0,0x6411220,0x6622110};
+  for(unsigned i=0;i<3;i++)
+    assert(VirtualAlloc((void *)((spot_game+offsets[i])&~(Addr)4095),4096,MEM_COMMIT,PAGE_EXECUTE_READWRITE));
+  STUB(spot_game,offsets[0],init_reply);
+  STUB(spot_game,offsets[1],send_reply);
+  STUB(spot_game,offsets[2],destroy_reply);
+  void (*respond)(Addr,int,unsigned)=(void (*)(Addr,int,unsigned))(p1_mod+0x12b260);
+  respond(0x98760,-1,2);
+  assert(replies==1 && destroyed==1 && reply_result==-1 && reply_team==2);
+  respond(0x98760,4,1);
+  assert(replies==2 && destroyed==2 && reply_result==4 && reply_team==1);
+  puts("PASS stock switch-team response serializer, result and actual team");
+}
+
 int main(int argc,char **argv) {
   if (argc!=2) { fprintf(stderr,"Usage: %s unpacked-rva-image.bin\n",argv[0]); return 2; }
   p1_mod=(Addr)VirtualAlloc(NULL,0x7200000,MEM_RESERVE,PAGE_NOACCESS);
@@ -308,5 +449,8 @@ int main(int argc,char **argv) {
   test_supply();
   test_movement();
   test_aa();
+  test_native_shrink();
+  test_team_dispatch();
+  test_team_response();
   return 0;
 }

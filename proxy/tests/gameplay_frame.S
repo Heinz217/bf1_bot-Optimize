@@ -14,6 +14,10 @@ run_game_frame:
         movaps [rsp+0xc0+i*16],\reg
         .set i,i+1
     .endr
+    mov rax,[rip+frame_roster]
+    mov [rsp+0x38],rax
+    mov rax,[rip+frame_manager]
+    mov [rsp+0x40],rax
     .set i,0
     .irp reg,rax,rcx,rdx,r8,r9,r10,r11,rsi,rdi,rbp,r12,r13,r14,r15,rbx
         mov \reg,[rip+frame_gpr+i*8]
