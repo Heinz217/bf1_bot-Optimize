@@ -48,6 +48,13 @@ r2_\name\()_end:
 /* Only eligible, living allies reach this stock radius/score comparison.
    ECX is scratch after the stock eligibility test. EAX still holds reserve ammo. */
 begin supply_candidate
+    /* Discard out-of-range allies before looking up their identity. The stock
+       MOVSS loaded a scalar radius into XMM1 and its old ECX is dead here. */
+    movd ecx,xmm1
+    addss xmm1,xmm1
+    comiss xmm1,xmm7
+    movd xmm1,ecx
+    jb 2f
     save
     mov rcx,rsi
     mov edx,[rbp-0x5c]

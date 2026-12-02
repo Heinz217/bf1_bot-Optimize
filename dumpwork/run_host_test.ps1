@@ -36,6 +36,8 @@ $checks = [ordered]@{
   "vehicle watchdog 2/2"  = $text.Contains("vehicle_hooks watchdog intact=2 total=2")
   "v35 watchdog"          = $text.Contains("v35_hooks watchdog intact=9 total=9")
   "P1 watchdog"           = $text.Contains("p1_hooks watchdog intact=9 total=9")
+  "player supply 2/2"     = $text.Contains("player_supply watchdog intact=2 total=2")
+  "fixed AA 1/1"          = $text.Contains("fixed_aa watchdog intact=1 total=1")
   "no REVERTED"           = -not $text.Contains("REVERTED")
   "no MISMATCH"           = -not $text.Contains("MISMATCH")
 }
