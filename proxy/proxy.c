@@ -271,13 +271,13 @@ static bool restore_pages(WritablePage *pages, unsigned n, SIZE_T page_size) {
   return ok;
 }
 
-static bool patch_commit(HMODULE mod) {
+static bool patch_commit_rows(HMODULE mod, PATCH *rows, int count) {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   SIZE_T page_size = si.dwPageSize;
   unsigned np = 0;
-  for (int i = 0; i < g_npatch; ++i) {
-    PATCH *p = g_patches + i;
+  for (int i = 0; i < count; ++i) {
+    PATCH *p = rows + i;
     if (p->applied == 2) continue;
     uintptr_t start = (uintptr_t)mod + p->rva;
     BYTE *first = (BYTE *)(start & ~(page_size - 1));
@@ -290,8 +290,8 @@ static bool patch_commit(HMODULE mod) {
     }
   }
   bool ok = true;
-  for (int i = 0; i < g_npatch; ++i) {
-    PATCH *p = g_patches + i;
+  for (int i = 0; i < count; ++i) {
+    PATCH *p = rows + i;
     if (p->applied == 2) continue;
     BYTE *at = (BYTE *)mod + p->rva, data[MAXLEN];
     SIZE_T wrote = 0;
@@ -301,7 +301,7 @@ static bool patch_commit(HMODULE mod) {
         !FlushInstructionCache(GetCurrentProcess(), at, p->len)) {
       plog("patch 0x%X: write failed (win32=%lu); rolling back batch", p->rva, GetLastError());
       for (int j = i; j >= 0; --j) {
-        PATCH *row = g_patches + j;
+        PATCH *row = rows + j;
         if (row->applied != 1) continue;
         BYTE *dst = (BYTE *)mod + row->rva;
         if (!WriteProcessMemory(GetCurrentProcess(), dst, row->before, row->len, &wrote) ||
@@ -315,11 +315,35 @@ static bool patch_commit(HMODULE mod) {
   }
   bool protections = restore_pages(g_patch_pages, np, page_size);
   if (!ok || !protections) return false;
-  for (int i = 0; i < g_npatch; ++i) {
-    PATCH *p = g_patches + i;
+  for (int i = 0; i < count; ++i) {
+    PATCH *p = rows + i;
     plog("patch 0x%X: %s (%s)", p->rva, p->applied == 2 ? "already patched" : "OK", p->why);
   }
   return true;
+}
+
+static bool patch_commit(HMODULE mod) {
+  return patch_commit_rows(mod, g_patches, g_npatch);
+}
+
+/* The native comparison skips only the paired bots_motion/bots_weapon readings
+   and formats. Both modulo operations keep the bot index as the sampling phase. */
+static void configure_motion_log_sampling(HMODULE mod, DWORD image_size) {
+  if (GetPrivateProfileIntW(L"performance", L"sample_bot_motion_logs", 1, g_tweakpath) != 1) return;
+  static const BYTE native_gate[] =
+    "\xb8\x89\x88\x88\x88\xf7\xe6\xc1\xea\x04\x6b\xc2\x1e\x44\x2b\xc0"
+    "\x48\xb8\x89\x88\x88\x88\x88\x88\x88\x88\x48\xf7\xe1\x48\xc1\xea\x04"
+    "\x48\x6b\xc2\x1e\x48\x2b\xc8\x49\x3b\xc8\x0f\x85\x12\x01\x00\x00";
+  PATCH row = {.rva=0x1347c9, .len=sizeof(native_gate)-1, .why="sample bots_motion and bots_weapon every 120 bot ticks"};
+  memcpy(row.expect, native_gate, row.len);
+  memset(row.mask, 1, row.len);
+  /* The unsigned /30 and /120 multipliers coincide. Change the two final
+     shifts and the factors that reconstruct the 32- and 64-bit remainders. */
+  row.repl[9] = row.repl[32] = 6;
+  row.repl[12] = row.repl[36] = 120;
+  row.hasrepl[9] = row.hasrepl[12] = row.hasrepl[32] = row.hasrepl[36] = 1;
+  if (!patch_preflight(mod, image_size, &row) || !patch_commit_rows(mod, &row, 1))
+    plog("motion_log_sampling unavailable");
 }
 
 /* Native spotting is optional and runs only inside the mod's game-thread LOS calls. */
@@ -2329,6 +2353,7 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   }
   if (!patch_commit(m)) return false;
   plog("patch summary: ok=%d fail=0 skipped=0", g_npatch);
+  configure_motion_log_sampling(m, image_size);
   spot_install(m);
   vehicle_install(m);
   if (repair_unstuck &&

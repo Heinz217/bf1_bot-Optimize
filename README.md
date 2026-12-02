@@ -88,6 +88,8 @@ python gui/server.py --port 18765
 | [patches/bf1bot_tweaks.ini](patches/bf1bot_tweaks.ini) | 控制投掷节奏、载具补位/接管/脱困、飞机反 AA、CPU 拓扑调度、行动模式、玩家优先及离线规则（`random_bot_names`、`prefer_ammo_crate` 等） |
 | [patches/bf1bot_patches.txt](patches/bf1bot_patches.txt) | 113 条热补丁定义（按模块分块）。如需关闭某模块，请注释该模块下**全部** `0x` 开头行，切勿只注释跳板入口或代码洞穴的一部分 |
 
+`bf1bot_tweaks.ini` 的 `[performance]` 默认每 120 个 AI tick（约 4 秒）记录每名活跃人机的一组 `bots_motion` 和 `bots_weapon`。需要逐秒诊断时，设 `sample_bot_motion_logs=0` 并重启游戏。
+
 ---
 
 ## 从源码编译代理 DLL

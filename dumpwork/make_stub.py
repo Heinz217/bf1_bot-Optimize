@@ -19,6 +19,8 @@ FIXED = [
     (0x96002, "44 0F 2E FB 7A 06 0F 84 D7 00 00 00"),
     (0xD6DA5, "C7 44 24 58 00 00 80 3F"),
     (0x933CB, "E8 70 AF 0A 00"),
+    (0x92370, "4D 8B F8 4C 89 45 B0"),  # native driver snapshots checked before installing unstuck
+    (0x923CA, "F3 45 0F 10 77 50"),
     (0x93581, "83 FF FE 75 10"),
     (0x85850, "48 8B 91 80 0D 00 00"),
     (0x9669F, "48 8B 96 80 0D 00 00"),
@@ -42,6 +44,9 @@ FIXED = [
     (0x8AA20, "E8 0B 6C 08 00"),
     (0x7564B, "E8 90 01 05 00"),
     (0xC0EC4, "E8 17 49 00 00"),
+    (0x1347C9, "B8 89 88 88 88 F7 E6 C1 EA 04 6B C2 1E 44 2B C0 "
+               "48 B8 89 88 88 88 88 88 88 88 48 F7 E1 48 C1 EA 04 "
+               "48 6B C2 1E 48 2B C8 49 3B C8 0F 85 12 01 00 00"),  # paired motion/weapon log gate
     (0x11CB90, "4C 89 44 24 18 89 54 24 10 48 89 4C 24 08 55 53"),  # module_ready probe
 ]
 

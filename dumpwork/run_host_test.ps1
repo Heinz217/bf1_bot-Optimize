@@ -23,10 +23,11 @@ $log = Get-Content -LiteralPath (Join-Path $dir "bf1bot_patch.log")
 Write-Host "--- key log lines ---"
 $log | Where-Object { $_ -match "patch summary:|spot_config |spot_hooks installed|vehicle_hooks installed|v35_hooks installed|watchdog end:|watchdog intact|REVERTED|MISMATCH" } | ForEach-Object { $_ }
 
-$rows = (Get-Content -LiteralPath (Join-Path $repo "patches\bf1bot_patches.txt") | Where-Object { $_ -match "^0x" }).Count
+$rows = (Get-Content -Encoding UTF8 -LiteralPath (Join-Path $repo "patches\bf1bot_patches.txt") | Where-Object { $_ -match "^0x" }).Count
 $text = ($log -join "`n")
 $checks = [ordered]@{
   "patch_summary_$rows/0" = $text.Contains("patch summary: ok=$rows fail=0 skipped=0")
+  "motion and weapon log sampling" = $text.Contains("patch 0x1347C9: OK (sample bots_motion and bots_weapon every 120 bot ticks)")
   "spot_hooks 3/3"        = $text.Contains("spot_hooks installed=3")
   "vehicle_hooks 2/2"     = $text.Contains("vehicle_hooks installed=2")
   "v35_hooks installed"   = $text.Contains("v35_hooks installed=11 mask=7")
