@@ -30,10 +30,12 @@ $checks = [ordered]@{
   "spot_hooks 3/3"        = $text.Contains("spot_hooks installed=3")
   "vehicle_hooks 2/2"     = $text.Contains("vehicle_hooks installed=2")
   "v35_hooks installed"   = $text.Contains("v35_hooks installed=6 mask=7")
+  "P1 hooks installed"    = $text.Contains("p1_hooks installed=9 mask=7")
   "watchdog applied=$rows"= $text.Contains("watchdog end: applied=$rows failed=0 total=$rows")
   "spot watchdog 3/3"     = $text.Contains("spot_hooks watchdog intact=3 total=3")
   "vehicle watchdog 2/2"  = $text.Contains("vehicle_hooks watchdog intact=2 total=2")
   "v35 watchdog"          = $text.Contains("v35_hooks watchdog intact=6 total=6")
+  "P1 watchdog"           = $text.Contains("p1_hooks watchdog intact=9 total=9")
   "no REVERTED"           = -not $text.Contains("REVERTED")
   "no MISMATCH"           = -not $text.Contains("MISMATCH")
 }

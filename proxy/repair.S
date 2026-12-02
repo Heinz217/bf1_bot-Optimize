@@ -118,3 +118,44 @@ begin repush
     call [rip+r2_repush_slots]
     jmp [rip+r2_repush_slots+8]
 slots repush,2
+
+begin p1_call
+    call [rip+r2_p1_call_slots]
+    jmp [rip+r2_p1_call_slots+8]
+slots p1_call,2
+
+.macro deployment name, row
+begin \name
+    mov rdx,\row
+    call [rip+r2_\name\()_slots]
+    jmp [rip+r2_\name\()_slots+8]
+slots \name,2
+.endm
+deployment p1_tank,rbx
+deployment p1_plane,r14
+
+begin p1_reserved
+    lea r9,[rdi+0x38]
+    call [rip+r2_p1_reserved_slots]
+    test al,al
+    jmp [rip+r2_p1_reserved_slots+8]
+slots p1_reserved,2
+
+/* Stock wanted count, remaining bot slots and player manager capacity. */
+begin p1_room
+    save
+    mov edx,ecx
+    mov ecx,r12d
+    mov r8d,r13d
+    call [rip+r2_p1_room_slots]
+    mov r12d,eax
+    restore
+    jmp [rip+r2_p1_room_slots+8]
+slots p1_room,2
+
+begin p1_switch
+    mov rdx,r13
+    mov r8d,edi
+    call [rip+r2_p1_switch_slots]
+    jmp [rip+r2_p1_switch_slots+8]
+slots p1_switch,2

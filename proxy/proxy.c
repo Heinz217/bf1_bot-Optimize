@@ -1617,18 +1617,23 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
   spot_flush(GetTickCount64());
 }
 
+#include "player_priority.inc"
+
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
+R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
+R2_DECL(p1_reserved);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
-static struct {
+typedef struct {
   unsigned rva,len,feature;
   const char *expect;
   const BYTE *code,*end,*slots;
   Addr fn;
   unsigned continuation[3];
   BYTE applied[12];
-} repair_hooks[] = {
+} GameplayHook;
+static GameplayHook repair_hooks[] = {
  {0x85181,5,1,"\xe8\x6a\x60\x06\x00",R2_VENEER(promote),(Addr)repair_promote,{0x85186,0x85548},{0}},
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
  {0x6d208,5,1,"\xe8\xd3\x85\x05\x00",R2_VENEER(takeover),(Addr)repair_takeover_count,{0xc57e0,0x6d20d},{0}},
@@ -1639,10 +1644,23 @@ static struct {
 #define R2_NHOOK (sizeof(repair_hooks)/sizeof(*repair_hooks))
 static unsigned repair_mask;
 
-static bool repair_install(Addr mod, unsigned mask) {
-  for (unsigned i=0;i<R2_NHOOK;++i) if (repair_hooks[i].feature & mask)
-    if (!spot_bytes(mod+repair_hooks[i].rva,repair_hooks[i].expect,repair_hooks[i].len)) {
-      plog("v35_hooks EXPECT failed rva=0x%X",repair_hooks[i].rva);
+static GameplayHook player_hooks[] = {
+ {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
+ {0x7cdcc,5,P1_DEPLOY,"\xe8\x7f\x3e\xfc\xff",R2_VENEER(p1_tank),(Addr)player_deploy_enabled,{0x7cdd1},{0}},
+ {0x7d107,5,P1_DEPLOY,"\xe8\x44\x3b\xfc\xff",R2_VENEER(p1_plane),(Addr)player_deploy_enabled,{0x7d10c},{0}},
+ {0xf0087,5,P1_DEPLOY,"\x41\xff\xd0\x84\xc0",R2_VENEER(p1_reserved),(Addr)player_reserved,{0xf008c},{0}},
+ {0x14929a,7,P1_TEAM,"\x44\x3b\xe1\x44\x0f\x47\xe1",R2_VENEER(p1_room),(Addr)player_bot_limit,{0x1492a1},{0}},
+ {0x1117a9,8,P1_TEAM,"\x49\x8b\xd5\x44\x8b\xc7\xff\xd0",R2_VENEER(p1_switch),(Addr)player_change_team,{0x1117b1},{0}},
+ {0x8aa20,5,P1_TEAM,"\xe8\x0b\x6c\x08\x00",R2_VENEER(p1_call),(Addr)player_team_button,{0x8aa25},{0}},
+ {0x7564b,5,P1_TEAM,"\xe8\x90\x01\x05\x00",R2_VENEER(p1_call),(Addr)player_leave,{0x75650},{0}},
+ {0xc0ec4,5,P1_TEAM,"\xe8\x17\x49\x00\x00",R2_VENEER(p1_call),(Addr)player_leave,{0xc0ec9},{0}},
+};
+#define P1_NHOOK (sizeof(player_hooks)/sizeof(*player_hooks))
+
+static bool gameplay_install(Addr mod, unsigned mask, GameplayHook *hooks, unsigned count, const char *name) {
+  for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask)
+    if (!spot_bytes(mod+hooks[i].rva,hooks[i].expect,hooks[i].len)) {
+      plog("%s EXPECT failed rva=0x%X",name,hooks[i].rva);
       return false;
     }
   SYSTEM_INFO si;
@@ -1651,26 +1669,26 @@ static bool repair_install(Addr mod, unsigned mask) {
   if (!relay) return false;
   unsigned pages=0;
   unsigned n=0;
-  for (unsigned i=0;i<R2_NHOOK;++i) if (repair_hooks[i].feature & mask) {
-    const BYTE *code=repair_hooks[i].code;
+  for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask) {
+    const BYTE *code=hooks[i].code;
     BYTE *dst=relay+256*i;
-    size_t size=repair_hooks[i].end-code;
-    size_t index=repair_hooks[i].slots-code;
-    if (size>256 || index>size || (size-index)%8 || size-index>32) goto failed;
+    size_t size=hooks[i].end-code;
+    size_t index=hooks[i].slots-code;
+    if (256*i+size>si.dwPageSize || size>256 || index>size || (size-index)%8 || size-index>32) goto failed;
     memcpy(dst,code,size);
-    Addr slots[4]={repair_hooks[i].fn};
+    Addr slots[4]={hooks[i].fn};
     for (unsigned j=1;j<(size-index)/8;++j)
-      slots[j]=mod+repair_hooks[i].continuation[j-1];
+      slots[j]=mod+hooks[i].continuation[j-1];
     memcpy(dst+index,slots,size-index);
-    BYTE *at=(BYTE *)mod+repair_hooks[i].rva;
-    BYTE *patch=repair_hooks[i].applied;
-    memset(patch,0x90,repair_hooks[i].len);
+    BYTE *at=(BYTE *)mod+hooks[i].rva;
+    BYTE *patch=hooks[i].applied;
+    memset(patch,0x90,hooks[i].len);
     patch[0]=0xe9;
     int32_t disp=(int32_t)((Addr)dst-(Addr)(at+5));
     memcpy(patch+1,&disp,sizeof(disp));
     Addr addr=(Addr)at, page_mask=~((Addr)si.dwPageSize-1);
     if (!allow_page(g_patch_pages,&pages,(BYTE *)(addr&page_mask),si.dwPageSize) ||
-        !allow_page(g_patch_pages,&pages,(BYTE *)((addr+repair_hooks[i].len-1)&page_mask),si.dwPageSize))
+        !allow_page(g_patch_pages,&pages,(BYTE *)((addr+hooks[i].len-1)&page_mask),si.dwPageSize))
       goto failed;
     ++n;
   }
@@ -1678,14 +1696,13 @@ static bool repair_install(Addr mod, unsigned mask) {
   if (!VirtualProtect(relay,si.dwPageSize,PAGE_EXECUTE_READ,&old) ||
       !FlushInstructionCache(GetCurrentProcess(),relay,si.dwPageSize)) goto failed;
   repair_mod=mod;
-  repair_mask=mask;
-  for (unsigned i=0;i<R2_NHOOK;++i) if (repair_hooks[i].feature & mask) {
-    BYTE *at=(BYTE *)mod+repair_hooks[i].rva;
-    memcpy(at,repair_hooks[i].applied,repair_hooks[i].len);
-    FlushInstructionCache(GetCurrentProcess(),at,repair_hooks[i].len);
+  for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask) {
+    BYTE *at=(BYTE *)mod+hooks[i].rva;
+    memcpy(at,hooks[i].applied,hooks[i].len);
+    FlushInstructionCache(GetCurrentProcess(),at,hooks[i].len);
   }
   restore_pages(g_patch_pages,pages,si.dwPageSize);
-  plog("v35_hooks installed=%u mask=%u",n,mask);
+  plog("%s installed=%u mask=%u",name,n,mask);
   return true;
 failed:
   restore_pages(g_patch_pages,pages,si.dwPageSize);
@@ -1693,13 +1710,13 @@ failed:
   return false;
 }
 
-static void repair_watchdog(void) {
+static void gameplay_watchdog(GameplayHook *hooks, unsigned count, unsigned mask, const char *name) {
   unsigned n=0,ok=0;
-  for (unsigned i=0;i<R2_NHOOK;++i) if (repair_hooks[i].feature & repair_mask) {
+  for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask) {
     ++n;
-    ok+=spot_bytes(repair_mod+repair_hooks[i].rva,repair_hooks[i].applied,repair_hooks[i].len);
+    ok+=spot_bytes(repair_mod+hooks[i].rva,hooks[i].applied,hooks[i].len);
   }
-  if (n) plog("v35_hooks watchdog intact=%u total=%u%s",ok,n,
+  if (n) plog("%s watchdog intact=%u total=%u%s",name,ok,n,
               ok==n ? "" : " REVERTED detected; live code left untouched");
 }
 
@@ -1727,7 +1744,8 @@ static DWORD WINAPI watchdog(LPVOID param) {
   }
   spot_watchdog();
   vehicle_watchdog();
-  repair_watchdog();
+  gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
+  gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
@@ -2075,7 +2093,20 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   spot_install(m);
   vehicle_install(m);
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
-  if (features && !repair_install((Addr)m,features)) plog("v35_hooks disabled: EXPECT or relay failed");
+  if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
+  else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
+  p1_mod=(Addr)m;
+  deploy_grace_ms=GetPrivateProfileIntW(L"operations",L"vehicle_spawn_grace_ms",5000,g_tweakpath);
+  if (deploy_grace_ms>30000) deploy_grace_ms=5000;
+  if (deploy_grace_ms) p1_features|=P1_DEPLOY;
+  team_match_limit=GetPrivateProfileIntW(L"teams",L"match_player_limit",0,g_tweakpath);
+  if (team_match_limit<4 || team_match_limit>255) team_match_limit=0;
+  if (GetPrivateProfileIntW(L"teams",L"enable_player_team_priority",1,g_tweakpath)==1) p1_features|=P1_TEAM;
+  if (GetPrivateProfileIntW(L"vehicles",L"enable_player_seat_priority",1,g_tweakpath)==1) p1_features|=P1_SEAT;
+  if (p1_features && !gameplay_install((Addr)m,p1_features,player_hooks,P1_NHOOK,"p1_hooks")) {
+    p1_features=0;
+    plog("p1_hooks disabled: EXPECT or relay failed");
+  }
   return true;
 }
 
