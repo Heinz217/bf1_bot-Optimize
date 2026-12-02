@@ -149,6 +149,7 @@ PARAMETERS = {
     },
 }
 RULE_PARAMETERS = {
+    "prefer_ammo_crate": boolean(False, "支援兵在可用装备中优先选弹药箱，并沿用原生缺弹检测及投放冷却。"),
     "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
 }
 
@@ -918,7 +919,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
-            if section == "rules" and match and match[2].lower() == "random_bot_names":
+            if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
                 if key not in seen_rules:
                     rules[key] = _win32_int(_unquote(match[3]))

@@ -119,6 +119,35 @@ begin repush
     jmp [rip+r2_repush_slots+8]
 slots repush,2
 
+/* Support's gadget slots: try a legal AmmoCrate, then run the native passes 0 and 1. */
+begin crate_pass
+    xor r14d,r14d
+    cmp dword ptr [rsp+0x7c],2
+    jne 1f
+    cmp r12d,2
+    je 2f
+    cmp r12d,5
+    jne 1f
+2:  dec r14d
+1:  mov [rsp+0x4c],r14d
+    jmp [rip+r2_crate_pass_slots+8]
+slots crate_pass,2
+
+begin crate_filter
+    cmp r14d,-1
+    je 3f
+    test r14d,r14d
+    jne 1f
+    test al,al
+    jnz 1f
+2:  jmp [rip+r2_crate_filter_slots+16]
+3:  lea rcx,[rbp+0x540]
+    call [rip+r2_crate_filter_slots]
+    test eax,eax
+    jz 2b
+1:  jmp [rip+r2_crate_filter_slots+8]
+slots crate_filter,3
+
 begin p1_call
     call [rip+r2_p1_call_slots]
     jmp [rip+r2_p1_call_slots+8]

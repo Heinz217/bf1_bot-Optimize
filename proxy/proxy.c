@@ -1620,7 +1620,11 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 #include "player_priority.inc"
 
 static unsigned name_offset, name_step;
-static bool names_active;
+static bool names_active, crate_active;
+
+static int is_ammo_crate(const char *asset_path) {
+  return strstr(asset_path,"AmmoCrate") != NULL;
+}
 
 static int bot_display_name(char *out, size_t size, const char *format, unsigned number) {
   static const char *const prefix[] = {
@@ -1642,6 +1646,7 @@ R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
 R2_DECL(p1_reserved);
+R2_DECL(crate_pass); R2_DECL(crate_filter);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
   unsigned rva,len,feature;
@@ -1661,6 +1666,12 @@ static GameplayHook repair_hooks[] = {
 };
 #define R2_NHOOK (sizeof(repair_hooks)/sizeof(*repair_hooks))
 static unsigned repair_mask;
+
+static GameplayHook crate_hooks[] = {
+ {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),0,{0xf6a3b},{0}},
+ {0xf6bd3,7,1,"\x45\x85\xf6\x75\x08\x84\xc0",R2_VENEER(crate_filter),(Addr)is_ammo_crate,{0xf6be0,0xf6d64},{0}}
+};
+#define CRATE_NHOOK (sizeof(crate_hooks)/sizeof(*crate_hooks))
 
 static GameplayHook name_hook = {
   0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}
@@ -1768,6 +1779,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask) {
@@ -2118,6 +2130,10 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
+  if (GetPrivateProfileIntW(L"rules",L"prefer_ammo_crate",0,g_tweakpath)==1) {
+    crate_active = gameplay_install((Addr)m,1,crate_hooks,CRATE_NHOOK,"ammo_crate");
+    if (!crate_active) plog("ammo_crate disabled: EXPECT or relay failed");
+  }
   if (GetPrivateProfileIntW(L"rules",L"random_bot_names",0,g_tweakpath)==1) {
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
