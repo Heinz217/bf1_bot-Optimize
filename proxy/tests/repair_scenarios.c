@@ -42,6 +42,34 @@ int main(void) {
   absjmp(mod+0x110a80,(Addr)discard);
   absjmp(mod+0x110c20,(Addr)corridor);
 
+  BYTE *driver=(BYTE *)(mod+0x522d10+7*0xf30);
+  *(Addr *)driver=0x1234;
+  *(int *)(driver+0xc54)=22;
+  repair_route_reply(driver,7,2100,22);
+  assert(route_exit_stamp(driver,1300,2100,900)==1300);
+  assert(route_exit_stamp(driver,100,2101,900)==2101);
+  assert(route_exit_stamp(driver,100,2101,1800)==2101);
+  *(int *)(driver+0xc58)=22;
+  assert(route_exit_stamp(driver,100,2102,900)==100);
+  *(int *)(driver+0xc54)=0;
+  repair_route_reply(driver,7,2140,0);
+  assert(route_exit_stamp(driver,100,2335,900)==2335);
+  assert(route_exit_stamp(driver,100,2336,900)==100);
+  repair_route_reply(driver,7,2340,-2);
+  assert(route_exit_stamp(driver,100,2340,900)==2340);
+  assert(route_exit_stamp(driver,100,2341,900)==100);
+  assert(route_exit_stamp(driver,100,2341,1800)==100);
+  repair_route_reply(driver,7,2400,-1);
+  assert(route_exit_stamp(driver,110,2400,900)==110);
+  repair_route_reply(driver,7,2401,-2);
+  assert(route_exit_stamp(driver,110,2401,900)==2401);
+  driver[0xc97]=1;
+  assert(route_exit_stamp(driver,110,2402,900)==110);
+  driver[0xc97]=0;
+  ++driver[8];
+  assert(route_exit_stamp(driver,110,2402,900)==110);
+  assert(route_exit_stamp(driver+1,110,2402,900)==110);
+
   BYTE player[0x1e00]={0};
   Addr seats[]={ (Addr)&test_driver_slot-0xa8, (Addr)&test_crew_slot-0xa8 };
   test_vehicle=0x45678;
@@ -94,7 +122,7 @@ int main(void) {
   *(float *)(rec+0xc3c)=2.5f;
   for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f); }
   *(float *)(rec+0xc3c)=0;
-  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,.2f,&v),0,.2f); }
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,.149f,.2f,&v),.149f,.2f); }
   assert(repair_counts[R2_UNSTUCK]==0);
   expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
   wall+=700; expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
@@ -118,8 +146,8 @@ int main(void) {
   *(int *)(rec+0xc54)=11;
   *(float *)(rec+0xc3c)=0.7f;
   wall=40000;
-  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
-  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);
+  expect_pair(repair_drive(rec,1,.15f,.2f,&v),.15f,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,1,.15f,.2f,&v),-0.95f,-1.0f);
   assert(repair_counts[R2_UNSTUCK]==2);
   v.pos.x=3;  /* same route target, real hull movement */
   *(uint64_t *)(mod+MOD_TICK)=1007;

@@ -1243,7 +1243,7 @@ static void vehicle_watchdog(void) {
 }
 
 enum { R2_TAKEOVER, R2_PROMOTE, R2_UNSTUCK, R2_SPAWN, R2_REPUSH,
-       R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_NSTATS };
+       R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_CREW_HOLD, R2_DRIVER_HOLD, R2_NSTATS };
 static bool repair_unstuck, repair_ops;
 static unsigned repair_delay_ms;
 /* Unstuck tuning (bf1bot_tweaks.ini [vehicles]); defaults match the shipped INI. */
@@ -1279,9 +1279,9 @@ static void repair_summary(void) {
   LONG count[R2_NSTATS];
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
   plog("v35_stats takeover=%ld seat_promote=%ld veh_unstuck=%ld unstuck_ok=%ld wait_crew=%ld "
-       "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld",
+       "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld crew_route_grace=%ld driver_route_grace=%ld",
        count[R2_TAKEOVER],count[R2_PROMOTE],count[R2_UNSTUCK],count[R2_UNSTUCK_OK],
-       count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT]);
+       count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT],count[R2_CREW_HOLD],count[R2_DRIVER_HOLD]);
 }
 
 static float distance_xz2(SpotVec a, SpotVec b) {
@@ -1410,6 +1410,75 @@ typedef struct {
 } VehicleRecovery;
 static VehicleRecovery vehicle_recovery[256];
 
+/* The native exit checks use the driver's last physical advance. A route reply
+   starts a planning window, but does not itself advance that clock. */
+enum { CREW_EXIT_TICKS=900, DRIVER_EXIT_TICKS=1800, ROUTE_GRACE_TICKS=240 };
+typedef struct {
+  Addr entity;
+  unsigned generation;
+  int goal, result;
+  uint64_t reply_tick, progress_tick, first_hold[2];
+} RouteReply;
+static RouteReply route_reply[256];
+static SRWLOCK route_reply_lock=SRWLOCK_INIT;
+
+static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, int result) {
+  if (bot>=256) return;
+  Addr entity;
+  unsigned generation;
+  int goal;
+  memcpy(&entity,record,sizeof(entity));
+  memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&goal,record+0xc50,sizeof(goal));
+  AcquireSRWLockExclusive(&route_reply_lock);
+  RouteReply *r=&route_reply[bot];
+  if (r->entity!=entity || r->generation!=generation || r->goal!=goal || tick<r->reply_tick)
+    *r=(RouteReply){.entity=entity,.generation=generation,.goal=goal};
+  r->reply_tick=tick;
+  r->result=result;
+  ReleaseSRWLockExclusive(&route_reply_lock);
+}
+
+/* Return an effective timestamp for this exit decision only. A repeated route
+   query must never buy another window while native progress stays unchanged. */
+static uint64_t route_exit_stamp(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
+  const Addr offset=(Addr)record-(repair_mod+0x522d10);
+  if (offset>=256u*0xf30 || offset%0xf30 || now<progress || now-progress<=limit) return progress;
+  Addr entity;
+  unsigned generation;
+  int goal, count, waypoint;
+  memcpy(&entity,record,sizeof(entity));
+  memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&goal,record+0xc50,sizeof(goal));
+  memcpy(&count,record+0xc54,sizeof(count));
+  memcpy(&waypoint,record+0xc58,sizeof(waypoint));
+  if (!entity || record[0xc97] || record[0xdc4] || record[0xea2]) return progress;
+  AcquireSRWLockExclusive(&route_reply_lock);
+  RouteReply *r=&route_reply[offset/0xf30];
+  uint64_t stamp=progress;
+  if (r->entity==entity && r->generation==generation && r->goal==goal && now>=r->reply_tick) {
+    /* -2 is an outstanding request (15-tick poll). Zero points is retried in
+       180 ticks. A positive result needs a waypoint still available to drive. */
+    bool waiting=(r->result==-2 && now-r->reply_tick<=30) ||
+                 (r->result==0 && count==0 && now-r->reply_tick<=195);
+    bool delivered=r->result>0 && waypoint>=0 && waypoint<count && now-r->reply_tick<=180;
+    if (r->progress_tick!=progress) {
+      r->progress_tick=progress;
+      r->first_hold[0]=r->first_hold[1]=0;
+    }
+    if (waiting || delivered) {
+      unsigned driver=limit==DRIVER_EXIT_TICKS;
+      if (!r->first_hold[driver]) {
+        r->first_hold[driver]=now;
+        repair_metric(driver ? R2_DRIVER_HOLD : R2_CREW_HOLD);
+      }
+      if (now>=r->first_hold[driver] && now-r->first_hold[driver]<ROUTE_GRACE_TICKS) stamp=now;
+    }
+  }
+  ReleaseSRWLockExclusive(&route_reply_lock);
+  return stamp;
+}
+
 static uint64_t drive_pair(float throttle, float steer) {
   uint64_t data;
   const float pair[]={throttle,steer};
@@ -1450,7 +1519,7 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   memcpy(&speed,r+0xc3c,sizeof(speed));
   memcpy(&routes,r+0xc54,sizeof(routes));
   bool inactive=r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0;
-  bool candidate=!inactive && now>=s->cooldown_until && fabsf(throttle)>0.15f &&
+  bool candidate=!inactive && now>=s->cooldown_until && fabsf(throttle)>=0.15f &&
                  isfinite(speed) && speed<unstuck_speed_max;
   if (!s->phase && !candidate) {
     if (inactive) s->attempt=0;
@@ -1650,6 +1719,7 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
+R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room); R2_DECL(p1_switch);
 R2_DECL(p1_reserved);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
@@ -1667,6 +1737,9 @@ static GameplayHook repair_hooks[] = {
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
  {0x6d208,5,1,"\xe8\xd3\x85\x05\x00",R2_VENEER(takeover),(Addr)repair_takeover_count,{0xc57e0,0x6d20d},{0}},
  {0x96002,12,2,"\x44\x0f\x2e\xfb\x7a\x06\x0f\x84\xd7\x00\x00\x00",R2_VENEER(unstick),(Addr)repair_drive,{0x9600e,0x960e5},{0}},
+ {0x93581,5,2,"\x83\xff\xfe\x75\x10",R2_VENEER(route_reply),(Addr)repair_route_reply,{0x93586,0x93596},{0}},
+ {0x85850,7,2,"\x48\x8b\x91\x80\x0d\x00\x00",R2_VENEER(crew_age),(Addr)route_exit_stamp,{0x85863,MOD_TICK},{0}},
+ {0x9669f,7,2,"\x48\x8b\x96\x80\x0d\x00\x00",R2_VENEER(driver_age),(Addr)route_exit_stamp,{0x966b2,MOD_TICK},{0}},
  {0x128c52,8,4,"\x85\xf6\x0f\x88\x84\x01\x00\x00",R2_VENEER(spawn),(Addr)repair_spawn,{0x128c5a,0x128dde},{0}},
  {0xe939a,5,4,"\xe8\x81\x78\x02\x00",R2_VENEER(repush),(Addr)repair_repush,{0xe939f},{0}},
 };

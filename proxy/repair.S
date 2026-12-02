@@ -102,6 +102,47 @@ begin unstick
 2:  jmp [rip+r2_unstick_slots+16]
 slots unstick,3
 
+begin route_reply
+    save
+    mov rcx,rsi
+    mov edx,r15d
+    mov r8,r14
+    mov r9d,edi
+    call [rip+r2_route_reply_slots]
+    restore
+    cmp edi,-2
+    jne 1f
+    jmp [rip+r2_route_reply_slots+8]
+1:  jmp [rip+r2_route_reply_slots+16]
+slots route_reply,3
+
+/* Reproduce the native fallback from last advance to start tick. Most frames
+   take the short path; only an expired clock needs the latest route outcome. */
+.macro route_age name,record,limit
+begin \name
+    mov rdx,[\record+0xd80]
+    test rdx,rdx
+    jnz 1f
+    mov rdx,[\record+0xd78]
+1:  mov rax,[rip+r2_\name\()_slots+16]
+    mov rax,[rax]
+    sub rax,rdx
+    cmp rax,\limit
+    jbe 2f
+    save
+    mov rcx,\record
+    mov r8,[rip+r2_\name\()_slots+16]
+    mov r8,[r8]
+    mov r9d,\limit
+    call [rip+r2_\name\()_slots]
+    mov [rsp+0xa8],rax       /* saved RDX */
+    restore
+2:  jmp [rip+r2_\name\()_slots+8]
+slots \name,3
+.endm
+route_age crew_age,rcx,900
+route_age driver_age,rsi,1800
+
 begin spawn
     save
     lea rcx,[rbp+0x430]
