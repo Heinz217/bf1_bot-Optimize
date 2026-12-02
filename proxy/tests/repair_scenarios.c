@@ -29,6 +29,38 @@ static void expect_pair(uint64_t raw, float throttle,float steer) {
   assert(p[0]==throttle && p[1]==steer);
 }
 
+/* PID 45032, A7V driver 31: 0/0 route, then 22 points about 0.2 s after
+   the search was queued, with last_advance still 17550. Use synthetic ticks
+   beyond both native exit thresholds to exercise both decisions. */
+static void test_queued_route(Addr mod) {
+  BYTE *record=(BYTE *)(mod+0x522d10+31*0xf30);
+  const uint64_t progress=17550, first=progress+1801;
+  const LONG crew_before=repair_counts[R2_CREW_HOLD], driver_before=repair_counts[R2_DRIVER_HOLD];
+  *(Addr *)record=0x174e2a6710ULL;
+  *(int *)(record+0xc50)=14;
+  assert(route_exit_stamp(record,progress,first,900)==progress);
+  for (unsigned elapsed=0; elapsed<=250; ++elapsed) {
+    uint64_t now=first+elapsed;
+    if (elapsed<6) {
+      repair_route_reply(record,31,now,-1);
+    } else if (elapsed==6) {
+      repair_route_reply(record,31,now,22);
+      *(int *)(record+0xc54)=22;
+    } else if (elapsed>=16) {
+      /* Losing the route, changing goals and repeated queued/deferred replies
+         leave the same physical-progress clock in force. */
+      *(int *)(record+0xc50)=14+(elapsed/16)%2;
+      *(int *)(record+0xc54)=0;
+      repair_route_reply(record,31,now,(elapsed%2) ? -1 : -2);
+    }
+    assert(route_exit_stamp(record,progress,now,900)==(elapsed<240 ? now : progress));
+    if (elapsed>=7)
+      assert(route_exit_stamp(record,progress,now,1800)==(elapsed<247 ? now : progress));
+  }
+  assert(repair_counts[R2_CREW_HOLD]==crew_before+1 && repair_counts[R2_DRIVER_HOLD]==driver_before+1);
+  assert(route_exit_stamp(record,progress+1,first+250,900)==first+250);
+}
+
 int main(void) {
   wall=10000;
   Addr mod=(Addr)VirtualAlloc(NULL,0xcc0000,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
@@ -59,16 +91,25 @@ int main(void) {
   assert(route_exit_stamp(driver,100,2340,900)==2340);
   assert(route_exit_stamp(driver,100,2341,900)==100);
   assert(route_exit_stamp(driver,100,2341,1800)==100);
+  LONG calls_before=v35_calls;
   repair_route_reply(driver,7,2400,-1);
-  assert(route_exit_stamp(driver,110,2400,900)==110);
-  repair_route_reply(driver,7,2401,-2);
-  assert(route_exit_stamp(driver,110,2401,900)==2401);
+  assert(route_exit_stamp(driver,110,2400,900)==2400);
+  assert(v35_calls==calls_before+2);
+  assert(route_exit_stamp(driver,110,2417,900)==110);
+  *(int *)(driver+0xc54)=32;
+  assert(route_exit_stamp(driver,110,2417,900)==110);
+  repair_route_reply(driver,7,2417,-1);
+  assert(route_exit_stamp(driver,110,2417,900)==110); /* a live waypoint supersedes an old wait */
+  *(int *)(driver+0xc54)=0;
+  repair_route_reply(driver,7,2418,-2);
+  assert(route_exit_stamp(driver,110,2418,900)==2418);
   driver[0xc97]=1;
-  assert(route_exit_stamp(driver,110,2402,900)==110);
+  assert(route_exit_stamp(driver,110,2419,900)==110);
   driver[0xc97]=0;
   ++driver[8];
-  assert(route_exit_stamp(driver,110,2402,900)==110);
-  assert(route_exit_stamp(driver+1,110,2402,900)==110);
+  assert(route_exit_stamp(driver,110,2419,900)==110);
+  assert(route_exit_stamp(driver+1,110,2419,900)==110);
+  test_queued_route(mod);
 
   BYTE player[0x1e00]={0};
   Addr seats[]={ (Addr)&test_driver_slot-0xa8, (Addr)&test_crew_slot-0xa8 };

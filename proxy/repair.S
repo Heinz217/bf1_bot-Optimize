@@ -181,15 +181,19 @@ begin \name
     test rdx,rdx
     jnz 1f
     mov rdx,[\record+0xd78]
-1:  mov rax,[rip+r2_\name\()_slots+16]
+1:
+.ifc \name,driver_age
+    mov rax,r9                 /* this driver's native decision tick */
+.else
+    mov rax,[rip+r2_\name\()_slots+16]
     mov rax,[rax]
+.endif
     sub rax,rdx
     cmp rax,\limit
     jbe 2f
     save
     mov rcx,\record
-    mov r8,[rip+r2_\name\()_slots+16]
-    mov r8,[r8]
+    lea r8,[rax+rdx]           /* same tick used for the expiration check */
     mov r9d,\limit
     call [rip+r2_\name\()_slots]
     mov [rsp+0xa8],rax       /* saved RDX */

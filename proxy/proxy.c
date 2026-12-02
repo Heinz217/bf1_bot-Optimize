@@ -1422,7 +1422,7 @@ typedef struct {
 static RouteReply route_reply[256];
 static SRWLOCK route_reply_lock=SRWLOCK_INIT;
 
-static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, int result) {
+static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
   if (bot>=256) return;
   Addr entity;
   unsigned generation;
@@ -1432,8 +1432,10 @@ static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, 
   memcpy(&goal,record+0xc50,sizeof(goal));
   AcquireSRWLockExclusive(&route_reply_lock);
   RouteReply *r=&route_reply[bot];
-  if (r->entity!=entity || r->generation!=generation || r->goal!=goal || tick<r->reply_tick)
-    *r=(RouteReply){.entity=entity,.generation=generation,.goal=goal};
+  if (r->entity!=entity || r->generation!=generation || tick<r->reply_tick)
+    *r=(RouteReply){.entity=entity,.generation=generation};
+  /* A new goal invalidates the old reply, but cannot renew an unmoving vehicle's grace. */
+  r->goal=goal;
   r->reply_tick=tick;
   r->result=result;
   ReleaseSRWLockExclusive(&route_reply_lock);
@@ -1441,7 +1443,7 @@ static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, 
 
 /* Return an effective timestamp for this exit decision only. A repeated route
    query must never buy another window while native progress stays unchanged. */
-static uint64_t route_exit_stamp(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
+static uint64_t route_exit_stamp_calc(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
   const Addr offset=(Addr)record-(repair_mod+0x522d10);
   if (offset>=256u*0xf30 || offset%0xf30 || now<progress || now-progress<=limit) return progress;
   Addr entity;
@@ -1457,11 +1459,13 @@ static uint64_t route_exit_stamp(const BYTE *record, uint64_t progress, uint64_t
   RouteReply *r=&route_reply[offset/0xf30];
   uint64_t stamp=progress;
   if (r->entity==entity && r->generation==generation && r->goal==goal && now>=r->reply_tick) {
-    /* -2 is an outstanding request (15-tick poll). Zero points is retried in
-       180 ticks. A positive result needs a waypoint still available to drive. */
-    bool waiting=(r->result==-2 && now-r->reply_tick<=30) ||
-                 (r->result==0 && count==0 && now-r->reply_tick<=195);
-    bool delivered=r->result>0 && waypoint>=0 && waypoint<count && now-r->reply_tick<=180;
+    /* -1 means queued or busy (retry next tick); -2 means deferred (retry in 15).
+       Allow 15 extra ticks for the driver to poll before a passenger checks. */
+    uint64_t age=now-r->reply_tick;
+    bool waiting=count>=0 && waypoint>=count &&
+                 ((r->result==-1 && age<=16) || (r->result==-2 && age<=30) ||
+                  (r->result==0 && count==0 && age<=195));
+    bool delivered=r->result>0 && waypoint>=0 && waypoint<count && age<=180;
     if (r->progress_tick!=progress) {
       r->progress_tick=progress;
       r->first_hold[0]=r->first_hold[1]=0;
@@ -1651,6 +1655,19 @@ static void repair_repush_calc(unsigned bot, unsigned native_try, const SpotVec 
 }
 
 /* v3.5 relay wrappers: one QPC pair each so the 30 s perf_stats stays one line. */
+static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, int result) {
+  LONG64 t = spot_enter();
+  repair_route_reply_calc(record,bot,tick,result);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+}
+static uint64_t route_exit_stamp(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
+  LONG64 t = spot_enter();
+  uint64_t stamp=route_exit_stamp_calc(record,progress,now,limit);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+  return stamp;
+}
 static BYTE repair_wait_crew(const CrewSnapshot *v, unsigned team) {
   LONG64 t = spot_enter();
   BYTE out = repair_wait_crew_calc(v, team);
