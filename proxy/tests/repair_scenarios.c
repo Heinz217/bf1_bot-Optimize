@@ -147,6 +147,12 @@ int main(void) {
   assert(!repair_wait_crew(&v,1)); // never occupied
   SeatGrace *state=seat_state(&v,wall);
   state->human_at=wall; state->vacant_at=0;
+  /* Simultaneously observed vehicles can hash to the same entry. Neither
+     driver's grace period may restart while the other hull is sampled. */
+  CrewSnapshot other=v;
+  other.entity^=0x400;
+  assert(seat_state(&other,wall)!=state);
+  assert(seat_state(&v,wall)==state && state->human_at==wall);
   assert(repair_wait_crew(&v,1));
   wall+=2501;
   assert(!repair_wait_crew(&v,1)); // stock search resumes after grace

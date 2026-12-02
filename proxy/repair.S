@@ -133,6 +133,30 @@ begin wait_crew
     jmp [rip+r2_wait_crew_slots+24]
 slots wait_crew,4
 
+/* A positive native eligibility result is an actual passenger entrance.
+   Use the same successful-foot-task cleanup after confirming occupancy. */
+begin board_crew
+    test esi,esi
+    jz 1f
+    js 2f
+    cmp r14d,2
+    jne 2f
+    save
+    mov ecx,r15d
+    lea rdx,[rbp-0x10]
+    mov r8,[rbp-0x70]
+    mov r9d,esi
+    call [rip+r2_board_crew_slots]
+    test al,al
+    jz 3f
+    restore
+    xor esi,esi
+    jmp [rip+r2_board_crew_slots+24]
+3:  restore
+2:  jmp [rip+r2_board_crew_slots+16]
+1:  jmp [rip+r2_board_crew_slots+8]
+slots board_crew,4
+
 begin takeover
     save
     movzx ecx,dil
@@ -166,9 +190,7 @@ begin unstick
 2:  jmp [rip+r2_unstick_slots+16]
 slots unstick,3
 
-/* The ordinary driver retries the same heading when a nominally clear exit
-   produces no movement. Change only the order of its three stock probe angles.
-   RBP already points to the angle array, R14 to the native driver record. */
+/* RBP points to the three probe angles, R14 to the native driver record. */
 begin escape_angles
     mov dword ptr [rbp+8],0x3f800000
     test r12b,r12b
@@ -177,6 +199,16 @@ begin escape_angles
     mov rax,[rip+r2_escape_angles_slots+16]
     cmp [rsp+0x120],rax       /* return to the ordinary driver's escape call */
     jne 1f
+    /* The driver at 95788 vetoes forward escape while forward traffic is
+       blocking. Search the stock reverse candidates once, then its last
+       short reverse probe. A failed probe still follows the stock branches. */
+    cmp word ptr [r14+0xd4d],0x0101
+    jne 4f
+    lea rax,[rbp-0x1c]       /* first full-distance direction, original RSP+34h */
+    cmp r13,rax
+    jne 5f
+    mov bl,1
+4:
     mov eax,[r14+0xd64]
     sub eax,3
     jb 1f
@@ -190,7 +222,41 @@ begin escape_angles
     /* Angle 2 is already 0.55 radians. The native loop tries both signs. */
 1:  pop rax
 2:  jmp [rip+r2_escape_angles_slots+8]
-slots escape_angles,3
+5:  lea rbx,[rbp-0x17]       /* last short-distance direction, original RSP+39h */
+    mov r15b,1               /* current short probe direction: reverse */
+    pop rax
+    jmp [rip+r2_escape_angles_slots+24]
+slots escape_angles,4
+
+/* Both probe call sites already marshal the range, direction and angle for
+   d8d50. Supply the world heading as argument 6 only for ordinary drivers. */
+begin escape_probe
+    test r12b,r12b
+    jnz 1f
+    mov rax,[rip+r2_escape_probe_slots+24]
+    cmp [rsp+0x118],rax
+    jne 1f
+    movaps xmm0,xmm13
+    addss xmm0,[rsp+0x20]
+    movss [rsp+0x28],xmm0
+    call [rip+r2_escape_probe_slots]
+    jmp [rip+r2_escape_probe_slots+8]
+1:  call [rip+r2_escape_probe_slots+16]
+    jmp [rip+r2_escape_probe_slots+8]
+slots escape_probe,4
+
+/* All translational probes have already failed. The turn-only fallback would
+   issue full forward throttle even with a confirmed physical wall ahead. */
+begin escape_last_turn
+    cmp byte ptr [rsi+0xc95],0
+    jne 1f
+    cmp dword ptr [rsi+0xdf8],1
+    jne 1f
+    xor eax,eax
+    jmp [rip+r2_escape_last_turn_slots+8]
+1:  call [rip+r2_escape_last_turn_slots+16]
+    jmp [rip+r2_escape_last_turn_slots+8]
+slots escape_last_turn,3
 
 begin route_reply
     save

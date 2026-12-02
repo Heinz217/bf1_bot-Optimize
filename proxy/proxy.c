@@ -1247,7 +1247,8 @@ static void vehicle_watchdog(void) {
 }
 
 enum { R2_TAKEOVER, R2_PROMOTE, R2_UNSTUCK, R2_SPAWN, R2_REPUSH,
-       R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_CREW_HOLD, R2_DRIVER_HOLD, R2_NSTATS };
+       R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_CREW_HOLD, R2_DRIVER_HOLD, R2_BOARD_CREW,
+       R2_REJOIN_REJECT, R2_CORNER_LEG, R2_ESCAPE_NO_PROGRESS, R2_NSTATS };
 static bool repair_unstuck, repair_ops;
 static unsigned repair_delay_ms;
 /* Unstuck tuning (bf1bot_tweaks.ini [vehicles]); defaults match the shipped INI. */
@@ -1283,9 +1284,11 @@ static void repair_summary(void) {
   LONG count[R2_NSTATS];
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
   plog("v35_stats takeover=%ld seat_promote=%ld veh_unstuck=%ld unstuck_ok=%ld wait_crew=%ld "
-       "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld crew_route_grace=%ld driver_route_grace=%ld",
+       "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld crew_route_grace=%ld driver_route_grace=%ld board_crew=%ld "
+       "rejoin_turn_reject=%ld corner_detour_leg=%ld escape_no_progress=%ld",
        count[R2_TAKEOVER],count[R2_PROMOTE],count[R2_UNSTUCK],count[R2_UNSTUCK_OK],
-       count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT],count[R2_CREW_HOLD],count[R2_DRIVER_HOLD]);
+       count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT],count[R2_CREW_HOLD],count[R2_DRIVER_HOLD],count[R2_BOARD_CREW],
+       count[R2_REJOIN_REJECT],count[R2_CORNER_LEG],count[R2_ESCAPE_NO_PROGRESS]);
 }
 
 static float distance_xz2(SpotVec a, SpotVec b) {
@@ -1299,12 +1302,23 @@ static SeatGrace seat_grace[64];
 
 static SeatGrace *seat_state(const CrewSnapshot *v, ULONGLONG now) {
   Addr world = world_now(repair_mod);
-  SeatGrace *s = seat_grace + (((v->entity >> 4) ^ (v->entity >> 13)) & 63);
-  if (!world || s->world != world || s->vehicle != v->entity || s->seats != v->seats ||
-      now - s->seen > 12000)
-    *s = (SeatGrace){.world=world,.vehicle=v->entity,.seats=v->seats};
-  s->seen = now;
-  return s;
+  unsigned start=(unsigned)((v->entity >> 4) ^ (v->entity >> 13));
+  SeatGrace *oldest=seat_grace+(start & 63);
+  for (unsigned i=0; i<64; ++i) {
+    SeatGrace *s=seat_grace+((start+i) & 63);
+    if (!s->vehicle) { oldest=s; break; }
+    if (s->vehicle==v->entity) {
+      if (world && world==s->world && v->seats==s->seats && now-s->seen<=12000) {
+        s->seen=now;
+        return s;
+      }
+      oldest=s;
+      break;
+    }
+    if (s->seen<oldest->seen) oldest=s;
+  }
+  *oldest=(SeatGrace){.world=world,.vehicle=v->entity,.seats=v->seats,.seen=now};
+  return oldest;
 }
 
 static bool crew_ground_m(const CrewSnapshot *v, unsigned team, Addr mod, CrewMemo *m) {
@@ -1347,9 +1361,8 @@ static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame
   s->vacant_at=0;
 }
 
-/* Let embarked crew have first refusal; stock scans still own route and native entry. */
-static BYTE repair_wait_crew_calc(const CrewSnapshot *v, unsigned team) {
-  if (!crew_ground_m(v,team,repair_mod,NULL) || seat_occupant(v,0)!=0) return 0;
+/* Called after validating a friendly ground vehicle with a vacant driver. */
+static BYTE crew_has_priority(const CrewSnapshot *v) {
   ULONGLONG now=GetTickCount64();
   SeatGrace *s=seat_state(v,now);
   if (!s->vacant_at) s->vacant_at=now;
@@ -1372,7 +1385,37 @@ static BYTE repair_wait_crew_calc(const CrewSnapshot *v, unsigned team) {
   return 0;
 }
 
+static BYTE repair_wait_crew_calc(const CrewSnapshot *v, unsigned team) {
+  return crew_ground_m(v,team,repair_mod,NULL) && seat_occupant(v,0)==0 && crew_has_priority(v);
+}
+
 typedef BYTE (*NativeSeatEnter)(Addr,Addr,unsigned);
+
+/* The foot approach has already checked distance, height, combat area and the
+   engine's offered seat. Some hull entrances offer only a side seat. */
+static BYTE repair_board_crew(unsigned bot, const CrewSnapshot *v, Addr player, unsigned seat) {
+  unsigned roster=spot_int(repair_mod+0xbadc18);
+  if (!player || !seat || seat>=v->count || bot>=roster || roster>255 ||
+      spot_ptr(repair_mod+0xbb1c00+8*bot)!=player) return 0;
+  unsigned team=spot_int(player+0x1c34);
+  Addr soldier=spot_ptr(player+0x1d18), attached=spot_ptr(player+0x1d38), controlled=spot_ptr(player+0x1d58);
+  if (!soldier || (attached && attached!=soldier) || (controlled && controlled!=soldier) ||
+      !crew_ground_m(v,team,repair_mod,NULL) ||
+      seat_occupant(v,0)!=0 || seat_occupant(v,seat)!=0 || !seat_engine_ready() ||
+      crew_has_priority(v)) return 0;
+  NativeSeatEnter enter=(NativeSeatEnter)(spot_game+0xd461d0);
+  if (!enter(player,v->entity,seat) || spot_ptr(player+0x1d38)!=v->entity ||
+      spot_int(player+0x1d30)!=seat || seat_occupant(v,seat)!=player) return 0;
+
+  /* A crew member with an empty driver seat would otherwise request exit on
+     its first mounted tick, before the human priority / seat retry expires. */
+  uint64_t now=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED);
+  uint64_t *exit_tick=(uint64_t *)(repair_mod+0x7f38a0+bot*0x680+0x50);
+  uint64_t earliest=now+((repair_delay_ms+1200)*30+999)/1000;
+  if (*exit_tick<earliest) *exit_tick=earliest;
+  repair_metric(R2_BOARD_CREW);
+  return 1;
+}
 
 static BYTE promote_to_driver(const CrewSnapshot *v, Addr player, ULONGLONG now,
                               NativeSeatEnter enter) {
@@ -1402,6 +1445,17 @@ static void repair_takeover_count_calc(unsigned confirmed, unsigned vehicle_clas
   if (confirmed && vehicle_class==2) repair_metric(R2_TAKEOVER);
 }
 
+typedef struct { uint64_t expires; float heading; BYTE reverse; } FailedEscape;
+typedef struct {
+  SpotVec origin,target,blocked_at;
+  uint64_t until,last_tick,remember_until;
+  unsigned goal,samples,next;
+  float heading,start_error;
+  BYTE reverse;
+  bool advanced;
+  FailedEscape failed[6];
+} EscapeFeedback;
+
 typedef struct {
   Addr world,key;
   SpotVec obstruction, move_from, last_pos;
@@ -1411,6 +1465,7 @@ typedef struct {
   unsigned long long stall_ms;
   unsigned char phase;      /* 0 idle, 1 reversing, 2 following native steering */
   float turn, spd0, spd1, dist2;
+  EscapeFeedback escapes;
 } VehicleRecovery;
 static VehicleRecovery vehicle_recovery[256];
 
@@ -1421,12 +1476,52 @@ typedef struct {
   Addr entity;
   unsigned generation, slot_key;
   int goal, result;
+  bool short_leg;
+  SpotVec short_end;
   uint64_t reply_tick, progress_tick, first_hold[2];
 } RouteReply;
 static RouteReply route_reply[256];
 static SRWLOCK route_reply_lock=SRWLOCK_INIT;
+typedef struct {
+  Addr owner;
+  unsigned generation,slot_key;
+  int goal,count;
+  uint64_t tick;
+  SpotVec next[2];
+} RejectedCorner;
+static RejectedCorner rejected_corner[256];
+static unsigned char corner_pending[256];
 
-static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
+/* 94284 is reached only after a definitive native sweep rejection. Capture
+   neighbouring points before the stock driver releases its reservation and
+   clears the route. The blocked corner stays in the native avoidance list. */
+static void remember_rejected_corner(unsigned bot) {
+  if (bot<256) {
+    const BYTE *record=(const BYTE *)(repair_mod+0x522d10+bot*0xf30);
+    RejectedCorner c={0};
+    int cursor,count;
+    memcpy(&cursor,record+0xc58,sizeof(cursor));
+    memcpy(&count,record+0xc54,sizeof(count));
+    memcpy(&c.owner,record,sizeof(c.owner));
+    memcpy(&c.generation,record+8,sizeof(c.generation));
+    memcpy(&c.slot_key,record+0xdc0,sizeof(c.slot_key));
+    memcpy(&c.goal,record+0xc50,sizeof(c.goal));
+    memcpy(&c.tick,(const void *)(repair_mod+MOD_TICK),sizeof(c.tick));
+    if (c.owner && c.goal>=0 && cursor>=0 && count>1 && count<=256 && cursor<count-1 &&
+        !record[0xc97] && !record[0xdc4] && !record[0xea2] && !record[0xf11]) {
+      c.count=count-cursor-1;
+      if (c.count>2) c.count=2;
+      memcpy(c.next,record+0x3c+(cursor+1)*sizeof(SpotVec),c.count*sizeof(SpotVec));
+    }
+    AcquireSRWLockExclusive(&route_reply_lock);
+    rejected_corner[bot]=c;
+    __atomic_store_n(corner_pending+bot,c.count!=0,__ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&route_reply_lock);
+  }
+  ((void (*)(unsigned))(repair_mod+0x110a80))(bot);
+}
+
+static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick, int result, bool short_leg) {
   if (bot>=256 || (Addr)record!=repair_mod+0x522d10+bot*0xf30) return;
   Addr entity;
   unsigned generation, slot_key;
@@ -1453,7 +1548,14 @@ static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t t
   r->goal=goal;
   r->reply_tick=tick;
   r->result=result;
+  r->short_leg=short_leg;
+  __atomic_store_n(corner_pending+bot,0,__ATOMIC_RELEASE);
+  if (short_leg) memcpy(&r->short_end,record+0x3c,sizeof(r->short_end));
   ReleaseSRWLockExclusive(&route_reply_lock);
+}
+
+static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
+  remember_route_reply(record,bot,tick,result,false);
 }
 
 /* Return an effective timestamp for this exit decision only. A repeated route
@@ -1513,26 +1615,39 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   unsigned generation, slot_key;
   int objective,count;
   memcpy(&until,record+0xdd0,sizeof(until));
-  if (!until || record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11]) return goal;
+  if (record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11]) return goal;
   memcpy(&now,(const void *)(repair_mod+MOD_TICK),sizeof(now));
+  if (until && now>=until) return goal;
+  if (!until) {
+    /* 94365..94377 clears count, cursor and partial, and makes the next
+       search due on the tick that the hull reaches the partial end. */
+    uint64_t due;
+    memcpy(&due,record+0xc68,sizeof(due));
+    if (record[0xd4f] || now<due || now-due>30) return goal;
+  }
   memcpy(&entity,record,sizeof(entity));
   memcpy(&generation,record+8,sizeof(generation));
   memcpy(&slot_key,record+0xdc0,sizeof(slot_key));
   memcpy(&objective,record+0xc50,sizeof(objective));
   memcpy(&count,record+0xc54,sizeof(count));
-  if (objective<0 || count || !entity || hull->entity!=entity || now>=until ||
+  if (objective<0 || count || !entity || hull->entity!=entity ||
       generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED)) return goal;
   AcquireSRWLockShared(&route_reply_lock);
   const RouteReply reply=route_reply[bot];
   ReleaseSRWLockShared(&route_reply_lock);
-  if (reply.entity!=entity || reply.generation!=generation || reply.slot_key!=slot_key || reply.result!=0 ||
-      now<reply.reply_tick || until-reply.reply_tick!=180) return goal;
+  if (reply.entity!=entity || reply.generation!=generation || reply.slot_key!=slot_key || now<reply.reply_tick)
+    return goal;
+  if (until) {
+    if (reply.result!=0 || until-reply.reply_tick!=180) return goal;
+  } else if (!reply.short_leg || reply.goal!=objective || !(distance_xz2(*from,reply.short_end)<36.0f)) {
+    return goal;
+  }
   float dx=goal->x-from->x, dz=goal->z-from->z;
   float distance2=dx*dx+dz*dz;
   if (!isfinite(distance2) || !isfinite(from->y) || !isfinite(goal->y)) return goal;
   /* A failed search suppresses even a different objective while the hull
      stays within 12 m. Leave one native poll interval between retries. */
-  if (objective!=reply.goal && now-reply.reply_tick>=30)
+  if (until && objective!=reply.goal && now-reply.reply_tick>=30)
     memset(record+0xdd0,0,sizeof(until));
   if (distance2<=120.0f*120.0f) return goal;
   /* Two native leg lengths keep the waypoint marked as partial. Interpolate
@@ -1544,13 +1659,68 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   return isfinite(intermediate->y) ? intermediate : goal;
 }
 
+typedef BYTE (*LocalLeg)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
+typedef BYTE (*RouteTurn)(const SpotVec *,float,float,float,float,float,Addr);
+
+static bool try_corner_leg(unsigned bot,const CrewSnapshot *hull,const SpotVec *from,LocalLeg native) {
+  if (bot>=256 || !__atomic_load_n(corner_pending+bot,__ATOMIC_ACQUIRE)) return false;
+  AcquireSRWLockExclusive(&route_reply_lock);
+  RejectedCorner c=rejected_corner[bot];
+  bool pending=__atomic_exchange_n(corner_pending+bot,0,__ATOMIC_ACQ_REL);
+  ReleaseSRWLockExclusive(&route_reply_lock);
+  if (!pending) return false;
+  BYTE *record=(BYTE *)(repair_mod+0x522d10+bot*0xf30);
+  Addr owner;
+  unsigned generation,slot;
+  int objective;
+  uint64_t plan,now,active_route;
+  memcpy(&owner,record,sizeof(owner));
+  memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&slot,record+0xdc0,sizeof(slot));
+  memcpy(&objective,record+0xc50,sizeof(objective));
+  memcpy(&plan,record+0xc68,sizeof(plan));
+  memcpy(&now,(const void *)(repair_mod+MOD_TICK),sizeof(now));
+  memcpy(&active_route,record+0xc54,sizeof(active_route));
+  if (owner!=c.owner || owner!=hull->entity || objective!=c.goal || slot!=c.slot_key ||
+      generation!=c.generation || generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED) ||
+      active_route || now<c.tick || now-c.tick>45 || plan!=c.tick+45 ||
+      record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11]) return false;
+  SpotVec low,high,facing;
+  memcpy(&low,(const BYTE *)hull+0x60,sizeof(low));
+  memcpy(&high,(const BYTE *)hull+0x70,sizeof(high));
+  memcpy(&facing,(const BYTE *)hull+0x40,sizeof(facing));
+  float width=fmaxf(fabsf(low.x),fabsf(high.x)),length=fmaxf(fabsf(low.z),fabsf(high.z));
+  if (!(width>1.9f && length>4.0f && isfinite(high.y) && isfinite(low.y) &&
+        isfinite(facing.x) && isfinite(facing.z) && hypotf(facing.x,facing.z)>0.1f)) return false;
+  SpotVec pivot={from->x,from->y+low.y,from->z};
+  float yaw=-atan2f(facing.x,facing.z);
+  RouteTurn turn=(RouteTurn)(repair_mod+0x3de10);
+  for (int i=0;i<c.count;i++) {
+    const SpotVec *p=c.next+i;
+    float dx=p->x-from->x,dz=p->z-from->z,d2=dx*dx+dz*dz;
+    /* Match the native local-leg minimum and rejoin maximum distance. */
+    if (!(d2>=49 && d2<=576 && isfinite(p->y) && isfinite(pivot.y))) continue;
+    if (turn(&pivot,width+0.15f,length+0.15f,high.y,yaw,-atan2f(dx,dz),repair_mod+0xb61a0) &&
+        native(bot,hull,from,p)) {
+      /* Even a neighbour within 22 m is intermediate to the strategic goal. */
+      record[0xd4f]=1;
+      repair_metric(R2_CORNER_LEG);
+      return true;
+    }
+  }
+  return false;
+}
+
 static BYTE repair_local_route(unsigned bot, const CrewSnapshot *hull,
                                const SpotVec *from, const SpotVec *goal) {
-  typedef BYTE (*LocalLeg)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
   LocalLeg native=(LocalLeg)(repair_mod+0x13e340);
   SpotVec intermediate;
-  goal=local_route_target(bot,hull,from,goal,&intermediate);
-  BYTE accepted=native(bot,hull,from,goal);
+  bool detour=try_corner_leg(bot,hull,from,native);
+  BYTE accepted=detour;
+  if (!detour) {
+    goal=local_route_target(bot,hull,from,goal,&intermediate);
+    accepted=native(bot,hull,from,goal);
+  }
   /* 13e7fd installs one actual waypoint on success. The A* reply hook never
      sees this path, so expose the delivered leg to the existing exit checks. */
   if (accepted && bot<256) {
@@ -1559,9 +1729,51 @@ static BYTE repair_local_route(unsigned bot, const CrewSnapshot *hull,
     uint64_t tick;
     memcpy(&owner,record,sizeof(owner));
     memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
-    if (owner==hull->entity) repair_route_reply_calc(record,bot,tick,1);
+    if (owner==hull->entity) remember_route_reply(record,bot,tick,1,(detour || goal==&intermediate) && record[0xd4f]);
   }
   return accepted;
+}
+
+/* The stock rejoin validator checks the straight shortcut only. The next
+   corner is checked after committing the new approach direction. A failed
+   heavy-hull turn then discards the whole route and blocks its cell for 900
+   ticks. Check that same swept turn before committing the shortcut. */
+static BYTE repair_route_rejoin(unsigned bot, const CrewSnapshot *hull, const SpotVec *from, const SpotVec *target) {
+  typedef BYTE (*Straight)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
+  Straight straight=(Straight)(repair_mod+0xd7330);
+  if (!straight(bot,hull,from,target)) return 0;
+  if (bot>=256) return 1;
+  const BYTE *record=(const BYTE *)(repair_mod+0x522d10+bot*0xf30);
+  int count,goal;
+  unsigned generation;
+  Addr owner;
+  memcpy(&count,record+0xc54,sizeof(count));
+  memcpy(&goal,record+0xc50,sizeof(goal));
+  memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&owner,record,sizeof(owner));
+  Addr offset=(Addr)target-((Addr)record+0x3c);
+  if (count<2 || count>256 || offset%sizeof(SpotVec) || offset>=(unsigned)(count-1)*sizeof(SpotVec) ||
+      !owner || owner!=hull->entity || goal<0 || record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11] ||
+      generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED)) return 1;
+  /* Same shape, sharpness, padding and yaw convention as 93f7e..9413a. */
+  SpotVec low,high;
+  memcpy(&low,(const BYTE *)hull+0x60,sizeof(low));
+  memcpy(&high,(const BYTE *)hull+0x70,sizeof(high));
+  float width=fmaxf(fabsf(low.x),fabsf(high.x)), length=fmaxf(fabsf(low.z),fabsf(high.z));
+  if (!(width>1.9f && length>4.0f)) return 1;
+  SpotVec next;
+  memcpy(&next,(const BYTE *)target+sizeof(SpotVec),sizeof(next));
+  float ax=target->x-from->x, az=target->z-from->z, bx=next.x-target->x, bz=next.z-target->z;
+  float speed;
+  memcpy(&speed,record+0xc3c,sizeof(speed));
+  float approach=hypotf(ax,az);
+  if (!(approach<2.0f*speed+3.0f*length)) return 1;
+  float norms=approach*hypotf(bx,bz);
+  if (!(norms>0.1f && ax*bx+az*bz<0.8f*norms)) return 1;
+  RouteTurn turn=(RouteTurn)(repair_mod+0x3de10);
+  BYTE clear=turn(target,width+0.15f,length+0.15f,high.y,-atan2f(ax,az),-atan2f(bx,bz),repair_mod+0xb61a0);
+  if (!clear) repair_metric(R2_REJOIN_REJECT);
+  return clear;
 }
 
 static uint64_t drive_pair(float throttle, float steer) {
@@ -1569,6 +1781,84 @@ static uint64_t drive_pair(float throttle, float steer) {
   const float pair[]={throttle,steer};
   memcpy(&data,pair,sizeof(data));
   return data;
+}
+
+static float hull_heading_error(const CrewSnapshot *hull,float heading) {
+  SpotVec forward;
+  memcpy(&forward,(const BYTE *)hull+0x40,sizeof(forward));
+  if (!isfinite(forward.x) || !isfinite(forward.z) ||
+      forward.x*forward.x+forward.z*forward.z<0.01f) return NAN;
+  return fabsf(remainderf(heading+atan2f(forward.x,forward.z),6.2831853f));
+}
+
+/* Measure an actually commanded native manoeuvre. Translation or turning
+   toward its intended heading both count as progress. */
+static void observe_native_escape(EscapeFeedback *f,const BYTE *r,const CrewSnapshot *hull,
+                                  uint64_t tick,uint64_t until,float throttle) {
+  SpotVec target;
+  memcpy(&target,r+0x30,sizeof(target));
+  unsigned goal=*(const unsigned *)(r+0xc50);
+  if ((f->until || f->remember_until) && (f->goal!=goal || tick<f->last_tick ||
+      distance_xz2(f->target,target)>16.0f || (f->remember_until &&
+      (tick>=f->remember_until || distance_xz2(f->blocked_at,hull->pos)>=4.0f)))) *f=(EscapeFeedback){0};
+  if (f->until && !f->advanced) {
+    float error=hull_heading_error(hull,f->heading);
+    if (tick-f->last_tick>2 || !isfinite(error)) f->advanced=true;
+    else if (distance_xz2(f->origin,hull->pos)>=0.5625f || f->start_error-error>=0.25f) {
+      f->advanced=true;
+      if (f->remember_until) { memset(f->failed,0,sizeof(f->failed)); f->remember_until=0; }
+    }
+  }
+  if (f->until && (f->until!=until || tick>=f->until)) {
+    if (tick>=f->until && tick-f->until<=2 && f->samples>=18 && !f->advanced) {
+      repair_metric(R2_ESCAPE_NO_PROGRESS);
+      f->remember_until=tick+900;
+      f->blocked_at=f->origin;
+      f->failed[f->next]=(FailedEscape){f->remember_until,f->heading,f->reverse};
+      f->next=(f->next+1)%6;
+    }
+    f->until=0;
+  }
+  if (until<=tick) return;
+  BYTE reverse=r[0xc96];
+  if (!f->until) {
+    if (reverse>1 || !isfinite(*(const float *)(r+0xc90))) return;
+    f->until=until; f->origin=hull->pos; f->heading=*(const float *)(r+0xc90);
+    f->reverse=reverse; f->samples=0;
+    f->start_error=hull_heading_error(hull,f->heading);
+    /* Ignore a manoeuvre first seen partway through. Full and short native
+       probes get 65/87 and 45 ticks; the driver's last turn gets 27. */
+    uint64_t span=until-tick;
+    f->advanced=!isfinite(f->start_error) || (span!=65 && span!=87 && span!=45 && span!=27);
+    f->target=target; f->goal=goal;
+    f->last_tick=tick-1;
+  }
+  if (tick!=f->last_tick && (reverse ? throttle<=-0.5f : throttle>=0.5f)) ++f->samples;
+  f->last_tick=tick;
+}
+
+static BYTE escape_area(unsigned bot,const CrewSnapshot *hull,float range,BYTE reverse,float angle,float heading) {
+  if (bot<256) {
+    const VehicleRecovery *s=vehicle_recovery+bot;
+    const EscapeFeedback *f=&s->escapes;
+    uint64_t tick=*(const uint64_t *)(repair_mod+MOD_TICK);
+    if (f->remember_until>tick && hull->entity==s->key && s->world==world_now(repair_mod) &&
+        distance_xz2(f->blocked_at,hull->pos)<4.0f) {
+      const BYTE *r=(const BYTE *)(repair_mod+0x522d10+bot*0xf30);
+      SpotVec target;
+      memcpy(&target,r+0x30,sizeof(target));
+      if (s->generation==*(const unsigned *)(r+8) && s->assignment==*(const unsigned *)(r+0xdc0) &&
+          f->goal==*(const unsigned *)(r+0xc50) && distance_xz2(f->target,target)<=16.0f) {
+        for (unsigned i=0;i<6;i++) {
+          const FailedEscape *a=f->failed+i;
+          if (a->expires>tick && a->reverse==reverse &&
+              fabsf(remainderf(heading-a->heading,6.2831853f))<0.22f) return 0;
+        }
+      }
+    }
+  }
+  return ((BYTE (*)(unsigned,const CrewSnapshot *,float,BYTE,float))(repair_mod+0xd8d50))
+      (bot,hull,range,reverse,angle);
 }
 
 static void recovery_end(VehicleRecovery *s, unsigned bot, ULONGLONG now, bool interrupted) {
@@ -1611,6 +1901,9 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   uint64_t tick, native_escape_until;
   memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
   memcpy(&native_escape_until,r+0xc80,sizeof(native_escape_until));
+  if ((native_escape_until>tick || s->escapes.until || s->escapes.remember_until) &&
+      hull && hull->entity==vehicle && isfinite(hull->pos.x) && isfinite(hull->pos.z))
+    observe_native_escape(&s->escapes,r,hull,tick,native_escape_until,throttle);
   bool inactive=r[0xea2] || r[0xc97] || r[0xdc4] || waypoint<0 || waypoint>=routes ||
                 tick<native_escape_until || !(throttle>=0.15f);
   bool candidate=!inactive && now>=s->cooldown_until &&
@@ -1815,9 +2108,9 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
 }
 
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
-R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
+R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(board_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
-R2_DECL(escape_angles);
+R2_DECL(escape_angles); R2_DECL(escape_probe); R2_DECL(escape_last_turn);
 R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
@@ -1836,11 +2129,17 @@ typedef struct {
 static GameplayHook repair_hooks[] = {
  {0x85181,5,1,"\xe8\x6a\x60\x06\x00",R2_VENEER(promote),(Addr)repair_promote,{0x85186,0x85548},{0}},
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
+ {0x6d128,8,1,"\x85\xf6\x0f\x85\x18\x01\x00\x00",R2_VENEER(board_crew),(Addr)repair_board_crew,{0x6d130,0x6d248,0x6d212},{0}},
  {0x6d208,5,1,"\xe8\xd3\x85\x05\x00",R2_VENEER(takeover),(Addr)repair_takeover_count,{0xc57e0,0x6d20d},{0}},
  {0x96002,12,2,"\x44\x0f\x2e\xfb\x7a\x06\x0f\x84\xd7\x00\x00\x00",R2_VENEER(unstick),(Addr)repair_drive,{0x9600e,0x960e5},{0}},
- {0xd6da5,8,2,"\xc7\x44\x24\x58\x00\x00\x80\x3f",R2_VENEER(escape_angles),0,{0xd6dad,0x95696},{0}},
+ {0xd6da5,8,2,"\xc7\x44\x24\x58\x00\x00\x80\x3f",R2_VENEER(escape_angles),0,{0xd6dad,0x95696,0xd6f23},{0}},
+ {0xd6e3e,5,2,"\xe8\x0d\x1f\x00\x00",R2_VENEER(escape_probe),(Addr)escape_area,{0xd6e43,0xd8d50,0x95696},{0}},
+ {0xd6f72,5,2,"\xe8\xd9\x1d\x00\x00",R2_VENEER(escape_probe),(Addr)escape_area,{0xd6f77,0xd8d50,0x95696},{0}},
+ {0x956f9,5,2,"\xe8\x02\x3b\x04\x00",R2_VENEER(escape_last_turn),0,{0x956fe,0xd9200},{0}},
  {0x93581,5,2,"\x83\xff\xfe\x75\x10",R2_VENEER(route_reply),(Addr)repair_route_reply,{0x93586,0x93596},{0}},
  {0x933cb,5,2,"\xe8\x70\xaf\x0a\x00",R2_VENEER(p1_call),(Addr)repair_local_route,{0x933d0},{0}},
+ {0x93a5f,5,2,"\xe8\xcc\x38\x04\x00",R2_VENEER(p1_call),(Addr)repair_route_rejoin,{0x93a64},{0}},
+ {0x94284,5,2,"\xe8\xf7\xc7\x07\x00",R2_VENEER(p1_call),(Addr)remember_rejected_corner,{0x94289},{0}},
  {0x85850,7,2,"\x48\x8b\x91\x80\x0d\x00\x00",R2_VENEER(crew_age),(Addr)route_exit_stamp,{0x85863,MOD_TICK},{0}},
  {0x9669f,7,2,"\x48\x8b\x96\x80\x0d\x00\x00",R2_VENEER(driver_age),(Addr)route_exit_stamp,{0x966b2,MOD_TICK},{0}},
  {0x128c52,8,4,"\x85\xf6\x0f\x88\x84\x01\x00\x00",R2_VENEER(spawn),(Addr)repair_spawn,{0x128c5a,0x128dde},{0}},

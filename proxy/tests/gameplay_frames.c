@@ -417,6 +417,214 @@ static void test_team_response(void) {
   puts("PASS stock switch-team response serializer, result and actual team");
 }
 
+enum { MOTOR_BOT=7, MOTOR_SEATS=5 };
+static BYTE motor_hull[0x300], motor_seats[MOTOR_SEATS][0xc0], motor_input[0x20];
+static Addr motor_entries[MOTOR_SEATS];
+static CrewSnapshot motor_snapshot;
+static unsigned motor_enters, motor_exit_keys, motor_drive_calls, motor_clear_calls;
+static unsigned motor_passenger_calls, motor_updates;
+static int motor_result, motor_offered_seat;
+
+static int motor_eligibility(Addr soldier,Addr entity) {
+  assert(soldier==(Addr)body && entity==(Addr)motor_hull);
+  return motor_offered_seat;
+}
+static unsigned motor_fixed_team(Addr entity,unsigned team,unsigned flag) {
+  (void)team;
+  assert(entity==(Addr)motor_hull && !flag);
+  return 1;
+}
+
+static BYTE motor_enter(Addr player,Addr entity,unsigned seat) {
+  assert(player==(Addr)ally && entity==(Addr)motor_hull && seat<MOTOR_SEATS);
+  ++motor_enters;
+  if (motor_result<0) return 0;
+  if (!motor_result) return 1; /* engine accepted a request without confirming an occupant */
+  unsigned old=FIELD(unsigned,player,0x1d30);
+  if (old<MOTOR_SEATS && FIELD(Addr,motor_seats[old],0xa8)==player) FIELD(Addr,motor_seats[old],0xa8)=0;
+  assert(!FIELD(Addr,motor_seats[seat],0xa8));
+  FIELD(Addr,motor_seats[seat],0xa8)=player;
+  FIELD(Addr,player,0x1d38)=FIELD(Addr,player,0x1d58)=entity;
+  FIELD(unsigned,player,0x1d30)=seat;
+  return 1;
+}
+static BYTE motor_info(Addr entity,CrewSnapshot *out) {
+  assert(entity==(Addr)motor_hull);
+  *out=motor_snapshot;
+  return 1;
+}
+static unsigned motor_class(const char *model,const char *unused) {
+  (void)unused;
+  return !strcmp(model,motor_snapshot.model) ? 2 : 0;
+}
+static BYTE motor_other_class(const char *model) { (void)model; return 0; }
+static void motor_clear(unsigned bot,BYTE enabled) {
+  assert(bot==MOTOR_BOT && !enabled);
+  ++motor_clear_calls;
+}
+static void motor_update(unsigned bot,const CrewSnapshot *v) {
+  assert(bot==MOTOR_BOT && v->entity==(Addr)motor_hull);
+  ++motor_updates;
+}
+static BYTE motor_drive(Addr player,unsigned bot,const CrewSnapshot *v,float dt) {
+  assert(player==(Addr)ally && bot==MOTOR_BOT && v->entity==(Addr)motor_hull && dt>0);
+  assert(FIELD(unsigned,ally,0x1d30)==0 && FIELD(Addr,motor_seats[0],0xa8)==player);
+  ++motor_drive_calls;
+  return 1;
+}
+static void motor_weapon(Addr player,unsigned bot,const CrewSnapshot *v,unsigned seat,float dt) {
+  assert(player==(Addr)ally && bot==MOTOR_BOT && v->entity==(Addr)motor_hull && dt>0);
+  if (seat) ++motor_passenger_calls;
+}
+static unsigned motor_config(const char *section,const char *key,unsigned fallback,const void *unused) {
+  (void)unused;
+  assert(!strcmp(section,"Bots") && !strcmp(key,"VehicleDrive"));
+  return fallback;
+}
+static void motor_key(Addr input,unsigned key,BYTE on) {
+  assert(input==p1_mod+0xbb27f0+MOTOR_BOT*0x1000 && key==0x5bdca916 && on);
+  ++motor_exit_keys;
+}
+static void motor_schedule(Addr player,Addr soldier) {
+  assert(player==(Addr)ally && soldier==(Addr)body);
+}
+
+static BYTE *motor_ride(void) { return (BYTE *)(p1_mod+0x7f38a0+MOTOR_BOT*0x680); }
+
+static bool board_from_foot(int seat,unsigned kind) {
+  reset_frame();
+  memcpy((void *)(bp-0x10),&motor_snapshot,sizeof(motor_snapshot));
+  FIELD(Addr,bp,-0x70)=(Addr)ally;
+  FIELD(Addr,bp,-0x40)=(Addr)body;
+  motor_offered_seat=seat;
+  frame_gpr[AX]=FIELD(Addr,p1_mod,MOD_TICK); frame_gpr[DI]=(Addr)motor_entries;
+  frame_gpr[BX]=(Addr)motor_hull; frame_gpr[R12]=(Addr)motor_input;
+  frame_gpr[R13]=(Addr)motor_ride(); frame_gpr[R14]=kind; frame_gpr[R15]=MOTOR_BOT;
+  return run(0x6d0b9);
+}
+
+static void reset_motor(void) {
+  memset(motor_seats,0,sizeof(motor_seats));
+  memset(motor_ride(),0,0x680);
+  memset(motor_input,0xcc,sizeof(motor_input));
+  memset(seat_grace,0,sizeof(seat_grace));
+  FIELD(Addr,ally,0x1d18)=FIELD(Addr,ally,0x1d58)=(Addr)body;
+  FIELD(Addr,ally,0x1d38)=0;
+  FIELD(unsigned,ally,0x1d30)=0xffff;
+  FIELD(unsigned,ally,0x1c34)=1;
+  FIELD(Addr,ally,0x38)=UINT64_C(0x4246314400000008);
+  FIELD(Addr,motor_ride(),0)=(Addr)body;
+  FIELD(Addr,motor_ride(),8)=(Addr)motor_hull;
+  FIELD(unsigned,motor_ride(),0x18)=FIELD(unsigned,p1_mod,MOD_GENERATION);
+  FIELD(unsigned,motor_ride(),0x1c)=2;
+  FIELD(unsigned,motor_ride(),0x20)=FIELD(unsigned,p1_mod,0xebf410+4*MOTOR_BOT);
+  FIELD(Addr,p1_mod,MOD_TICK)=1000;
+  motor_enters=motor_exit_keys=motor_drive_calls=motor_clear_calls=motor_passenger_calls=motor_updates=0;
+  motor_result=1;
+}
+
+static void test_motor_boarding(void) {
+  repair_mod=vehicle_mod=p1_mod;
+  seat_ready_cached=1;
+  repair_delay_ms=1500;
+  FIELD(Addr,p1_mod,0xbadbe8)=(Addr)body;
+  FIELD(Addr,p1_mod,0xbb1c00+8*MOTOR_BOT)=(Addr)ally;
+  FIELD(unsigned,p1_mod,0xbadc18)=MOTOR_BOT+1;
+  for (unsigned i=0;i<MOTOR_SEATS;++i) motor_entries[i]=(Addr)motor_seats[i];
+  motor_snapshot=(CrewSnapshot){.entity=(Addr)motor_hull,.seats=(Addr)motor_entries,
+                               .count=MOTOR_SEATS,.team=1,.model="Gameplay/Vehicles/GBR_MarkV/GBR_MarkV"};
+  assert(gameplay_install(p1_mod,1,repair_hooks,R2_NHOOK,"motor-frame"));
+  STUB(p1_mod,0x6d248,frame_no);
+  STUB(p1_mod,0x6d5a8,frame_yes);
+  STUB(p1_mod,0x117f70,motor_clear);
+  STUB(p1_mod,0x104060,motor_info);
+  STUB(p1_mod,0xd22d0,motor_fixed_team);
+  STUB(p1_mod,0x730c0,motor_other_class);
+  STUB(p1_mod,0x7f4c0,motor_other_class);
+  STUB(p1_mod,0x7d6a0,motor_class);
+  STUB(p1_mod,0xeb1f0,motor_update);
+  STUB(p1_mod,0x9e360,motor_config);
+  STUB(p1_mod,0x922e0,motor_drive);
+  STUB(p1_mod,0x98250,motor_weapon);
+  STUB(p1_mod,0x139f40,motor_schedule);
+  assert(VirtualAlloc((void *)((spot_game+0xd461d0)&~(Addr)4095),4096,MEM_COMMIT,PAGE_EXECUTE_READWRITE));
+  assert(VirtualAlloc((void *)((spot_game+0x62f5a20)&~(Addr)4095),4096,MEM_COMMIT,PAGE_EXECUTE_READWRITE));
+  STUB(spot_game,0xd461d0,motor_enter);
+  STUB(spot_game,0x62f5a20,motor_eligibility);
+  STUB(spot_game,0x61b74e0,motor_key);
+  STUB(spot_game,0x61d3b70,motor_key);
+  BYTE (*mounted)(Addr,unsigned,float)=(BYTE (*)(Addr,unsigned,float))(p1_mod+0x85050);
+
+  reset_motor();
+  assert(!board_from_foot(-1,2) && !board_from_foot(3,1) && !board_from_foot(MOTOR_SEATS,2));
+  motor_snapshot.team=2;
+  assert(!board_from_foot(3,2));
+  motor_snapshot.team=1;
+  FIELD(Addr,ally,0x1d58)=(Addr)motor_hull;
+  assert(!board_from_foot(3,2));
+  FIELD(Addr,ally,0x1d58)=(Addr)body;
+  FIELD(Addr,p1_mod,0xbb1c00+8*MOTOR_BOT)=(Addr)human;
+  assert(!board_from_foot(3,2));
+  FIELD(Addr,p1_mod,0xbb1c00+8*MOTOR_BOT)=(Addr)ally;
+  SeatGrace *grace=seat_state(&motor_snapshot,GetTickCount64());
+  grace->human_at=GetTickCount64();
+  assert(!board_from_foot(3,2));
+  memset(seat_grace,0,sizeof(seat_grace));
+  FIELD(Addr,motor_seats[0],0xa8)=(Addr)human;
+  assert(!board_from_foot(3,2));
+  FIELD(Addr,motor_seats[0],0xa8)=0;
+  FIELD(Addr,motor_seats[3],0xa8)=(Addr)human;
+  assert(!board_from_foot(3,2) && !motor_enters);
+  FIELD(Addr,motor_seats[3],0xa8)=0;
+  motor_result=-1;
+  assert(!board_from_foot(3,2) && motor_enters==1);
+  motor_result=0;
+  assert(!board_from_foot(3,2) && motor_enters==2 && !motor_clear_calls && motor_input[0]==0xcc);
+  reset_motor();
+  assert(board_from_foot(0,2) && motor_enters==1 && FIELD(Addr,motor_seats[0],0xa8)==(Addr)ally);
+  reset_motor();
+  assert(board_from_foot(3,2) && motor_enters==1 && motor_clear_calls==1);
+  assert(FIELD(Addr,motor_ride(),8)==0 && FIELD(Addr,motor_ride(),0x10)==(Addr)motor_hull);
+  assert(FIELD(unsigned,motor_ride(),0x1c)==0 && FIELD(Addr,motor_ride(),0x48)==1000);
+  for (unsigned i=0;i<0x14;++i) assert(!motor_input[i]);
+  assert(motor_input[0x14]==0xcc && FIELD(Addr,motor_seats[3],0xa8)==(Addr)ally);
+
+  /* Use the full stock mounted dispatch, including the native exit-input emission
+     when a passenger has no driver and its normal exit timer has expired. */
+  ++FIELD(Addr,p1_mod,MOD_TICK);
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_updates==1 && motor_passenger_calls==1 && motor_enters==1 && !motor_exit_keys);
+  grace=seat_state(&motor_snapshot,GetTickCount64());
+  grace->vacant_at=GetTickCount64()-repair_delay_ms-1;
+  ++FIELD(Addr,p1_mod,MOD_TICK);
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_enters==2 && !FIELD(Addr,motor_seats[3],0xa8));
+  assert(FIELD(Addr,motor_seats[0],0xa8)==(Addr)ally && !FIELD(unsigned,ally,0x1d30));
+  ++FIELD(Addr,p1_mod,MOD_TICK);
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_drive_calls==1 && !motor_exit_keys);
+  /* A human may enter the driver seat after the bot boards. */
+  reset_motor();
+  FIELD(Addr,motor_ride(),0x50)=2000;
+  assert(board_from_foot(3,2) && FIELD(Addr,motor_ride(),0x50)==2000);
+  FIELD(Addr,motor_seats[0],0xa8)=(Addr)human;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_enters==1 && motor_passenger_calls==1 && !motor_drive_calls && !motor_exit_keys);
+  assert(FIELD(Addr,motor_seats[0],0xa8)==(Addr)human && FIELD(Addr,motor_seats[3],0xa8)==(Addr)ally);
+  /* A rejected promotion cannot suppress the stock idle exit indefinitely. */
+  reset_motor();
+  assert(board_from_foot(3,2));
+  uint64_t exit_tick=FIELD(Addr,motor_ride(),0x50);
+  assert(exit_tick>1000 && exit_tick<1200);
+  FIELD(Addr,p1_mod,MOD_TICK)=exit_tick;
+  motor_result=-1;
+  grace=seat_state(&motor_snapshot,GetTickCount64());
+  grace->vacant_at=GetTickCount64()-repair_delay_ms-1;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_enters==2 && motor_exit_keys==2 && !motor_drive_calls);
+  puts("PASS native boarding gate, readback, on-foot cleanup, mounted promotion and ground driver dispatch");
+}
+
 int main(int argc,char **argv) {
   if (argc!=2) { fprintf(stderr,"Usage: %s unpacked-rva-image.bin\n",argv[0]); return 2; }
   p1_mod=(Addr)VirtualAlloc(NULL,0x7200000,MEM_RESERVE,PAGE_NOACCESS);
@@ -424,7 +632,7 @@ int main(int argc,char **argv) {
   assert(p1_mod && spot_game);
   assert(VirtualAlloc((void *)p1_mod,0xf00000,MEM_COMMIT,PAGE_EXECUTE_READWRITE));
   /* CPU feature dispatch used by the stock sin/cos functions, baseline SSE2. */
-  assert(VirtualAlloc((void *)(p1_mod+0x71b3000),4096,MEM_COMMIT,PAGE_READWRITE));
+  assert(VirtualAlloc((void *)(p1_mod+0x71b1000),0x3000,MEM_COMMIT,PAGE_READWRITE));
   FILE *raw=fopen(argv[1],"rb");
   assert(raw && fread((void *)p1_mod,1,0x300000,raw)==0x300000);
   fclose(raw);
@@ -452,5 +660,6 @@ int main(int argc,char **argv) {
   test_native_shrink();
   test_team_dispatch();
   test_team_response();
+  test_motor_boarding();
   return 0;
 }
