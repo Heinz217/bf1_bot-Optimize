@@ -1,4 +1,11 @@
 /* Host-only stress harness: 10,000 spot triggers over 100 bots. Includes proxy.c. */
+#include <windows.h>
+static unsigned long long rpm_calls;
+static BOOL WINAPI counted_read(HANDLE process,LPCVOID address,LPVOID data,SIZE_T size,SIZE_T *got) {
+  ++rpm_calls;
+  return ReadProcessMemory(process,address,data,size,got);
+}
+#define ReadProcessMemory counted_read
 #include "../proxy/proxy.c"
 #include <assert.h>
 #include <stdio.h>
@@ -14,6 +21,7 @@ static Addr roster[NACT];
 static SpotVec origin = {0, 0, 0}, dest = {24, 0, 0};
 static int native_ok = 1;
 static unsigned mock_native_calls = 0;
+static unsigned scan_age, scan_gate=1;
 static Addr comp_target;
 
 static void *region(size_t n) { void *p = VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); assert(p); return p; }
@@ -42,8 +50,8 @@ static uintptr_t mock_scan(Addr p, unsigned idx, const SpotVec *a, const SpotVec
   Addr r = spot_mod + MOD_COMBAT + 504u * idx;
   wptr(r, AP(1 + NBOTS + (idx - 1) % NBOTS));      /* enemy player for this bot */
   wptr(r + 8, SP(NBOTS + (idx - 1) % NBOTS));      /* enemy body */
-  wptr(r + 0x50, spot_ptr(spot_mod + MOD_TICK));
-  wint(r + 0x5c, 1);
+  wptr(r + 0x50, spot_ptr(spot_mod + MOD_TICK)-scan_age);
+  wint(r + 0x5c, scan_gate);
   memcpy((void *)(r + 384), &dest, sizeof(dest));
   return 0x1122334455667788ull;
 }
@@ -82,6 +90,62 @@ static LONG64 now_qpc(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); retu
 static double us_since(LONG64 t0) {
   LARGE_INTEGER f; QueryPerformanceFrequency(&f);
   return (double)(now_qpc() - t0) * 1000000.0 / (double)f.QuadPart;
+}
+
+static uintptr_t empty_scan(Addr player,unsigned idx,const SpotVec *a,const SpotVec *b,float head) {
+  (void)player; (void)idx; (void)a; (void)b; (void)head;
+  return 77;
+}
+static Addr read_fixture_ptr(Addr p) { return *(Addr *)p; }
+static int compare_us(const void *a,const void *b) {
+  double first=*(const double *)a, second=*(const double *)b;
+  return (first>second)-(first<second);
+}
+static void crowd_times(const char *name,double *times,size_t count) {
+  qsort(times,count,sizeof(*times),compare_us);
+  printf("100 agents %s: intervals=%zu median_us=%.2f p99_us=%.2f rpm_per_interval=%.2f\n",
+         name,count,times[count/2],times[count*99/100],(double)rpm_calls/count);
+}
+static void run_crowd(const char *rva_image) {
+  enum { SAMPLES=1000 };
+  double times[SAMPLES];
+  p1_mod=spot_mod;
+  /* All benchmark players are live fixture allocations. With the unpacked
+     image supplied, use the same range-checked reader as the game. */
+  if (rva_image) {
+    FILE *image=fopen(rva_image,"rb");
+    assert(image && !fseek(image,0x413e0,SEEK_SET));
+    assert(fread((void *)(p1_mod+0x413e0),1,0x75,image)==0x75);
+    fclose(image);
+    assert(FlushInstructionCache(GetCurrentProcess(),(void *)(p1_mod+0x413e0),0x75));
+  } else {
+    jumpto(p1_mod+0x413e0,(Addr)read_fixture_ptr);
+  }
+  jumpto(spot_mod+MOD_SCAN,(Addr)empty_scan);
+  uintptr_t (*volatile observe)(Addr,unsigned,const SpotVec *,const SpotVec *,float)=spot_after_scan;
+  int (*volatile candidate)(Addr,unsigned,Addr)=supply_candidate;
+  rpm_calls=0;
+  for(unsigned frame=0;frame<SAMPLES;frame++) {
+    wptr(spot_mod+MOD_TICK,frame+1);
+    LONG64 start=now_qpc();
+    for(unsigned i=1;i<=NBOTS;i++) assert(observe(AP(i),i,&origin,&origin,0)==77);
+    times[frame]=us_since(start);
+  }
+  crowd_times("stock scan with no visible target",times,SAMPLES);
+  assert(!mock_native_calls);
+  BYTE task[0x478]={0};
+  wptr((Addr)task+8,AP(0)); wptr((Addr)task+0x10,SP(0)); wint((Addr)task+0x18,2);
+  wptr((Addr)task+0x30,100); wptr(spot_mod+MOD_TICK,101);
+  supply_assignment[0]=(Addr)task;
+  rpm_calls=0;
+  for(unsigned frame=0;frame<SAMPLES;frame++) {
+    LONG64 start=now_qpc();
+    for(unsigned i=1;i<NBOTS;i++) assert(candidate(AP(i),2,SP(i))==0);
+    assert(candidate(AP(0),2,SP(0))==-1);
+    times[frame]=us_since(start);
+  }
+  crowd_times("eligible close-range supply candidates",times,SAMPLES);
+  supply_assignment[0]=0;
 }
 
 int main(int argc, char **argv) {
@@ -132,6 +196,7 @@ int main(int argc, char **argv) {
   jumpto(spot_mod + MOD_CACHED_RAY, (Addr)mock_cached);
   jumpto(spot_game + FIND_COMPONENT, (Addr)mock_find);
   jumpto(spot_game + ACTIVE_SPOT, (Addr)mock_spot);
+  if (argc>1 && !strcmp(argv[1],"--crowd")) { run_crowd(argc>2 ? argv[2] : NULL); return 0; }
 
   double tA, tB, tC, tD, tE;
   LONG nA, nB, nC, nD, nE, fD, thB, thE;
@@ -204,6 +269,21 @@ int main(int argc, char **argv) {
   assert(tB < tA && tD < tC);
   assert(nE == 0 && thE >= NITERS - 4);
 
+  /* The engine player slot is independent from the mod's zero-based bot
+     index. Exercise a current, negative, and stale native combat row. */
+  native_ok=1; reset_state(); reset_counters();
+  init_comp(SP(NBOTS));
+  scan_age=1;
+  assert(spot_after_scan(AP(2),1,&origin,&origin,0)==UINT64_C(0x1122334455667788));
+  scan_age=0; scan_gate=0;
+  spot_after_scan(AP(2),1,&origin,&origin,0);
+  assert(!mock_native_calls);
+  scan_gate=1;
+  spot_after_scan(AP(2),1,&origin,&origin,0);
+  assert(mock_native_calls==1 && spot_bot_until[2] && spot_idx_until[1] && !spot_idx_until[2]);
+  unsigned slot, bot_index;
+  assert(spot_bot_valid(AP(2),SP(1),&slot,&bot_index) && slot==2 && bot_index==1);
+
   /* seat_engine_ready cache: needs a real MEM_IMAGE module for spot_executable(). */
   HMODULE stub = argc > 1 ? LoadLibraryA(argv[1]) : NULL;
   if (stub) {
@@ -224,8 +304,7 @@ int main(int argc, char **argv) {
     puts("seat_engine_ready cache SKIPPED (no stub image)");
   }
   /* perf_stats must reach bf1bot_patch.log in the requested one-line format. */
-  spot_perf_at = 1;
-  spot_flush(GetTickCount64());
+  spot_flush();
   FILE *lf = _wfopen(g_logpath, L"rb");
   assert(lf);
   char lbuf[1024] = {0};

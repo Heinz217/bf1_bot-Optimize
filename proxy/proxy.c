@@ -343,7 +343,7 @@ static SRWLOCK spot_lock = SRWLOCK_INIT;
 static LONG spot_hooks_on;
 static volatile LONG spot_engine;
 static ULONG spot_generation;
-static ULONGLONG spot_sample = ~(ULONGLONG)0, spot_summary_at;
+static ULONGLONG spot_sample = ~(ULONGLONG)0;
 static ULONGLONG spot_bot_until[256], spot_priority_until[SPOT_TYPES];
 static unsigned spot_count[SPOT_TYPES];
 static SpotRecent spot_recent[128];
@@ -360,10 +360,6 @@ static unsigned spot_fail_cooldown_ms = 2500, spot_mounted_interval_ms = 250;
 static volatile LONG spot_calls, spot_native, spot_fail_cd, spot_throttled;
 static volatile LONG veh_calls, v35_calls;
 static LONG64 spot_qpc_sum, veh_qpc_sum, v35_qpc_sum;
-static LARGE_INTEGER spot_qpc_freq;
-static ULONGLONG spot_perf_at;
-static unsigned spot_summary_pending[SPOT_TYPES];
-static volatile LONG spot_summary_flag, spot_flush_busy;
 
 /* Cheap per-bot and per-ray gates: no RPM and no lock before these pass. */
 static ULONGLONG spot_idx_until[256];
@@ -396,42 +392,33 @@ static void perf_exit(LONG64 start, volatile LONG *calls, LONG64 *sum) {
   __atomic_fetch_add(sum, c.QuadPart - start, __ATOMIC_RELAXED);
   InterlockedIncrement(calls);
 }
-/* Runs outside spot_lock: the 30 s counters were snapshotted while the lock was held. */
-static void spot_flush(ULONGLONG now) {
-  if (!spot_perf_at) spot_perf_at = now + 30000;
-  bool stats = InterlockedCompareExchange(&spot_summary_flag, 0, 0) != 0;
-  bool perf = now >= spot_perf_at;
-  if (!stats && !perf) return;
-  if (InterlockedCompareExchange(&spot_flush_busy, 1, 0) != 0) return;
-  if (stats && InterlockedExchange(&spot_summary_flag, 0)) {
+/* The watchdog takes a snapshot every 30 s. File I/O stays off the game hooks. */
+static void spot_flush(void) {
+  LONG calls = InterlockedExchange(&spot_calls, 0);
+  LONG vcalls = InterlockedExchange(&veh_calls, 0);
+  LONG rcalls = InterlockedExchange(&v35_calls, 0);
+  if (!calls && !vcalls && !rcalls) return;
+  if (calls && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) == 1) {
     unsigned c[SPOT_TYPES];
-    for (unsigned i = 0; i < SPOT_TYPES; ++i) {
-      c[i] = spot_summary_pending[i];
-      spot_summary_pending[i] = 0;
-    }
+    for (unsigned i = 0; i < SPOT_TYPES; ++i)
+      c[i] = __atomic_exchange_n(&spot_count[i], 0, __ATOMIC_RELAXED);
     plog("spot_stats total=%u infantry=%u vehicle=%u aa=%u", c[0] + c[1] + c[2], c[0], c[1], c[2]);
   }
-  if (now >= spot_perf_at) {
-    spot_perf_at = now + 30000;
-    LONG calls = InterlockedExchange(&spot_calls, 0);
-    LONG native = InterlockedExchange(&spot_native, 0);
-    LONG fails = InterlockedExchange(&spot_fail_cd, 0);
-    LONG throttled = InterlockedExchange(&spot_throttled, 0);
-    LONG vcalls = InterlockedExchange(&veh_calls, 0);
-    LONG rcalls = InterlockedExchange(&v35_calls, 0);
-    LONG64 qpc = __atomic_exchange_n(&spot_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
-    LONG64 vqpc = __atomic_exchange_n(&veh_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
-    LONG64 rqpc = __atomic_exchange_n(&v35_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
-    QueryPerformanceFrequency(&spot_qpc_freq);
-    double freq = (double)spot_qpc_freq.QuadPart;
-    double us = freq ? (double)qpc * 1000000.0 / freq : 0.0;
-    double vus = freq ? (double)vqpc * 1000000.0 / freq : 0.0;
-    double rus = freq ? (double)rqpc * 1000000.0 / freq : 0.0;
-    plog("perf_stats spot_calls=%ld spot_native=%ld spot_fail_cd=%ld spot_throttled=%ld spot_us=%.0f "
-         "veh_calls=%ld veh_us=%.0f v35_calls=%ld v35_us=%.0f",
-         calls, native, fails, throttled, us, vcalls, vus, rcalls, rus);
-  }
-  InterlockedExchange(&spot_flush_busy, 0);
+  LONG native = InterlockedExchange(&spot_native, 0);
+  LONG fails = InterlockedExchange(&spot_fail_cd, 0);
+  LONG throttled = InterlockedExchange(&spot_throttled, 0);
+  LONG64 qpc = __atomic_exchange_n(&spot_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+  LONG64 vqpc = __atomic_exchange_n(&veh_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+  LONG64 rqpc = __atomic_exchange_n(&v35_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+  LARGE_INTEGER frequency;
+  QueryPerformanceFrequency(&frequency);
+  double freq = (double)frequency.QuadPart;
+  double us = freq ? (double)qpc * 1000000.0 / freq : 0.0;
+  double vus = freq ? (double)vqpc * 1000000.0 / freq : 0.0;
+  double rus = freq ? (double)rqpc * 1000000.0 / freq : 0.0;
+  plog("perf_stats spot_calls=%ld spot_native=%ld spot_fail_cd=%ld spot_throttled=%ld spot_us=%.0f "
+       "veh_calls=%ld veh_us=%.0f v35_calls=%ld v35_us=%.0f",
+       calls, native, fails, throttled, us, vcalls, vus, rcalls, rus);
 }
 
 static unsigned spot_ini_uint(const WCHAR *ini, const WCHAR *key, unsigned fallback,
@@ -532,27 +519,19 @@ static bool spot_check_engine(void) {
   return true;
 }
 
-/* One RPM on the common path; the roster is rebuilt lazily by spot_ensure_roster(). */
-static void spot_frame(ULONGLONG now) {
-  if (!spot_summary_at) spot_summary_at = now + 30000;
-  if (now >= spot_summary_at) {
-    for (unsigned i = 0; i < SPOT_TYPES; ++i) {
-      spot_summary_pending[i] = spot_count[i];
-      spot_count[i] = 0;
-    }
-    InterlockedExchange(&spot_summary_flag, 1);   /* logged outside spot_lock */
-    spot_summary_at = now + 30000;
-  }
-  ULONGLONG tick;
-  if (!spot_read(spot_mod + MOD_TICK, &tick, sizeof(tick)) || tick == spot_sample) return;
+/* These globals and the fixed combat rows live in bf1bot.dll for the entire
+   hook lifetime. Player, soldier and engine-owned pointers still use safe reads. */
+static void spot_frame(void) {
+  ULONGLONG tick = __atomic_load_n((uint64_t *)(spot_mod + MOD_TICK), __ATOMIC_RELAXED);
+  if (tick == spot_sample) return;
   spot_sample = tick;
-  ULONG generation = spot_int(spot_mod + MOD_GENERATION);
+  ULONG generation = __atomic_load_n((unsigned *)(spot_mod + MOD_GENERATION), __ATOMIC_RELAXED);
   Addr context = spot_ptr(spot_game + GAME_CONTEXT);
   if (generation != spot_generation || context != spot_context) {
     memset(spot_recent, 0, sizeof(spot_recent));
     memset(spot_bot_until, 0, sizeof(spot_bot_until));
     memset(spot_priority_until, 0, sizeof(spot_priority_until));
-    memset(spot_idx_until, 0, sizeof(spot_idx_until));
+    for (unsigned i=0;i<256;i++) __atomic_store_n(&spot_idx_until[i],0,__ATOMIC_RELAXED);
     spot_generation = generation;
     spot_context = context;
     spot_roster_stale = true;
@@ -603,10 +582,11 @@ static bool spot_soldier_alive(Addr soldier) {
   return spot_ptr(health) == spot_game + SOLDIER_HP_VT && spot_read(health + 0x20, &hp, sizeof(hp))
       && isfinite(hp) && hp > 0;
 }
-static bool spot_bot_valid(Addr player, Addr mount, unsigned *slot) {
+static bool spot_bot_valid(Addr player, Addr mount, unsigned *slot, unsigned *bot_index) {
   if (!spot_local_team || !spot_player_valid(player, spot_local_team, slot)) return false;
   uint64_t id = spot_ptr(player + 0x38);
-  if ((id & UINT64_C(0xffffffffffffff00)) != UINT64_C(0x4246314400000000)) return false;
+  if ((id & UINT64_C(0xffffffffffffff00)) != UINT64_C(0x4246314400000000) || !(id & 255)) return false;
+  if (bot_index) *bot_index=(unsigned)(id & 255)-1;
   return (!mount || spot_ptr(player + 0x1d58) == mount) && spot_soldier_alive(spot_ptr(player + 0x1d18));
 }
 static int spot_vehicle_kind(Addr target, unsigned team) {
@@ -657,13 +637,13 @@ static bool spot_rate_take(ULONGLONG now) {
   return true;
 }
 
-static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
+static void spot_apply(Addr player, unsigned slot, unsigned bot_index, Addr target, unsigned kind,
                        SpotVec src, SpotVec dst, ULONGLONG now) {
   if (!spot_near(src, dst, kind)) return;
   SpotRecent *recent = spot_cooldown(target, slot, kind, now);
   if (!recent) {
     /* Window closed: skip this bot's per-tick re-validation for ~6 ticks. */
-    spot_idx_until[slot & 255] = now + SPOT_REJECT_GATE_MS;
+    __atomic_store_n(&spot_idx_until[bot_index],now+SPOT_REJECT_GATE_MS,__ATOMIC_RELAXED);
     InterlockedIncrement(&spot_throttled);
     return;
   }
@@ -681,7 +661,8 @@ static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
   /* Native-call budget: hard cap before the engine is touched. */
   if (!spot_rate_take(now)) {
     /* Do not re-validate this bot on every tick while the budget is exhausted. */
-    spot_idx_until[slot & 255] = now + (spot_min_interval_ms ? spot_min_interval_ms : 200);
+    __atomic_store_n(&spot_idx_until[bot_index],now+(spot_min_interval_ms ? spot_min_interval_ms : 200),
+                     __ATOMIC_RELAXED);
     InterlockedIncrement(&spot_throttled);
     return;
   }
@@ -692,30 +673,30 @@ static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
   if (accepted) {
     *recent = (SpotRecent){target,now+spot_target_cooldown_ms};
     spot_bot_until[slot]=now+spot_bot_cooldown_ms;
-    spot_idx_until[slot & 255]=now+spot_bot_cooldown_ms;
+    __atomic_store_n(&spot_idx_until[bot_index],now+spot_bot_cooldown_ms,__ATOMIC_RELAXED);
     spot_priority_until[kind]=now+(kind==SPOT_INF ? 500 : 250);
     if (kind==SPOT_AA) {
       spot_priority_until[SPOT_INF]=now+1000;
       spot_priority_until[SPOT_VEH]=now+500;
     }
-    ++spot_count[kind];
+    __atomic_fetch_add(&spot_count[kind], 1, __ATOMIC_RELAXED);
   } else if (spot_fail_cooldown_ms) {
     /* A silent native rejection must never retry every tick. */
     unsigned fail = spot_fail_cooldown_ms;
     *recent = (SpotRecent){target,now+fail};
     spot_bot_until[slot]=now+fail;
-    spot_idx_until[slot & 255]=now+fail;
+    __atomic_store_n(&spot_idx_until[bot_index],now+fail,__ATOMIC_RELAXED);
     InterlockedIncrement(&spot_fail_cd);
   }
 }
 
-static Addr spot_mounted_bot(Addr mount, unsigned *slot, ULONGLONG now) {
+static Addr spot_mounted_bot(Addr mount, unsigned *slot, unsigned *bot_index, ULONGLONG now) {
   if (spot_ptr(mount) != spot_game + VEHICLE_VT || !spot_local_team) return 0;
   Addr begin = spot_ptr(mount + 0x1c0), end = spot_ptr(mount + 0x1c8);
   if (!begin || end <= begin || end - begin > 0x200 || ((end - begin) & 7)) return 0;
   for (Addr it = begin; it < end; it += 8) {
     Addr player = spot_ptr(spot_ptr(it) + 0xa8);
-    if (player && spot_bot_valid(player, mount, slot) && now >= spot_bot_until[*slot]) return player;
+    if (player && spot_bot_valid(player, mount, slot, bot_index) && now >= spot_bot_until[*slot]) return player;
   }
   return 0;
 }
@@ -725,34 +706,37 @@ static uintptr_t spot_after_scan(Addr player, unsigned idx, const SpotVec *origi
   uintptr_t result = ((Scan)(spot_mod + MOD_SCAN))(player, idx, origin, eye, heading);
   LONG64 started = spot_enter();
   do {
-    if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || idx >= 255) break;
+    LONG engine = __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE);
+    if (engine < 0 || idx >= 255) break;
     ULONGLONG now = GetTickCount64();
     /* Cheap per-bot gate: no RPM and no lock while this bot is cooling down. */
     if (now < __atomic_load_n(&spot_idx_until[idx], __ATOMIC_RELAXED)) {
       InterlockedIncrement(&spot_throttled);
-      spot_flush(now);
       break;
     }
+    Addr row = spot_mod + MOD_COMBAT + 504u * idx;
+    if (engine == 1 && (__atomic_load_n((unsigned *)(row + 0x5c), __ATOMIC_RELAXED) & 0xffff) != 1)
+      break;
     if (!TryAcquireSRWLockExclusive(&spot_lock)) break;
     if (spot_check_engine()) {
-      spot_frame(now);
-      Addr r = spot_mod + MOD_COMBAT + 504u * idx;
-      unsigned gate = spot_int(r + 0x5c), slot, enemy_slot;
-      Addr enemy = spot_ptr(r), body = spot_ptr(r + 8);
+      spot_frame();
+      unsigned slot, enemy_slot;
+      Addr enemy = __atomic_load_n((Addr *)row, __ATOMIC_RELAXED);
+      Addr body = __atomic_load_n((Addr *)(row + 8), __ATOMIC_RELAXED);
       SpotVec dst;
-      if ((gate & 0xffff) == 1 && spot_ptr(r + 0x50) == spot_sample &&
+      if ((__atomic_load_n((unsigned *)(row + 0x5c), __ATOMIC_RELAXED) & 0xffff) == 1 &&
+          __atomic_load_n((uint64_t *)(row + 0x50), __ATOMIC_RELAXED) == spot_sample &&
           spot_ensure_roster(now) &&
-          spot_bot_valid(player, 0, &slot) && now >= spot_bot_until[slot] &&
+          spot_bot_valid(player, 0, &slot, NULL) && now >= spot_bot_until[slot] &&
           spot_player_valid(enemy, 3 - spot_local_team, &enemy_slot) &&
-          spot_ptr(enemy + 0x1d18) == body && spot_soldier_alive(body) &&
-          spot_read(r + 384, &dst, sizeof(dst))) {
+          spot_ptr(enemy + 0x1d18) == body && spot_soldier_alive(body)) {
+        memcpy(&dst,(const void *)(row + 384),sizeof(dst));
         Addr mount = spot_ptr(enemy + 0x1d58);
         int kind = mount && mount != body ? spot_vehicle_kind(mount, spot_local_team) : SPOT_INF;
-        if (kind >= 0) spot_apply(player, slot, kind == SPOT_INF ? body : mount, (unsigned)kind, *origin, dst, now);
+        if (kind >= 0) spot_apply(player, slot, idx, kind == SPOT_INF ? body : mount, (unsigned)kind, *origin, dst, now);
       }
     }
     ReleaseSRWLockExclusive(&spot_lock);
-    spot_flush(now);
   } while (0);
   spot_exit(started);
   return result;
@@ -786,29 +770,27 @@ static bool spot_mount_take(ULONGLONG now) {
   return __atomic_compare_exchange_n(&spot_mount_at, &last, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-static void spot_mounted(Addr owner, Addr target, const SpotVec *a, const SpotVec *b) {
-  ULONGLONG now = GetTickCount64();
+static void spot_mounted(Addr owner, Addr target, const SpotVec *a, const SpotVec *b, ULONGLONG now) {
   if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0) return;
   float range = fmaxf(spot_ranges[SPOT_INF], fmaxf(spot_ranges[SPOT_VEH], spot_ranges[SPOT_AA]));
   if (!spot_within(*a, *b, range)) return;
   if (!spot_mount_take(now)) { InterlockedIncrement(&spot_throttled); return; }
   if (!TryAcquireSRWLockExclusive(&spot_lock)) return;
   if (spot_check_engine()) {
-    spot_frame(now);
-    unsigned slot;
+    spot_frame();
+    unsigned slot, bot_index;
     Addr vt = spot_ptr(target);
     bool inf = vt == spot_game + SOLDIER_VT;
     bool eligible = inf ? now >= spot_priority_until[SPOT_INF] && spot_near(*a, *b, SPOT_INF) :
       vt == spot_game + VEHICLE_VT && (now >= spot_priority_until[SPOT_VEH] || now >= spot_priority_until[SPOT_AA]);
     Addr player = 0;
-    if (eligible && spot_ensure_roster(now)) player = spot_mounted_bot(owner, &slot, now);
+    if (eligible && spot_ensure_roster(now)) player = spot_mounted_bot(owner, &slot, &bot_index, now);
     if (player) {
       int kind = inf ? (spot_mounted_enemy_soldier(target) ? SPOT_INF : -1) : spot_vehicle_kind(target, spot_local_team);
-      if (kind >= 0) spot_apply(player, slot, target, (unsigned)kind, *a, *b, now);
+      if (kind >= 0) spot_apply(player, slot, bot_index, target, (unsigned)kind, *a, *b, now);
     }
   }
   ReleaseSRWLockExclusive(&spot_lock);
-  spot_flush(now);
 }
 
 static bool spot_after_ray(const SpotVec *a, const SpotVec *b, Addr owner, Addr target, float tolerance) {
@@ -818,8 +800,8 @@ static bool spot_after_ray(const SpotVec *a, const SpotVec *b, Addr owner, Addr 
   if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0) {
     ULONGLONG now = GetTickCount64();          /* interval gate before any RPM or lock */
     if (!spot_mount_due(now)) InterlockedIncrement(&spot_throttled);
-    else if ((spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0) spot_mounted(owner, target, a, b);
-    spot_flush(now);
+    else if (!__atomic_load_n((BYTE *)(spot_mod + MOD_SIGHT_DEFERRED), __ATOMIC_RELAXED))
+      spot_mounted(owner, target, a, b, now);
   }
   spot_exit(started);
   return clear;
@@ -833,9 +815,9 @@ static unsigned char spot_after_cached_ray(Addr cache, const SpotVec *a, const S
   if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0) {
     ULONGLONG now = GetTickCount64();          /* interval gate before any RPM or lock */
     if (!spot_mount_due(now)) InterlockedIncrement(&spot_throttled);
-    else if ((spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0 &&
-             spot_ptr(cache + 56) == spot_ptr(spot_mod + MOD_TICK)) spot_mounted(owner, target, a, b);
-    spot_flush(now);
+    else if (!__atomic_load_n((BYTE *)(spot_mod + MOD_SIGHT_DEFERRED), __ATOMIC_RELAXED) &&
+             spot_ptr(cache + 56) == __atomic_load_n((uint64_t *)(spot_mod + MOD_TICK), __ATOMIC_RELAXED))
+      spot_mounted(owner, target, a, b, now);
   }
   spot_exit(started);
   return clear;
@@ -1110,7 +1092,6 @@ static Addr vehicle_candidate(Addr slot, const CrewSnapshot *v, const BYTE *fram
     if (vehicle_passenger_target(driver, v, frame, &in_range, m) && !in_range) driver = 0;
   }
   perf_exit(started, &veh_calls, &veh_qpc_sum);
-  spot_flush(GetTickCount64());
   return driver;
 }
 
@@ -1145,7 +1126,6 @@ static int vehicle_follow(Addr slot, const CrewSnapshot *v, const BYTE *frame, B
     result = 2;
   } while (0);
   perf_exit(started, &veh_calls, &veh_qpc_sum);
-  spot_flush(GetTickCount64());
   return result;
 }
 
@@ -1403,9 +1383,9 @@ typedef struct {
   SpotVec obstruction, move_from, last_pos;
   ULONGLONG until, last, move_at, tick_at, cooldown_until;
   uint64_t start_tick, last_sample_tick;
-  unsigned attempt;
+  unsigned generation, assignment, attempt;
   unsigned long long stall_ms;
-  unsigned char phase;      /* 0 idle, 1 reversing, 2 straightening pull */
+  unsigned char phase;      /* 0 idle, 1 reversing, 2 following native steering */
   float turn, spd0, spd1, dist2;
 } VehicleRecovery;
 static VehicleRecovery vehicle_recovery[256];
@@ -1415,7 +1395,7 @@ static VehicleRecovery vehicle_recovery[256];
 enum { CREW_EXIT_TICKS=900, DRIVER_EXIT_TICKS=1800, ROUTE_GRACE_TICKS=240 };
 typedef struct {
   Addr entity;
-  unsigned generation;
+  unsigned generation, slot_key;
   int goal, result;
   uint64_t reply_tick, progress_tick, first_hold[2];
 } RouteReply;
@@ -1423,17 +1403,28 @@ static RouteReply route_reply[256];
 static SRWLOCK route_reply_lock=SRWLOCK_INIT;
 
 static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
-  if (bot>=256) return;
+  if (bot>=256 || (Addr)record!=repair_mod+0x522d10+bot*0xf30) return;
   Addr entity;
-  unsigned generation;
+  unsigned generation, slot_key;
   int goal;
   memcpy(&entity,record,sizeof(entity));
   memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&slot_key,record+0xdc0,sizeof(slot_key));
+  if (!entity || generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED)) return;
   memcpy(&goal,record+0xc50,sizeof(goal));
   AcquireSRWLockExclusive(&route_reply_lock);
   RouteReply *r=&route_reply[bot];
-  if (r->entity!=entity || r->generation!=generation || tick<r->reply_tick)
-    *r=(RouteReply){.entity=entity,.generation=generation};
+  /* The driver rebuilds its row when any of these three fields changes at
+     923fe..9241c. A stale callback must not rearm an older goal's window. */
+  bool reset=r->entity!=entity || r->generation!=generation || r->slot_key!=slot_key;
+  if (!reset && tick<r->reply_tick) {
+    if (tick!=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED)) {
+      ReleaseSRWLockExclusive(&route_reply_lock);
+      return;
+    }
+    reset=true;
+  }
+  if (reset) *r=(RouteReply){.entity=entity,.generation=generation,.slot_key=slot_key};
   /* A new goal invalidates the old reply, but cannot renew an unmoving vehicle's grace. */
   r->goal=goal;
   r->reply_tick=tick;
@@ -1447,18 +1438,21 @@ static uint64_t route_exit_stamp_calc(const BYTE *record, uint64_t progress, uin
   const Addr offset=(Addr)record-(repair_mod+0x522d10);
   if (offset>=256u*0xf30 || offset%0xf30 || now<progress || now-progress<=limit) return progress;
   Addr entity;
-  unsigned generation;
+  unsigned generation, slot_key;
   int goal, count, waypoint;
   memcpy(&entity,record,sizeof(entity));
   memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&slot_key,record+0xdc0,sizeof(slot_key));
   memcpy(&goal,record+0xc50,sizeof(goal));
   memcpy(&count,record+0xc54,sizeof(count));
   memcpy(&waypoint,record+0xc58,sizeof(waypoint));
-  if (!entity || record[0xc97] || record[0xdc4] || record[0xea2]) return progress;
+  if (!entity || record[0xc97] || record[0xdc4] || record[0xea2] ||
+      generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED)) return progress;
   AcquireSRWLockExclusive(&route_reply_lock);
   RouteReply *r=&route_reply[offset/0xf30];
   uint64_t stamp=progress;
-  if (r->entity==entity && r->generation==generation && r->goal==goal && now>=r->reply_tick) {
+  if (r->entity==entity && r->generation==generation && r->slot_key==slot_key &&
+      r->goal==goal && now>=r->reply_tick) {
     /* -1 means queued or busy (retry next tick); -2 means deferred (retry in 15).
        Allow 15 extra ticks for the driver to poll before a passenger checks. */
     uint64_t age=now-r->reply_tick;
@@ -1481,6 +1475,69 @@ static uint64_t route_exit_stamp_calc(const BYTE *record, uint64_t progress, uin
   }
   ReleaseSRWLockExclusive(&route_reply_lock);
   return stamp;
+}
+
+/* The stock driver asks for a local leg at most once per 30 ticks, while no
+   waypoint remains. Its probe accepts targets up to 120 m away and validates
+   at most the first 22 m against the grid, combat area and full hull. */
+static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull, const SpotVec *from,
+                                         const SpotVec *goal, SpotVec *intermediate) {
+  if (bot>=256) return goal;
+  BYTE *record=(BYTE *)(repair_mod+0x522d10+bot*0xf30);
+  uint64_t until,now;
+  Addr entity;
+  unsigned generation, slot_key;
+  int objective,count;
+  memcpy(&until,record+0xdd0,sizeof(until));
+  if (!until || record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11]) return goal;
+  memcpy(&now,(const void *)(repair_mod+MOD_TICK),sizeof(now));
+  memcpy(&entity,record,sizeof(entity));
+  memcpy(&generation,record+8,sizeof(generation));
+  memcpy(&slot_key,record+0xdc0,sizeof(slot_key));
+  memcpy(&objective,record+0xc50,sizeof(objective));
+  memcpy(&count,record+0xc54,sizeof(count));
+  if (objective<0 || count || !entity || hull->entity!=entity || now>=until ||
+      generation!=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED)) return goal;
+  AcquireSRWLockShared(&route_reply_lock);
+  const RouteReply reply=route_reply[bot];
+  ReleaseSRWLockShared(&route_reply_lock);
+  if (reply.entity!=entity || reply.generation!=generation || reply.slot_key!=slot_key || reply.result!=0 ||
+      now<reply.reply_tick || until-reply.reply_tick!=180) return goal;
+  float dx=goal->x-from->x, dz=goal->z-from->z;
+  float distance2=dx*dx+dz*dz;
+  if (!isfinite(distance2) || !isfinite(from->y) || !isfinite(goal->y)) return goal;
+  /* A failed search suppresses even a different objective while the hull
+     stays within 12 m. Leave one native poll interval between retries. */
+  if (objective!=reply.goal && now-reply.reply_tick>=30)
+    memset(record+0xdd0,0,sizeof(until));
+  if (distance2<=120.0f*120.0f) return goal;
+  /* Two native leg lengths keep the waypoint marked as partial. Interpolate
+     height from the hull bottom, the same origin used in the native probe. */
+  float bottom_offset;
+  memcpy(&bottom_offset,(const BYTE *)hull+0x64,sizeof(bottom_offset));
+  float bottom=from->y+bottom_offset, scale=44.0f/sqrtf(distance2);
+  *intermediate=(SpotVec){from->x+scale*dx,bottom+scale*(goal->y-bottom),from->z+scale*dz};
+  return isfinite(intermediate->y) ? intermediate : goal;
+}
+
+static BYTE repair_local_route(unsigned bot, const CrewSnapshot *hull,
+                               const SpotVec *from, const SpotVec *goal) {
+  typedef BYTE (*LocalLeg)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
+  LocalLeg native=(LocalLeg)(repair_mod+0x13e340);
+  SpotVec intermediate;
+  goal=local_route_target(bot,hull,from,goal,&intermediate);
+  BYTE accepted=native(bot,hull,from,goal);
+  /* 13e7fd installs one actual waypoint on success. The A* reply hook never
+     sees this path, so expose the delivered leg to the existing exit checks. */
+  if (accepted && bot<256) {
+    const BYTE *record=(const BYTE *)(repair_mod+0x522d10+bot*0xf30);
+    Addr owner;
+    uint64_t tick;
+    memcpy(&owner,record,sizeof(owner));
+    memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
+    if (owner==hull->entity) repair_route_reply_calc(record,bot,tick,1);
+  }
+  return accepted;
 }
 
 static uint64_t drive_pair(float throttle, float steer) {
@@ -1510,23 +1567,31 @@ static void recovery_end(VehicleRecovery *s, unsigned bot, ULONGLONG now, bool i
 
 static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float steer, const CrewSnapshot *hull) {
   if (bot>=256) return drive_pair(throttle,steer);
-  Addr world=world_now(repair_mod), vehicle=spot_ptr((Addr)r);
+  Addr world=world_now(repair_mod), vehicle;
+  unsigned generation, assignment;
+  memcpy(&vehicle,r,sizeof(vehicle));
+  memcpy(&generation,r+8,sizeof(generation));
+  memcpy(&assignment,r+0xdc0,sizeof(assignment));
   ULONGLONG now=GetTickCount64();
   VehicleRecovery *s=vehicle_recovery+bot;
-  if (s->world!=world || s->key!=vehicle) {
+  if (s->world!=world || s->key!=vehicle || s->generation!=generation || s->assignment!=assignment) {
     if (s->phase) recovery_end(s,bot,now,true);
-    *s=(VehicleRecovery){.world=world,.key=vehicle};
+    *s=(VehicleRecovery){.world=world,.key=vehicle,.generation=generation,.assignment=assignment};
   }
   if (!world || !vehicle) return drive_pair(throttle,steer);
   float speed;
-  int routes;
+  int routes, waypoint;
   memcpy(&speed,r+0xc3c,sizeof(speed));
   memcpy(&routes,r+0xc54,sizeof(routes));
-  bool inactive=r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0;
-  bool candidate=!inactive && now>=s->cooldown_until && fabsf(throttle)>=0.15f &&
+  memcpy(&waypoint,r+0xc58,sizeof(waypoint));
+  uint64_t tick, native_escape_until;
+  memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
+  memcpy(&native_escape_until,r+0xc80,sizeof(native_escape_until));
+  bool inactive=r[0xea2] || r[0xc97] || r[0xdc4] || waypoint<0 || waypoint>=routes ||
+                tick<native_escape_until || !(throttle>=0.15f);
+  bool candidate=!inactive && now>=s->cooldown_until &&
                  isfinite(speed) && speed<unstuck_speed_max;
   if (!s->phase && !candidate) {
-    if (inactive) s->attempt=0;
     s->stall_ms=0; s->move_at=0; s->tick_at=0;
     return drive_pair(throttle,steer);
   }
@@ -1538,25 +1603,24 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   if (s->phase && sampled) {
     s->last_pos=hull->pos;
     s->dist2=distance_xz2(hull->pos,s->obstruction);
-    memcpy(&s->last_sample_tick,(const void *)(repair_mod+MOD_TICK),sizeof(s->last_sample_tick));
+    s->last_sample_tick=tick;
     if (isfinite(speed)) s->spd1=speed;
   }
   if (inactive || !sampled) {
     if (s->phase) recovery_end(s,bot,now,true);
-    if (inactive) s->attempt=0;
     s->stall_ms=0; s->move_at=0; s->tick_at=0;
     return drive_pair(throttle,steer);
   }
   SpotVec pos=hull->pos;
 
-  /* Recovery cycle: reverse on full lock, then a short straightening pull. */
+  /* Give the route back as soon as the hull clears the obstruction. */
   if (s->until) {
-    if (now<s->until)
-      return drive_pair(s->phase==1 ? -0.95f : 0.55f, s->phase==1 ? s->turn : 0.0f);
-    if (s->phase==1) {
+    if (s->dist2<9.0f && now<s->until)
+      return s->phase==1 ? drive_pair(-0.95f,s->turn) : drive_pair(fminf(throttle,0.55f),steer);
+    if (s->dist2<9.0f && s->phase==1) {
       s->phase=2;
       s->until=now+unstuck_forward_ms;
-      return drive_pair(0.55f,0.0f);
+      return drive_pair(fminf(throttle,0.55f),steer);
     }
     recovery_end(s,bot,now,false);
     s->stall_ms=0; s->move_at=0; s->tick_at=0;
@@ -1576,12 +1640,13 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   bool window_stuck = !real_move && (now-s->move_at >= unstuck_trigger_ms);
   if (!window_stuck && s->stall_ms < unstuck_trigger_ms) return drive_pair(throttle,steer);
 
-  if (now-s->last>15000 || distance_xz2(pos,s->obstruction)>16.0f) s->attempt=0;
+  /* Waiting for A* or leaving the throttle idle does not clear a physical wall. */
+  if (s->attempt && distance_xz2(pos,s->obstruction)>16.0f) s->attempt=0;
   if (s->attempt>=unstuck_max_attempts) return drive_pair(throttle,steer);
   /* Flip the steering sign on every retry at the same spot. */
   s->turn = s->attempt ? -s->turn : (steer>=0 ? -1.0f : 1.0f);
   s->obstruction=s->last_pos=pos;
-  memcpy(&s->start_tick,(const void *)(repair_mod+MOD_TICK),sizeof(s->start_tick));
+  s->start_tick=tick;
   s->last_sample_tick=s->start_tick;
   s->spd0=s->spd1=speed; s->dist2=0;
   s->last=now;
@@ -1659,54 +1724,46 @@ static void repair_route_reply(const BYTE *record, unsigned bot, uint64_t tick, 
   LONG64 t = spot_enter();
   repair_route_reply_calc(record,bot,tick,result);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
 }
 static uint64_t route_exit_stamp(const BYTE *record, uint64_t progress, uint64_t now, unsigned limit) {
   LONG64 t = spot_enter();
   uint64_t stamp=route_exit_stamp_calc(record,progress,now,limit);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
   return stamp;
 }
 static BYTE repair_wait_crew(const CrewSnapshot *v, unsigned team) {
   LONG64 t = spot_enter();
   BYTE out = repair_wait_crew_calc(v, team);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
   return out;
 }
 static BYTE repair_promote(unsigned bot, const CrewSnapshot *v, Addr player) {
   LONG64 t = spot_enter();
   BYTE out = repair_promote_calc(bot, v, player);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
   return out;
 }
 static void repair_takeover_count(unsigned confirmed, unsigned vehicle_class) {
   LONG64 t = spot_enter();
   repair_takeover_count_calc(confirmed, vehicle_class);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
 }
 static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer, const CrewSnapshot *hull) {
   LONG64 t = spot_enter();
   uint64_t out = repair_drive_calc(r, bot, throttle, steer, hull);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
   return out;
 }
 static int repair_spawn(const OpsPoint *points, const Addr *entities, unsigned n, int selected) {
   LONG64 t = spot_enter();
   int out = repair_spawn_calc(points, entities, n, selected);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
   return out;
 }
 static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos, unsigned kind) {
   LONG64 t = spot_enter();
   repair_repush_calc(bot, native_try, pos, kind);
   perf_exit(t, &v35_calls, &v35_qpc_sum);
-  spot_flush(GetTickCount64());
 }
 
 #include "player_priority.inc"
@@ -1736,6 +1793,7 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
+R2_DECL(escape_angles);
 R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
@@ -1756,7 +1814,9 @@ static GameplayHook repair_hooks[] = {
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
  {0x6d208,5,1,"\xe8\xd3\x85\x05\x00",R2_VENEER(takeover),(Addr)repair_takeover_count,{0xc57e0,0x6d20d},{0}},
  {0x96002,12,2,"\x44\x0f\x2e\xfb\x7a\x06\x0f\x84\xd7\x00\x00\x00",R2_VENEER(unstick),(Addr)repair_drive,{0x9600e,0x960e5},{0}},
+ {0xd6da5,8,2,"\xc7\x44\x24\x58\x00\x00\x80\x3f",R2_VENEER(escape_angles),0,{0xd6dad,0x95696},{0}},
  {0x93581,5,2,"\x83\xff\xfe\x75\x10",R2_VENEER(route_reply),(Addr)repair_route_reply,{0x93586,0x93596},{0}},
+ {0x933cb,5,2,"\xe8\x70\xaf\x0a\x00",R2_VENEER(p1_call),(Addr)repair_local_route,{0x933d0},{0}},
  {0x85850,7,2,"\x48\x8b\x91\x80\x0d\x00\x00",R2_VENEER(crew_age),(Addr)route_exit_stamp,{0x85863,MOD_TICK},{0}},
  {0x9669f,7,2,"\x48\x8b\x96\x80\x0d\x00\x00",R2_VENEER(driver_age),(Addr)route_exit_stamp,{0x966b2,MOD_TICK},{0}},
  {0x128c52,8,4,"\x85\xf6\x0f\x88\x84\x01\x00\x00",R2_VENEER(spawn),(Addr)repair_spawn,{0x128c5a,0x128dde},{0}},
@@ -1773,9 +1833,12 @@ static bool supply_active;
 static int supply_candidate(Addr player, unsigned kind, Addr soldier) {
   if ((kind!=2 && kind!=3) || !local_identity(player)) return 0;
   Addr task=__atomic_load_n(&supply_assignment[kind-2],__ATOMIC_ACQUIRE);
-  if (task && spot_ptr(task+8)==player && spot_ptr(task+0x10)==soldier &&
-      spot_int(task+0x18)==kind && spot_int(task+0x20)<3) {
-    uint64_t start=spot_ptr(task+0x30), now=spot_ptr(p1_mod+MOD_TICK);
+  if (task && __atomic_load_n((Addr *)(task+8),__ATOMIC_RELAXED)==player &&
+      __atomic_load_n((Addr *)(task+0x10),__ATOMIC_RELAXED)==soldier &&
+      __atomic_load_n((unsigned *)(task+0x18),__ATOMIC_RELAXED)==kind &&
+      __atomic_load_n((unsigned *)(task+0x20),__ATOMIC_RELAXED)<3) {
+    uint64_t start=__atomic_load_n((uint64_t *)(task+0x30),__ATOMIC_RELAXED);
+    uint64_t now=__atomic_load_n((uint64_t *)(p1_mod+MOD_TICK),__ATOMIC_RELAXED);
     if (now>=start && now-start<=480) return -1;
   }
   return 1;
@@ -1922,11 +1985,12 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
-  if (repair_mask) {
+  if (repair_mask || spot_hooks_on || vehicle_hooks_on) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
     Sleep(15000);
     for (;;) {
-      if (spot_ptr(repair_mod+0xbadbe8)) repair_summary();
+      spot_flush();
+      if (repair_mask && spot_ptr(repair_mod+0xbadbe8)) repair_summary();
       Sleep(30000);
     }
   }

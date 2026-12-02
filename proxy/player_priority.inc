@@ -3,31 +3,47 @@ enum { P1_SEAT=1, P1_DEPLOY=2, P1_TEAM=4 };
 static unsigned p1_features, deploy_grace_ms, team_match_limit;
 static Addr p1_mod;
 
-static bool playing_team(unsigned team) { return team==1 || team==2; }
-static bool local_identity(Addr player) {
-  if (!player || spot_ptr(player)!=spot_game+PLAYER_VT) return false;
-  Addr id=spot_ptr(player+0x38);
-  if (!id || (id>>8)==(UINT64_C(0x4246314400000000)>>8)) return false;
-  Addr local=spot_ptr(p1_mod+MOD_LOCAL_ID);
-  return local ? id==local : ((CrewPredicate)(p1_mod+0xde380))(player)!=0;
+/* The stock readers at 413e0 and 40dd0 range-check each address and use the
+   mod's exception handler on unreadable memory. A valid read stays in-process. */
+static Addr p1_read_ptr(Addr address) {
+  return ((Addr (*)(Addr))(p1_mod+0x413e0))(address);
+}
+static unsigned p1_read_u32(Addr address) {
+  return ((unsigned (*)(Addr))(p1_mod+0x40dd0))(address);
 }
 
+static bool playing_team(unsigned team) { return team==1 || team==2; }
+static Addr local_player_id(Addr player) {
+  if (!player) return 0;
+  Addr id=p1_read_ptr(player+0x38);
+  if (!id || (id>>8)==(UINT64_C(0x4246314400000000)>>8)) return 0;
+  Addr local=__atomic_load_n((Addr *)(p1_mod+MOD_LOCAL_ID),__ATOMIC_RELAXED);
+  if ((local && id!=local) || p1_read_ptr(player)!=spot_game+PLAYER_VT) return 0;
+  if (!local && !((CrewPredicate)(p1_mod+0xde380))(player)) return 0;
+  return id;
+}
+static bool local_identity(Addr player) { return local_player_id(player)!=0; }
+
 /* The caller passes the server's slot array. Revalidate the cached slot on every use. */
-static Addr roster_local(Addr roster, unsigned count, ULONGLONG now) {
+static Addr roster_local(Addr roster, unsigned count, ULONGLONG now, Addr *identity) {
   static unsigned slot;
   static ULONGLONG next_scan;
   if (!roster || !count || count>255) return 0;
-  Addr p=slot<count ? spot_ptr(roster+slot*sizeof(Addr)) : 0;
-  if (p && local_identity(p) && spot_int(p+0x1d08)==slot) return p;
+  Addr p=slot<count ? p1_read_ptr(roster+slot*sizeof(Addr)) : 0;
+  Addr id=local_player_id(p);
+  if (id && spot_int(p+0x1d08)==slot) { *identity=id; return p; }
   if (now<next_scan) return 0;
   next_scan=now+250;
   Addr players[255];
   if (!spot_read(roster,players,count*sizeof(Addr))) return 0;
-  for (unsigned i=0;i<count;++i)
-    if (players[i] && local_identity(players[i]) && spot_int(players[i]+0x1d08)==i) {
+  for (unsigned i=0;i<count;++i) {
+    id=local_player_id(players[i]);
+    if (id && spot_int(players[i]+0x1d08)==i) {
       slot=i;
+      *identity=id;
       return players[i];
     }
+  }
   return 0;
 }
 
@@ -267,6 +283,7 @@ typedef struct { TeamChoice choice; Addr player; unsigned epoch; bool cancel,wir
 static SRWLOCK team_input_lock=SRWLOCK_INIT;
 static TeamCensus published_census;
 static TeamClick accepted_click, waiting_click;
+static bool team_work_pending;
 typedef struct {
   char map[96];
   Addr bound_world;
@@ -322,6 +339,7 @@ static void publish_team_state(void) {
   published_census=team_census;
   accepted_click=(TeamClick){.player=team_pending.player,.epoch=team_pending.epoch,.wire=team_pending.wire,
       .choice={team_pending.identity,team_pending.world,team_pending.generation,team_pending.to}};
+  __atomic_store_n(&team_work_pending,accepted_click.player || waiting_click.player,__ATOMIC_RELEASE);
   ReleaseSRWLockExclusive(&team_input_lock);
 }
 
@@ -338,6 +356,7 @@ static bool buffer_team_click(Addr player,unsigned to,bool cancel) {
       (neutral || (published_census.seats && published_census.teams[to]>=published_census.seats));
   if (cancel || (duplicate && !accepted_click.wire) || (!duplicate && can_queue)) waiting_click=click;
   else if (duplicate) waiting_click=(TeamClick){0};
+  __atomic_store_n(&team_work_pending,accepted_click.player || waiting_click.player,__ATOMIC_RELEASE);
   ReleaseSRWLockExclusive(&team_input_lock);
   return duplicate || can_queue;
 }
@@ -479,16 +498,19 @@ static unsigned player_bot_limit(unsigned wanted,unsigned room,unsigned capacity
   unsigned limit=team_match_limit;
   if (!limit) limit=wanted<=64 ? 64 : (wanted+1)&~1u;
   if (limit>capacity) limit=capacity;
-  unsigned owned=spot_int(p1_mod+0xbadc18);
+  unsigned owned=__atomic_load_n((unsigned *)(p1_mod+0xbadc18),__ATOMIC_RELAXED);
   unsigned members=teams[1]+teams[2];
   unsigned playing_humans=members>owned ? members-owned : 0;
   unsigned usable=limit>playing_humans ? limit-playing_humans : 0;
   if (wanted>usable) wanted=usable;
   if (wanted>room) wanted=room;
   if (!TryAcquireSRWLockExclusive(&team_lock)) return owned<=254 ? owned : wanted;
-  team_census.seats=(limit+1)/2;
-  memcpy(team_census.teams,teams,sizeof(team_census.teams));
-  publish_team_state();
+  unsigned seats=(limit+1)/2;
+  if (team_census.seats!=seats || memcmp(team_census.teams,teams,sizeof(team_census.teams))) {
+    team_census.seats=seats;
+    memcpy(team_census.teams,teams,sizeof(team_census.teams));
+    publish_team_state();
+  }
   TeamRequest *r=&team_pending;
   if (r->player && owned<=254 && r->world==team_census.world && r->epoch==(unsigned)team_epoch &&
       r->world==spot_ptr(spot_game+SERVER_WORLD) && r->generation==spot_int(p1_mod+MOD_GENERATION) &&
@@ -528,6 +550,7 @@ static void team_request_tick(Addr player,Addr world,unsigned generation,ULONGLO
   AcquireSRWLockExclusive(&team_input_lock);
   TeamClick click=waiting_click;
   waiting_click=(TeamClick){0};
+  __atomic_store_n(&team_work_pending,accepted_click.player!=0,__ATOMIC_RELEASE);
   ReleaseSRWLockExclusive(&team_input_lock);
   if (click.player && click.player==player && click.choice.world==world &&
       click.choice.generation==generation && click.epoch==(unsigned)team_epoch &&
@@ -568,8 +591,13 @@ static void team_request_tick(Addr player,Addr world,unsigned generation,ULONGLO
    value so neither stock handler sends a premature team-full response. */
 static BYTE player_team_capture(Addr dispatcher, Addr raw, BYTE *out) {
   BYTE captured=((BYTE (*)(Addr,Addr,BYTE *))(p1_mod+0x784a0))(dispatcher,raw,out);
-  if (spot_ptr(raw)!=spot_game+0x2b44948 || spot_int(raw+8)!=TEAM_CATEGORY ||
-      spot_int(raw+12)!=TEAM_REQUEST_TYPE) return captured;
+  /* Other captured controls already have a validated type. The stock parser
+     can omit a team-zero player, so also examine the raw type when necessary. */
+  unsigned type;
+  if (captured) memcpy(&type,out+offsetof(TeamButton,type),sizeof(type));
+  else type=p1_read_u32(raw+12);
+  if (type!=TEAM_REQUEST_TYPE || p1_read_ptr(raw)!=spot_game+0x2b44948 ||
+      p1_read_u32(raw+8)!=TEAM_CATEGORY || (captured && p1_read_u32(raw+12)!=type)) return captured;
   Addr world=spot_ptr(spot_game+SERVER_WORLD);
   unsigned generation=spot_int(p1_mod+MOD_GENERATION);
   TeamEndpoints link={0};
@@ -678,9 +706,8 @@ static void restore_team(Addr player, Addr world, unsigned generation, unsigned 
   ReleaseSRWLockExclusive(&choice_lock);
 }
 
-static void first_team(Addr player,Addr world,unsigned generation,ULONGLONG now) {
+static void first_team(Addr player,Addr identity,Addr world,unsigned generation,ULONGLONG now) {
   if (!player || !world) return;
-  Addr identity=spot_ptr(player+0x38);
   if (initial_join.visit.identity!=identity || initial_join.visit.world!=world ||
       initial_join.visit.generation!=generation || initial_join.epoch!=(unsigned)team_epoch) {
     initial_join.visit=(TeamChoice){identity,world,generation,0};
@@ -707,21 +734,23 @@ static void first_team(Addr player,Addr world,unsigned generation,ULONGLONG now)
 
 static void player_roster_tick(Addr manager, Addr roster, unsigned count) {
   ((void (*)(Addr,Addr,unsigned))(p1_mod+0x12e5f0))(manager,roster,count);
-  if (!spot_game || spot_ptr(p1_mod+0xeca360)!=spot_game) return;
+  if (!spot_game || __atomic_load_n((Addr *)(p1_mod+0xeca360),__ATOMIC_RELAXED)!=spot_game) return;
   ULONGLONG now=GetTickCount64();
-  Addr world=spot_ptr(spot_game+SERVER_WORLD);
-  Addr player=world ? roster_local(roster,count,now) : 0;
-  unsigned mode=spot_int(p1_mod+0x7edff8), generation=spot_int(p1_mod+MOD_GENERATION);
+  Addr world=p1_read_ptr(spot_game+SERVER_WORLD), identity=0;
+  Addr player=world ? roster_local(roster,count,now,&identity) : 0;
+  unsigned mode=__atomic_load_n((unsigned *)(p1_mod+0x7edff8),__ATOMIC_RELAXED);
+  unsigned generation=__atomic_load_n((unsigned *)(p1_mod+MOD_GENERATION),__ATOMIC_RELAXED);
   if ((p1_features&P1_TEAM) && TryAcquireSRWLockExclusive(&team_lock)) {
-    if (team_census.world!=world || team_census.generation!=generation || team_census.epoch!=(unsigned)team_epoch)
-      team_census=(TeamCensus){0};
+    bool changed=team_census.world!=world || team_census.generation!=generation ||
+                 team_census.epoch!=(unsigned)team_epoch;
+    if (changed) team_census=(TeamCensus){0};
     team_census.roster=roster; team_census.count=count;
     team_census.world=world; team_census.generation=generation; team_census.epoch=team_epoch;
-    if (!team_census.seats) publish_team_state();
+    if (changed) publish_team_state();
     ReleaseSRWLockExclusive(&team_lock);
-    team_request_tick(player,world,generation,now);
+    if (__atomic_load_n(&team_work_pending,__ATOMIC_ACQUIRE)) team_request_tick(player,world,generation,now);
     restore_team(player,world,generation,mode,now);
-    first_team(player,world,generation,now);
+    first_team(player,identity,world,generation,now);
   }
   if (p1_features&P1_DEPLOY) {
     unsigned team=mode==2 && player ? spot_int(player+0x1c34) : 0;

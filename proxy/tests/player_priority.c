@@ -443,6 +443,15 @@ static void test_full_teams(void) {
   stub(p1_mod+0x9f8f0,(Addr)endpoints);
   stub(p1_mod+0x12b260,(Addr)reply);
   stub(spot_game+0x640cb80,(Addr)lookup_local);
+  setup_lobby(1,true);
+  /* Other validated controls retain their stock capture disposition. A
+     neutral player's unrelated, uncaptured packet may not enqueue a switch. */
+  BYTE other[0x50]={0}, output[sizeof(TeamButton)];
+  *(unsigned *)(other+8)=0x802ae469;
+  *(unsigned *)(other+12)=0x4c032b92;
+  assert(player_team_capture(*(Addr *)(context_data+0x10),(Addr)other,output)==1);
+  assign(human,0);
+  assert(player_team_capture(*(Addr *)(context_data+0x10),(Addr)other,output)==0 && !team_pending.player);
   unsigned census[3];
   for (unsigned wrong_tail=0;wrong_tail<=1;wrong_tail++) {
     setup_lobby(1,!wrong_tail);
@@ -554,6 +563,7 @@ int main(void) {
   p1_mod=repair_mod=(Addr)VirtualAlloc(NULL,0xf00000,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
   spot_game=(Addr)VirtualAlloc(NULL,0x8000000,MEM_RESERVE,PAGE_NOACCESS);
   assert(p1_mod && spot_game);
+  stub(p1_mod+0x413e0,(Addr)spot_ptr); stub(p1_mod+0x40dd0,(Addr)spot_int);
   stub(p1_mod+MOD_VEHICLE,(Addr)snapshot); stub(p1_mod+0xa5820,(Addr)issue_exit);
   stub(p1_mod+0x40c50,(Addr)enabled_byte); stub(p1_mod+0x111630,(Addr)button);
   stub(p1_mod+0xc57e0,(Addr)no_log);

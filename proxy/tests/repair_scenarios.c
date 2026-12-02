@@ -173,7 +173,7 @@ int main(void) {
   wall+=1200; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);
   assert(repair_counts[R2_UNSTUCK]==1);
   wall+=1000; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,-1.0f);   /* reverse, full lock */
-  wall+=1801; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,0.0f);     /* forward, straighten */
+  wall+=1801; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,.2f);      /* follow route steering */
   *(uint64_t *)(rec+0xc68)=12345;
   rec[0xd88]=42;
   wall+=801;  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
@@ -207,7 +207,7 @@ int main(void) {
   for (int k=0;k<4;++k) {
     expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
     wall+=1250; expect_pair(repair_drive(rec,1,1,.2f,&v),-0.95f,turn[k]);
-    wall+=2800; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,0.0f);
+    wall+=2800; expect_pair(repair_drive(rec,1,1,.2f,&v),0.55f,.2f);
     wall+=800;  expect_pair(repair_drive(rec,1,1,.2f,&v),1,.2f);
     wall+=8000;
   }
@@ -242,6 +242,46 @@ int main(void) {
   v.pos.x=NAN;
   wall+=1250; expect_pair(repair_drive(rec,3,1,.2f,&v),1,.2f);
   assert(vehicle_recovery[3].stall_ms==0 && sample_count==6);
+  /* Neither replanning nor time alone replenishes a stationary hull's attempts. */
+  v.pos.x=3;
+  VehicleRecovery *stuck=&vehicle_recovery[4];
+  expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  stuck->attempt=unstuck_max_attempts;
+  stuck->obstruction=v.pos;
+  *(int *)(rec+0xc54)=0;
+  wall+=30000; expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  *(int *)(rec+0xc54)=4;
+  expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  wall+=1300; expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  assert(stuck->attempt==unstuck_max_attempts);
+  v.pos.x+=6;
+  expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  wall+=1300; expect_pair(repair_drive(rec,4,1,.2f,&v),-.95f,-1);
+  assert(stuck->attempt==1);
+  /* Three metres of actual backup immediately gives steering back to the route. */
+  v.pos.z+=3; ++wall;
+  expect_pair(repair_drive(rec,4,.3f,-.4f,&v),.3f,-.4f);
+  assert(!stuck->phase && repair_counts[R2_UNSTUCK_OK]==2);
+  /* Reverse, braking, or a native escape take priority over the patch. */
+  ++*(unsigned *)(rec+8);
+  for (int k=0;k<3;++k) { wall+=1300; expect_pair(repair_drive(rec,4,-.5f,.1f,&v),-.5f,.1f); }
+  assert(!stuck->attempt);
+  expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  wall+=1300; expect_pair(repair_drive(rec,4,1,.2f,&v),-.95f,-1);
+  *(uint64_t *)(rec+0xc80)=1100;
+  ++wall; expect_pair(repair_drive(rec,4,.4f,.75f,&v),.4f,.75f);
+  wall+=12000; expect_pair(repair_drive(rec,4,.4f,.75f,&v),.4f,.75f);
+  assert(!stuck->phase && stuck->attempt==1);
+  *(uint64_t *)(mod+MOD_TICK)=1100;
+  expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f);
+  wall+=1300; expect_pair(repair_drive(rec,4,1,.2f,&v),-.95f,1);
+  wall+=2800; expect_pair(repair_drive(rec,4,.25f,-.65f,&v),.25f,-.65f);
+  ++wall; expect_pair(repair_drive(rec,4,0,.25f,&v),0,.25f);
+  assert(!stuck->phase);
+  ++*(unsigned *)(rec+0xdc0);
+  *(int *)(rec+0xc58)=4;
+  for (int k=0;k<3;++k) { wall+=1300; expect_pair(repair_drive(rec,4,1,.2f,&v),1,.2f); }
+  assert(!stuck->attempt && !stuck->stall_ms);
   OpsPoint p[]={
     {.team=1,.valid=1,.non_base=1,.front_distance=30},
     {.team=1,.valid=1,.non_base=1,.front_distance=15,.nearby=35},

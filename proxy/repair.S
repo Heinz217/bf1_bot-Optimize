@@ -166,6 +166,32 @@ begin unstick
 2:  jmp [rip+r2_unstick_slots+16]
 slots unstick,3
 
+/* The ordinary driver retries the same heading when a nominally clear exit
+   produces no movement. Change only the order of its three stock probe angles.
+   RBP already points to the angle array, R14 to the native driver record. */
+begin escape_angles
+    mov dword ptr [rbp+8],0x3f800000
+    test r12b,r12b
+    jnz 2f
+    push rax
+    mov rax,[rip+r2_escape_angles_slots+16]
+    cmp [rsp+0x120],rax       /* return to the ordinary driver's escape call */
+    jne 1f
+    mov eax,[r14+0xd64]
+    sub eax,3
+    jb 1f
+    mov dword ptr [rbp+8],0
+    test al,2
+    jnz 3f
+    mov dword ptr [rbp],0x3f0ccccd
+    mov dword ptr [rbp+4],0x3f800000
+    jmp 1f
+3:  mov dword ptr [rbp],0x3f800000
+    /* Angle 2 is already 0.55 radians. The native loop tries both signs. */
+1:  pop rax
+2:  jmp [rip+r2_escape_angles_slots+8]
+slots escape_angles,3
+
 begin route_reply
     save
     mov rcx,rsi
