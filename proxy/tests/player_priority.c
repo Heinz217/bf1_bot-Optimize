@@ -6,12 +6,14 @@ static ULONGLONG test_clock(void) { return wall; }
 #include "proxy.c"
 #include <assert.h>
 
-static BYTE human_data[0x1e00], bot_data[0x1e00], guest_data[0x1e00];
+static BYTE human_data[0x1e40], bot_data[0x1e00], guest_data[0x1e00];
 static Addr human=(Addr)human_data, bot=(Addr)bot_data, guest=(Addr)guest_data;
 static BYTE soldier_data[0x220], health_data[0x30];
 static Addr seat_slots[3], seat_objects[3], vehicle=0x777700;
 static unsigned nseats, exits, entries, team_calls, team_capacity=1;
 static bool deny_team, deny_seat;
+static bool deny_assignment, deny_squad_leave, require_no_squad;
+static unsigned assignment_calls,squad_changes;
 static Addr server_slots[255];
 static bool simulate_teams, reenter_engine;
 static unsigned nested_setters, nested_replies;
@@ -47,6 +49,21 @@ static void issue_exit(unsigned i,unsigned action) {
 }
 static BYTE enabled_byte(Addr a) { return *(BYTE *)a; }
 static void assign(Addr p,unsigned team) { *(unsigned *)(p+0x1c34)=team; }
+static void reconcile_assignment(Addr p,unsigned team) {
+  if (p==human) {
+    ++assignment_calls;
+    assert(player_squad(p)==0);
+    if (deny_assignment) return;
+  }
+  assign(p,team);
+}
+static BYTE change_squad(Addr service,Addr p,unsigned squad,unsigned flags) {
+  assert(service==spot_game+0x3a09840 && p==human && flags==0 && squad<=32);
+  ++squad_changes;
+  if (!squad && deny_squad_leave) return 0;
+  *(unsigned *)(p+0x1de0+0x34)=squad;
+  return 1;
+}
 static BYTE change(Addr service,Addr p,unsigned to,BYTE flag,BYTE notify) {
   assert(service==spot_game+0x3a09840 && p==human && flag==1 && notify==1);
   ++team_calls;
@@ -56,7 +73,7 @@ static BYTE change(Addr service,Addr p,unsigned to,BYTE flag,BYTE notify) {
     Addr member=simulate_teams ? server_slots[i] : spot_ptr(p1_mod+0xbb1c00+i*sizeof(Addr));
     if (member && member!=p && spot_int(member+0x1c34)==to) ++members;
   }
-  if (deny_team || members>=team_capacity) return 0;
+  if (deny_team || members>=team_capacity || (require_no_squad && player_squad(p))) return 0;
   assign(p,to);
   if (reenter_engine) { ++nested_setters; nested_roster(); }
   return 1;
@@ -316,6 +333,9 @@ static void team_frame(void) {
     return;
   }
   player_roster_tick((Addr)manager_data,(Addr)server_slots,255);
+  /* The stock bot scheduler at 1490da skips reconciliation when its only
+     human has any of these three loading flags clear. */
+  if (!human_data[0x1dc0] || !human_data[0x1dc1] || !human_data[0x1dc2]) return;
   assert_roster(teams);
   unsigned limit=player_bot_limit(wanted_count,254,255,teams);
   if (BOT_COUNT>limit && tick%30==0) {
@@ -361,6 +381,9 @@ static void setup_lobby(unsigned player_team,bool tail_on_target) {
   }
   native_removals=native_spawns=last_removed_team=last_spawn_team=0;
   hold_removal=false; removal_attempts=disabled_ticks=0;
+  deny_assignment=deny_squad_leave=require_no_squad=false;
+  assignment_calls=squad_changes=0;
+  *(unsigned *)(human+0x1de0+0x34)=0;
   accepted_replies=failed_replies=0;
   deny_team=false; team_capacity=32;
   frames(1); /* publish the actual native per-team census */
@@ -429,6 +452,86 @@ static void test_first_admission(void) {
   assert(native_removals==1 && last_removed_team==1 && !native_spawns && !accepted_replies);
   wanted_count=63;
 }
+static void test_rejected_team_button(void) {
+  for (unsigned mode=0;mode<=6;mode++) {
+    setup_lobby(1,false);
+    *(unsigned *)(p1_mod+0x7edff8)=mode;
+    remember_team((TeamChoice){spot_ptr(human+0x38),game_world,game_generation,1});
+    *(unsigned *)(human+0x1de0+0x34)=5;
+    deny_team=true;
+    assert(select_team(0)==2 && select_team(2)==2);
+    frames(120);
+    assert(spot_int(human+0x1c34)==2 && player_squad(human)==0);
+    assert(native_removals==1 && native_spawns==1 && assignment_calls==1 && squad_changes==1);
+    assert(accepted_replies==1 && !failed_replies && choice.team==(mode==2 ? 2u : 0u));
+  }
+
+  /* The room hint can exceed the actual map capacity. A successful ordinary
+     switch on its first try costs no bot, a persistent rejection makes room
+     once even though the hint says 32/64. */
+  team_match_limit=128;
+  setup_lobby(1,true); team_capacity=64;
+  human_data[0x1dc1]=0;
+  assert(select_team(2)==2); frames(120);
+  assert(spot_int(human+0x1c34)==2 && accepted_replies==1 && !native_removals && !assignment_calls);
+  setup_lobby(1,true); team_capacity=64; deny_team=true;
+  assert(select_team(2)==2); frames(2); deny_team=false; frames(90);
+  assert(spot_int(human+0x1c34)==2 && accepted_replies==1 && !native_removals && !assignment_calls);
+  setup_lobby(1,true); deny_team=true;
+  assert(select_team(2)==2); frames(120);
+  assert(spot_int(human+0x1c34)==2 && accepted_replies==1 && native_removals==1 && assignment_calls==1);
+  team_match_limit=0;
+
+  setup_lobby(1,true); deny_team=deny_squad_leave=true;
+  *(unsigned *)(human+0x1de0+0x34)=5;
+  assert(select_team(2)==2); frames(360);
+  assert(!assignment_calls && squad_changes==1 && player_squad(human)==5);
+  assert(spot_int(human+0x1c34)==1 && !accepted_replies && failed_replies==1);
+
+  setup_lobby(1,true); require_no_squad=true;
+  *(unsigned *)(human+0x1de0+0x34)=5;
+  assert(select_team(2)==2); frames(120);
+  assert(spot_int(human+0x1c34)==2 && accepted_replies==1 && !assignment_calls && squad_changes==1);
+
+  setup_lobby(1,true); deny_team=true;
+  assert(select_team(2)==2); frames(30);
+  assert(native_removals==1);
+  assign(BOT_TABLE[1],2); BOT_TEAMS[1]=2; /* a server-side transfer takes the opened seat */
+  frames(360);
+  assert(spot_int(human+0x1c34)==1 && !assignment_calls && failed_replies==1);
+
+  setup_lobby(1,true); deny_team=true;
+  *(unsigned *)(human+0x1de0+0x34)=5;
+  assert(select_team(2)==2);
+  for (unsigned i=0;i<120 && !assignment_calls;i++) team_frame();
+  assert(assignment_calls==1 && !accepted_replies && spot_int(human+0x1c34)==2);
+  assign(human,1); /* engine changed it back before the next authoritative scan */
+  frames(360);
+  assert(!accepted_replies && failed_replies==1 && player_squad(human)==5);
+
+  setup_lobby(1,true); deny_team=true;
+  *(Addr *)(human+0x1d18)=(Addr)soldier_data;
+  assert(select_team(2)==1 && !team_pending.player);
+  *(Addr *)(human+0x1d18)=0; *(Addr *)(human+0x1d38)=vehicle;
+  assert(select_team(2)==1 && !team_pending.player);
+  frames(60);
+  assert(!native_removals && !assignment_calls && !accepted_replies);
+
+  setup_lobby(1,true); deny_team=true;
+  *(Addr *)(human+0x1d18)=*(Addr *)(human+0x1d58)=(Addr)soldier_data;
+  *(float *)(health_data+0x20)=0;
+  assert(select_team(2)==2); frames(120); /* the dead body still exists on the deploy screen */
+  assert(spot_int(human+0x1c34)==2 && accepted_replies==1 && assignment_calls==1);
+  *(float *)(health_data+0x20)=100;
+
+  setup_lobby(1,true); deny_team=true;
+  *(BYTE *)(p1_mod+0x7ee01e)=1;
+  assert(select_team(2)==1 && !team_pending.player);
+  frames(60); assert(!native_removals && !assignment_calls);
+  setup_lobby(0,true); *(BYTE *)(p1_mod+0x7f1078)=1;
+  assert(select_team(2)==0 && !team_pending.player);
+  *(BYTE *)(p1_mod+0x7f1078)=0;
+}
 static void test_full_teams(void) {
   simulate_teams=true; p1_features=P1_TEAM;
   *(Addr *)(spot_game+GAME_CONTEXT)=(Addr)context_data;
@@ -482,11 +585,13 @@ static void test_full_teams(void) {
   assert(native_removals==1 && last_removed_team==2 && native_spawns==1 && last_spawn_team==1);
   assert(accepted_replies==1 && !failed_replies);
 
-  setup_lobby(1,true); deny_team=true;
+  setup_lobby(1,true); deny_team=deny_assignment=true;
+  *(unsigned *)(human+0x1de0+0x34)=3;
   select_team(2); select_team(2); frames(750);
   assert_roster(census);
   assert(spot_int(human+0x1c34)==1 && native_removals==1 && native_spawns==1);
   assert(!accepted_replies && failed_replies==1);
+  assert(assignment_calls==1 && squad_changes==2 && player_squad(human)==3);
   assert(census[1]==32 && census[2]==32);
 
   setup_lobby(1,false); hold_removal=true;
@@ -530,6 +635,7 @@ static void test_full_teams(void) {
   assert_roster(census);
   assert(spot_int(human+0x1c34)==2 && census[1]==32 && census[2]==32);
   assert(native_removals==1 && last_removed_team==2 && !accepted_replies);
+  test_rejected_team_button();
   test_first_admission();
   player_leave("frontend"); simulate_teams=false;
 }
@@ -568,7 +674,10 @@ int main(void) {
   stub(p1_mod+0x40c50,(Addr)enabled_byte); stub(p1_mod+0x111630,(Addr)button);
   stub(p1_mod+0xc57e0,(Addr)no_log);
   stub(spot_game+0xd461d0,(Addr)enter); stub(spot_game+0x7a79df0,(Addr)change);
-  stub(spot_game+0x6365390,(Addr)assign);
+  stub(spot_game+0x6365390,(Addr)reconcile_assignment);
+  stub(spot_game+0x7a798c0,(Addr)change_squad);
+  assert(VirtualAlloc((void *)((spot_game+0x3482988)&~(Addr)4095),4096,MEM_COMMIT,PAGE_READWRITE));
+  *(unsigned *)(spot_game+0x3482988)=0x1de0;
   seat_ready_cached=1;
   *(Addr *)human=*(Addr *)bot=*(Addr *)guest=spot_game+PLAYER_VT;
   *(Addr *)(human+0x38)=*(Addr *)(p1_mod+MOD_LOCAL_ID)=12345;
@@ -579,4 +688,5 @@ int main(void) {
   test_supply(); test_seats(); test_deployment(); test_teams(); test_full_teams();
   puts("PASS player seat reclaim, deployment refresh windows and Operations side restore");
   puts("PASS full teams, admission from team 0, physical roster removal/refill, cancellation and retry");
+  puts("PASS mode IDs 0..6, server refusal after removal, squad cleanup/rollback and authoritative team readback");
 }

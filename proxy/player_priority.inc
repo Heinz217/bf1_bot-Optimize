@@ -267,8 +267,9 @@ typedef struct {
 typedef struct {
   Addr player, identity, world, tail, partner;
   unsigned generation, epoch, from, to, tail_index, tail_slot, tail_from, partner_index;
+  unsigned team_size_before, refused, previous_squad;
   ULONGLONG expires, next_try;
-  bool wire, swapped, shrinking;
+  bool wire, swapped, shrinking, reconciled;
 } TeamRequest;
 static TeamCensus team_census;
 static TeamRequest team_pending;
@@ -346,14 +347,13 @@ static void publish_team_state(void) {
 static bool buffer_team_click(Addr player,unsigned to,bool cancel) {
   TeamClick click={.player=player,.epoch=team_epoch,.cancel=cancel,
       .choice={spot_ptr(player+0x38),spot_ptr(spot_game+SERVER_WORLD),spot_int(p1_mod+MOD_GENERATION),to}};
-  bool neutral=spot_int(player+0x1c34)==0;
   AcquireSRWLockExclusive(&team_input_lock);
   bool duplicate=accepted_click.player==player && accepted_click.epoch==click.epoch &&
       accepted_click.choice.world==click.choice.world && accepted_click.choice.generation==click.choice.generation &&
       accepted_click.choice.identity==click.choice.identity && accepted_click.choice.team==to;
   bool can_queue=playing_team(to) && published_census.world==click.choice.world &&
       published_census.generation==click.choice.generation && published_census.epoch==click.epoch &&
-      (neutral || (published_census.seats && published_census.teams[to]>=published_census.seats));
+      published_census.roster && !*(BYTE *)(p1_mod+0x7ee01e);
   if (cancel || (duplicate && !accepted_click.wire) || (!duplicate && can_queue)) waiting_click=click;
   else if (duplicate) waiting_click=(TeamClick){0};
   __atomic_store_n(&team_work_pending,accepted_click.player || waiting_click.player,__ATOMIC_RELEASE);
@@ -361,11 +361,24 @@ static bool buffer_team_click(Addr player,unsigned to,bool cancel) {
   return duplicate || can_queue;
 }
 
-static bool team_player_ready(Addr p) {
+/* Follow 11171f..11177c: a retained corpse may still occupy the soldier
+   field. An unrecognised health object cannot establish that it is dead. */
+static bool team_undeployed(Addr p) {
+  Addr soldier,vehicle,controlled;
+  if (!spot_read(p+0x1d38,&vehicle,sizeof(vehicle)) || vehicle ||
+      !spot_read(p+0x1d18,&soldier,sizeof(soldier)) ||
+      !spot_read(p+0x1d58,&controlled,sizeof(controlled)) || (controlled && controlled!=soldier)) return false;
+  if (!soldier) return true;
+  Addr health=spot_ptr(soldier+0x210);
+  float hp;
+  return spot_ptr(soldier)==spot_game+SOLDIER_VT && spot_ptr(health)==spot_game+SOLDIER_HP_VT &&
+         spot_read(health+0x20,&hp,sizeof(hp)) && isfinite(hp) && hp<=0;
+}
+
+static bool team_player_ready(Addr p,bool manual) {
   BYTE ready[3];
-  return local_identity(p) && spot_read(p+0x1dc0,ready,sizeof(ready)) &&
-         ready[0] && ready[1] && ready[2] && !spot_ptr(p+0x1d38) &&
-         !spot_soldier_alive(spot_ptr(p+0x1d18));
+  return local_identity(p) && team_undeployed(p) && (manual ||
+         (spot_read(p+0x1dc0,ready,sizeof(ready)) && ready[0] && ready[1] && ready[2]));
 }
 
 /* 9f8f0 only succeeds for the offline server/client pair with one connection.
@@ -419,6 +432,8 @@ static bool prepare_team_tail(TeamRequest *r, unsigned owned) {
     r->partner=bots[partner]; r->partner_index=partner; r->swapped=true;
   }
   r->tail=tail; r->tail_from=from; r->tail_index=index; r->tail_slot=slot;
+  r->team_size_before=team_census.teams[r->to];
+  r->refused=0;
   r->shrinking=true;
   return true;
 }
@@ -434,8 +449,11 @@ static bool team_tail_gone(const TeamRequest *r, unsigned owned) {
          spot_read(team_census.roster+8*r->tail_slot,&slot,sizeof(slot)) && slot!=r->tail;
 }
 
+static void restore_request_squad(TeamRequest *r);
+
 static void finish_team_request(TeamRequest *r, bool success, bool same_map) {
   bool removed=r->shrinking && same_map && team_tail_gone(r,spot_int(p1_mod+0xbadc18));
+  if (!success && same_map && r->previous_squad) restore_request_squad(r);
   if ((!success || !removed) && same_map && r->swapped) {
     /* If the tail was already removed, the builder fills the now smaller
        side after release. Undo the surviving partner's temporary transfer. */
@@ -449,10 +467,13 @@ static void finish_team_request(TeamRequest *r, bool success, bool same_map) {
       if (team_endpoint(r->player,r->world,r->generation,&link))
         ((void (*)(Addr,int,unsigned))(p1_mod+0x12b260))(link.server_owner+0x10,
             success ? -1 : 4,spot_int(r->player+0x1c34));
-      if (success && spot_int(p1_mod+0x7edff8)==2) remember_team(desired);
+      if (success) remember_team(spot_int(p1_mod+0x7edff8)==2 ? desired : (TeamChoice){0});
     } else if (!success) restore_failed=desired;
   }
-  plog("p1_team admission=%s to=%u physical_remove=%u",success ? "accepted" : "released",r->to,removed);
+  plog("p1_team admission=%s to=%u physical_remove=%u mode=%u from=%u team1=%u team2=%u seats=%u",
+       success ? "accepted" : "released",r->to,removed,
+       __atomic_load_n((unsigned *)(p1_mod+0x7edff8),__ATOMIC_RELAXED),r->from,
+       team_census.teams[1],team_census.teams[2],team_census.seats);
   *r=(TeamRequest){0};
   publish_team_state();
 }
@@ -473,7 +494,7 @@ static bool queue_team_locked(Addr player, unsigned to, bool wire) {
     if (accepted && wire && !r->wire) { r->wire=true; publish_team_state(); }
   } else if (world && !*(BYTE *)(p1_mod+0x7ee01e) && from!=to && (from==0 || playing_team(from)) &&
              team_census.world==world && team_census.generation==generation &&
-             ((!from) || (team_census.seats && team_census.teams[to]>=team_census.seats &&
+             (wire || (!from) || (team_census.seats && team_census.teams[to]>=team_census.seats &&
                                   spot_int(p1_mod+0xbadc18)>0)) && team_roster_slot(player,&slot) &&
              (wire || restore_failed.identity!=id || restore_failed.world!=world ||
               restore_failed.generation!=generation || restore_failed.team!=to)) {
@@ -486,7 +507,7 @@ static bool queue_team_locked(Addr player, unsigned to, bool wire) {
 }
 
 static bool queue_team_request(Addr player, unsigned to, bool wire) {
-  if (!playing_team(to) || !team_player_ready(player)) return false;
+  if (!playing_team(to) || !team_player_ready(player,wire)) return false;
   if (!TryAcquireSRWLockExclusive(&team_lock)) return wire && buffer_team_click(player,to,false);
   bool accepted=queue_team_locked(player,to,wire);
   ReleaseSRWLockExclusive(&team_lock);
@@ -515,9 +536,10 @@ static unsigned player_bot_limit(unsigned wanted,unsigned room,unsigned capacity
   if (r->player && owned<=254 && r->world==team_census.world && r->epoch==(unsigned)team_epoch &&
       r->world==spot_ptr(spot_game+SERVER_WORLD) && r->generation==spot_int(p1_mod+MOD_GENERATION) &&
       r->generation==team_census.generation && GetTickCount64()<r->expires) {
-    if (!r->shrinking && owned && teams[r->to]>=team_census.seats &&
+    if (!r->shrinking && owned && teams[r->to] &&
+        (teams[r->to]>=team_census.seats || (r->wire && r->refused>=2)) &&
         !*(BYTE *)(p1_mod+0x7ee01e) &&
-        *(uint64_t *)(p1_mod+MOD_TICK)%30==0)
+        *(uint64_t *)(p1_mod+MOD_TICK)%30==0 && team_player_ready(r->player,r->wire))
       prepare_team_tail(r,owned);
     /* Never reduce below the selected tail index for this admission. When
        !setbot is lowered, the native target takes effect again after release. */
@@ -529,6 +551,86 @@ static unsigned player_bot_limit(unsigned wanted,unsigned room,unsigned capacity
 
 static BYTE player_change_team(Addr service, Addr player, unsigned to, BYTE flag, BYTE notify) {
   return ((NativeTeam)(spot_game+0x7a79df0))(service,player,to,flag,notify);
+}
+
+/* f2e50 reads the current squad from the player extension. Preserve an
+   unreadable extension as unknown; treating it as squad zero could leave a
+   player registered in their old team's squad. */
+static unsigned player_squad(Addr player) {
+  unsigned offset=spot_int(spot_game+0x3482988);
+  return offset>=0x1de0 && offset<=0x3fff ? spot_int(player+offset+0x34) : UINT32_MAX;
+}
+
+static void set_player_squad(Addr player,unsigned squad) {
+  ((BYTE (*)(Addr,Addr,unsigned,unsigned))(spot_game+0x7a798c0))(spot_game+0x3a09840,player,squad,0);
+}
+
+/* Use a fresh count only on the exceptional path, after confirmed stock
+   removal. The normal roster hook publishes its count before that removal. */
+static bool target_seat_open(const TeamRequest *r) {
+  Addr slots[255];
+  unsigned count=team_census.count,members=0;
+  if (!count || count>255 || !spot_read(team_census.roster,slots,count*sizeof(*slots))) return false;
+  for (unsigned i=0;i<count;i++) if (slots[i]) {
+    unsigned team=spot_int(slots[i]+0x1c34);
+    if (team>2) return false;
+    if (team==r->to) ++members;
+  }
+  return members<r->team_size_before && members<team_census.seats;
+}
+
+static bool current_team_player(const TeamRequest *r) {
+  unsigned slot;
+  return r->epoch==(unsigned)team_epoch && r->world==p1_read_ptr(spot_game+SERVER_WORLD) &&
+      r->generation==p1_read_u32(p1_mod+MOD_GENERATION) && local_player_id(r->player)==r->identity &&
+      team_roster_slot(r->player,&slot) && team_undeployed(r->player);
+}
+
+static void restore_request_squad(TeamRequest *r) {
+  if (r->previous_squad && current_team_player(r) && spot_int(r->player+0x1c34)==r->from &&
+      player_squad(r->player)==0) {
+    set_player_squad(r->player,r->previous_squad);
+    if (player_squad(r->player)==r->previous_squad) r->previous_squad=0;
+  }
+}
+
+static bool superseded_team_click(const TeamRequest *r) {
+  AcquireSRWLockShared(&team_input_lock);
+  bool changed=waiting_click.player==r->player && waiting_click.epoch==r->epoch &&
+      waiting_click.choice.world==r->world && waiting_click.choice.generation==r->generation &&
+      (waiting_click.cancel || waiting_click.choice.team!=r->to);
+  ReleaseSRWLockShared(&team_input_lock);
+  return changed;
+}
+
+/* The ordinary service can keep rejecting an Operations switch even after
+   native cleanup removed the target bot. Leave the old squad through the
+   human button's service, then use the server's player team setter (12c625).
+   The outer tick verifies the result on the following roster pass. */
+static void reconcile_team(TeamRequest *r) {
+  TeamEndpoints link={0};
+  if (!r->wire) {
+    AcquireSRWLockShared(&choice_lock);
+    bool restoring=choice.identity==r->identity && choice.team==r->to &&
+        (choice.world!=r->world || choice.generation!=r->generation);
+    ReleaseSRWLockShared(&choice_lock);
+    if (!restoring) return;
+  }
+  if (!current_team_player(r) || superseded_team_click(r) || !team_endpoint(r->player,r->world,r->generation,&link) ||
+      !target_seat_open(r) || spot_int(r->player+0x1c34)!=r->from) return;
+  unsigned squad=player_squad(r->player);
+  if (squad>32) return;
+  r->reconciled=true;
+  r->previous_squad=squad;
+  if (squad) set_player_squad(r->player,0);
+  if (!current_team_player(r) || spot_int(r->player+0x1c34)!=r->from || player_squad(r->player)!=0) return;
+  if (squad && !superseded_team_click(r)) {
+    player_change_team(spot_game+0x3a09840,r->player,r->to,1,1);
+    if (!current_team_player(r) || spot_int(r->player+0x1c34)!=r->from || player_squad(r->player)!=0) return;
+  }
+  if (!superseded_team_click(r) && (!squad || target_seat_open(r)))
+    ((void (*)(Addr,unsigned))(spot_game+0x6365390))(r->player,r->to);
+  if (squad) restore_request_squad(r);
 }
 
 /* Native cleanup failures set 7ee01e and stop the normal roster path entirely.
@@ -558,7 +660,7 @@ static void team_request_tick(Addr player,Addr world,unsigned generation,ULONGLO
     if (click.cancel) {
       if (r->player==player) { r->wire=false; finish_team_request(r,false,true); }
     } else {
-      if ((!team_player_ready(player) || !queue_team_locked(player,click.choice.team,true)) && !r->player) {
+      if ((!team_player_ready(player,true) || !queue_team_locked(player,click.choice.team,true)) && !r->player) {
         /* The queued button found a vacancy by the time the server could
            process it. Retry and reply through the same verified endpoint. */
         *r=(TeamRequest){.player=player,.identity=click.choice.identity,.world=world,
@@ -574,7 +676,7 @@ static void team_request_tick(Addr player,Addr world,unsigned generation,ULONGLO
     bool current=same_map && player==r->player && spot_ptr(player+0x38)==r->identity;
     unsigned actual=current ? spot_int(player+0x1c34) : UINT32_MAX;
     unsigned owned=spot_int(p1_mod+0xbadc18);
-    if (!current || actual==r->to || actual!=r->from || now>=r->expires || !team_player_ready(player)) {
+    if (!current || actual==r->to || actual!=r->from || now>=r->expires || !team_player_ready(player,r->wire)) {
       finish_team_request(r,current && actual==r->to,same_map);
     } else if ((team_tail_gone(r,owned) ||
                (!r->shrinking && (!team_census.seats || team_census.teams[r->to]<team_census.seats))) &&
@@ -582,6 +684,7 @@ static void team_request_tick(Addr player,Addr world,unsigned generation,ULONGLO
       r->next_try=now+200;
       player_change_team(spot_game+0x3a09840,player,r->to,1,1);
       if (spot_int(player+0x1c34)==r->to) finish_team_request(r,true,true);
+      else if (++r->refused>=2 && !r->reconciled && team_tail_gone(r,owned)) reconcile_team(r);
     }
   }
   ReleaseSRWLockExclusive(&team_lock);
@@ -606,7 +709,7 @@ static BYTE player_team_capture(Addr dispatcher, Addr raw, BYTE *out) {
       !link.server_owner || spot_ptr(raw+0x30)!=link.server_owner+0x10) return captured;
   Addr player=((Addr (*)(Addr,unsigned))(spot_game+0x640cb80))(link.server_owner+0x10,0);
   unsigned from=spot_int(player+0x1c34), wanted=spot_int(raw+0x48);
-  if (!captured && from!=0) return captured;
+  if (!captured && (from!=0 || *(BYTE *)(p1_mod+0x7f1078))) return captured;
   if (captured) {
     TeamButton button; memcpy(&button,out,sizeof(button));
     if (button.player!=player || button.type!=TEAM_REQUEST_TYPE || button.before!=from) return captured;
@@ -641,8 +744,12 @@ static void player_team_button(const BYTE *request) {
   memcpy(&type,request+0x1c,4); memcpy(&wanted,request+0x20,4); memcpy(&before,request+0x24,4);
   if (type!=0x94f923a5 || !playing_team(before) || !local_identity(player)) return;
   if (!wanted) wanted=3-before;
-  if (playing_team(wanted) && spot_int(player+0x1c34)==wanted) {
-    if (spot_int(p1_mod+0x7edff8)!=2) {
+  if (!playing_team(wanted)) return;
+  unsigned actual=spot_int(player+0x1c34), mode=spot_int(p1_mod+0x7edff8);
+  if (actual!=wanted) {
+    plog("p1_team native_unconfirmed mode=%u from=%u to=%u actual=%u",mode,before,wanted,actual);
+  } else {
+    if (mode!=2) {
       remember_team((TeamChoice){0});
       return;
     }
@@ -716,7 +823,7 @@ static void first_team(Addr player,Addr identity,Addr world,unsigned generation,
   if (initial_join.done) return;
   unsigned from=spot_int(player+0x1c34);
   if (playing_team(from)) { initial_join.done=true; return; }
-  if (from || !team_player_ready(player)) { initial_join.since=now; return; }
+  if (from || !team_player_ready(player,false)) { initial_join.since=now; return; }
   if (now-initial_join.since<1500 || !participant_view(world,generation,now)) return;
   AcquireSRWLockShared(&choice_lock);
   bool restoring=choice.identity==identity && choice.team && spot_int(p1_mod+0x7edff8)==2;
