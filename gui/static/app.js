@@ -362,7 +362,14 @@ function renderTopStatus() {
   }
   if (p.diff) {
     const totalDiff = p.diff.changed.length + p.diff.removed.length + p.diff.added.length;
-    document.getElementById("navBadgeDiff").textContent = totalDiff ? `${totalDiff} 改` : "同默认";
+    const base = app.schema.default_config;
+    const config = p.config;
+    const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
+      || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
+      || config.mortar_enabled !== base.mortar_enabled || config.mod_config.mode !== base.mod_config.mode
+      || config.mod_config.bots !== base.mod_config.bots
+      || Object.values(config.mod_config.bots_switches).some(value => value !== null));
+    document.getElementById("navBadgeDiff").textContent = totalDiff ? `${totalDiff} 行改动` : iniChanged ? "配置已改" : "补丁行相同";
   }
 }
 
@@ -582,6 +589,7 @@ function createParamControl(targetObj, key, spec, disabled) {
       </label>
     `;
     const cb = row.querySelector("input");
+    cb.setAttribute("aria-label", label);
     cb.addEventListener("change", () => {
       targetObj[key] = cb.checked;
       schedulePreview();
