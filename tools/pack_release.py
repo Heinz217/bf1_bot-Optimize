@@ -18,6 +18,7 @@ GUI_FILES = (
     "gui/presets/vanilla_conservative.json", "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
 )
 CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
+ELITE_PLUGIN = "Frosty/Plugins/BF1EliteDeploy.dll"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -95,7 +96,8 @@ def verify_release_text_files(release_dir: Path) -> None:
             raise AssertionError(f"File must use CRLF: {p}")
 
 
-def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None) -> None:
+def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None,
+              elite_plugin: Path | None = None) -> None:
     patches_txt = REPO / "patches" / "bf1bot_patches.txt"
     spot_ini = REPO / "patches" / "bf1bot_spot.ini"
     release_dir = REPO / "release"
@@ -104,24 +106,26 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
     verify_patches(patches_txt, spot_ini)
     verify_release_text_files(release_dir)
 
+    folder = out_path.stem if re.fullmatch(r"BF1BOT-AI-Patch-[0-9a-f]{7,40}", out_path.stem) else ROOT_FOLDER
     entries = {
-        f"{ROOT_FOLDER}/一键安装.bat": release_dir / "一键安装.bat",
-        f"{ROOT_FOLDER}/一键卸载还原.bat": release_dir / "一键卸载还原.bat",
-        f"{ROOT_FOLDER}/安装与回退说明.txt": release_dir / "安装与回退说明.txt",
-        f"{ROOT_FOLDER}/scripts/install.ps1": release_dir / "scripts" / "install.ps1",
-        f"{ROOT_FOLDER}/scripts/uninstall.ps1": release_dir / "scripts" / "uninstall.ps1",
-        f"{ROOT_FOLDER}/files/dinput8.dll": proxy_dll,
-        f"{ROOT_FOLDER}/files/bf1bot_patches.txt": patches_txt,
-        f"{ROOT_FOLDER}/files/bf1bot_spot.ini": spot_ini,
-        f"{ROOT_FOLDER}/files/bf1bot_tweaks.ini": REPO / "patches" / "bf1bot_tweaks.ini",
+        f"{folder}/一键安装.bat": release_dir / "一键安装.bat",
+        f"{folder}/一键卸载还原.bat": release_dir / "一键卸载还原.bat",
+        f"{folder}/安装与回退说明.txt": release_dir / "安装与回退说明.txt",
+        f"{folder}/scripts/install.ps1": release_dir / "scripts" / "install.ps1",
+        f"{folder}/scripts/uninstall.ps1": release_dir / "scripts" / "uninstall.ps1",
+        f"{folder}/files/dinput8.dll": proxy_dll,
+        f"{folder}/files/bf1bot_patches.txt": patches_txt,
+        f"{folder}/files/bf1bot_spot.ini": spot_ini,
+        f"{folder}/files/bf1bot_tweaks.ini": REPO / "patches" / "bf1bot_tweaks.ini",
     }
 
-    entries.update({f"{ROOT_FOLDER}/{name}": REPO / name for name in GUI_FILES})
-    entries[f"{ROOT_FOLDER}/files/all.json"] = REPO / "patches" / "all.json"
-    if conquest_plugin is not None:
-        if conquest_plugin.name != "BF1ConquestScore.dll" or not conquest_plugin.is_file():
-            raise ValueError("Expected a compiled BF1ConquestScore.dll")
-        entries[f"{ROOT_FOLDER}/{CONQUEST_PLUGIN}"] = conquest_plugin
+    entries.update({f"{folder}/{name}": REPO / name for name in GUI_FILES})
+    entries[f"{folder}/files/all.json"] = REPO / "patches" / "all.json"
+    for entry, plugin in ((CONQUEST_PLUGIN, conquest_plugin), (ELITE_PLUGIN, elite_plugin)):
+        if plugin is not None:
+            if plugin.name != Path(entry).name or not plugin.is_file():
+                raise ValueError(f"Expected a compiled {Path(entry).name}")
+            entries[f"{folder}/{entry}"] = plugin
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(out_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for arc_name, src in entries.items():
@@ -153,8 +157,9 @@ def main() -> int:
     parser.add_argument("--objdump", type=Path, default=DEFAULT_OBJDUMP, help="Path to objdump.exe")
     parser.add_argument("--proxy", type=Path, default=REPO / "proxy" / "dinput8.dll", help="Compiled proxy DLL")
     parser.add_argument("--conquest-plugin", type=Path, help="Optional compiled Frosty Editor plugin")
+    parser.add_argument("--elite-plugin", type=Path, help="Optional compiled Frosty elite deployment plugin")
     args = parser.parse_args()
-    build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin)
+    build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin, args.elite_plugin)
     return 0
 
 

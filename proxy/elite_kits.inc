@@ -1,36 +1,53 @@
-/* The server processes ordinary deployment selection itself. An optional elite
-   attempt must commit the requested faction appearance and primary weapon. */
+/* A real ordinary selection goes through f63c0. Only a registered bot may then
+   select the companion's SoldierBlueprint. Its OnPlayerSet field-kit grant is
+   observed on a newly spawned server soldier. */
 static const char *const elite_names[] = {"Sentry", "Flamethrower", "AntiTank", "Raider", "Runner"};
+static const char *const elite_primaries[] = {
+  "U_MaximMG0815", "U_FlameThrower", "U_TankGewehr", "U_RoyalClub", "U_MartiniGrenadeLauncher"
+};
+static const unsigned elite_fields[] = { /* BF1BotEliteSpawn + class, Frostbite string hash */
+  0x19a45024, 0x9b760fc1, 0x9f95e0c1, 0x174eed0a, 0x1672d733
+};
 static unsigned elite_mask, elite_limit;
 static ULONGLONG elite_cooldown;
 static SRWLOCK elite_lock = SRWLOCK_INIT;
 
-static struct EliteSeat {
+struct EliteSeat {
   Addr player;
   unsigned bot;
   ULONGLONG after;
-} elite_seats[2][256];
-
-static volatile LONG elite_building[256];
-
-static struct EliteRecovery {
-  Addr player, world;
-  unsigned generation, team, failed;
-} elite_recovery[256];
-
+};
+static struct EliteSeat elite_seats[2][256];
 static unsigned elite_cursor[2], elite_generation;
 static Addr elite_world;
 static ULONGLONG elite_refused[2][5];
 
 typedef struct {
-  Addr player, kit, world;
-  unsigned bot, team, kind, generation;
-  struct EliteSeat *seat;
-  unsigned ordinary, failed;
-  bool fallback, passthrough;
-} EliteAttempt;
+  Addr blueprint, body_data, weapon_asset, weapon_blueprint, weapon_data;
+} EliteResource;
+static struct {
+  Addr base;
+  ULONGLONG refresh;
+  unsigned available, reported;
+  EliteResource types[5];
+} elite_resources;
 
+typedef struct {
+  Addr player, world, base, ordinary, kit, body;
+  unsigned bot, team, kind, generation, life, failed, ordinary_index;
+  struct EliteSeat *seat;
+  EliteResource resource;
+  ULONGLONG deadline;
+  bool check_ordinary, verified, expired;
+} EliteAttempt;
 static _Thread_local EliteAttempt *elite_attempt;
+static EliteAttempt elite_pending[256];
+static struct EliteRetry {
+  Addr player, world;
+  unsigned team, generation, failed;
+} elite_retry[256];
+static volatile LONG elite_building[256], elite_watching[256];
+static bool weapon_is_banned(const char *path);
 
 static unsigned elite_config(void) {
   WCHAR list[160];
@@ -64,13 +81,23 @@ static unsigned elite_config(void) {
   return elite_mask ? 4u : 0u;
 }
 
+static bool elite_read_name(Addr asset, char *path, size_t capacity) {
+  Addr name = spot_ptr(asset + 0x10);
+  for (size_t pos = 0; name && pos < capacity;) {
+    size_t n = 4096 - ((name + pos) & 4095);
+    if (n > capacity - pos) n = capacity - pos;
+    if (!spot_read(name + pos, path + pos, n)) return false;
+    if (memchr(path + pos, 0, n)) return true;
+    pos += n;
+  }
+  return false;
+}
+
 static unsigned elite_type(Addr kit) {
   static const char *const teams[] = {"AHU", "UK",  "GER", "USA", "OTM", "ITA",
                                       "FRA", "RUS", "BOL", "UKG", "OTT", "UKM"};
   char path[48];
-  Addr name = spot_ptr(kit + 0x10);
-  if (!name || !spot_read(name, path, sizeof path) || !memchr(path, 0, sizeof path) ||
-      _strnicmp(path, "Gameplay/Kits/", 14))
+  if (!elite_read_name(kit, path, sizeof path) || _strnicmp(path, "Gameplay/Kits/", 14))
     return 5;
   const char *leaf = path + 14;
   for (unsigned f = 0; f < sizeof(teams) / sizeof(*teams); f++) {
@@ -102,98 +129,156 @@ static bool elite_contains(Addr choices, Addr item) {
   return false;
 }
 
-static bool elite_readback(EliteAttempt *a) {
-  unsigned wa = spot_int(spot_game + 0x34a7998), ap = spot_int(spot_game + 0x3497f10);
-  if (ap < 0x1de0 || wa < ap || wa > 0x4000)
-    return false;
-  Addr rows = spot_ptr(a->player + wa + 0x740), end = spot_ptr(a->player + wa + 0x748);
-  Addr vis = spot_ptr(a->player + ap + 8), vend = spot_ptr(a->player + ap + 0x10);
-  if (!rows || end < rows || end - rows < 0x60 || !vis || vend <= vis || vend - vis > 128 * 8)
-    return false;
-  Addr actual = spot_ptr(rows + 8);
-  Addr submitted = spot_ptr(repair_mod + 0xeb5540 + 128 * a->bot);
-  if ((!a->fallback || submitted) && actual != submitted)
-    return false;
-  if (!elite_contains(elite_choices(a->kit, 0x50), actual))
-    return false;
-  return elite_contains(elite_choices(a->kit, 0x30), spot_ptr(vis));
+static bool elite_asset_name(Addr asset, const char *expected) {
+  char value[80];
+  size_t n = strlen(expected) + 1;
+  return n <= sizeof value && spot_read(spot_ptr(asset + 0x10), value, n) && !memcmp(value, expected, n);
+}
+
+/* SoldierBlueprint::Interface -> InterfaceDescriptorData::Fields. A duplicate
+   id invalidates the contract even if it points back to the same object. */
+static Addr elite_reference(Addr blueprint, unsigned id) {
+  Addr descriptor = spot_ptr(blueprint + 0x28);
+  Addr fields = descriptor ? spot_ptr(descriptor + 0x10) : 0, value = 0;
+  unsigned count = fields ? spot_int(fields - 4) : 0;
+  bool found = false;
+  for (unsigned i = 0; i < count && count <= 256; i++) {
+    Addr field = fields + i * 0x18;
+    if (spot_int(field + 0x10) != id) continue;
+    if (found || spot_int(field + 0x14) != 0) return 0; /* FieldAccessType_Source */
+    found = true;
+    value = spot_ptr(field + 8);
+  }
+  return value;
+}
+
+static bool elite_weapon_name(Addr asset, const char *leaf) {
+  char path[160];
+  if (!elite_read_name(asset, path, sizeof path)) return false;
+  const char *end = strrchr(path, '/');
+  return end && !_stricmp(end + 1, leaf) && !weapon_is_banned(path);
+}
+
+static EliteResource elite_resource(Addr base, unsigned kind) {
+  EliteResource r = {0};
+  Addr clone = elite_reference(base, elite_fields[kind]);
+  char name[64];
+  snprintf(name, sizeof name, "BF1Bot/EliteDeploy/%s", elite_names[kind]);
+  if (!clone || clone == base || !spot_ptr(base) || spot_ptr(clone) != spot_ptr(base) ||
+      !elite_asset_name(clone, name)) return r;
+  Addr body = spot_ptr(clone + 0x40);
+  Addr primary = elite_reference(clone, 0x12c41e34); /* BF1BotElitePrimary */
+  if (!body || body == spot_ptr(base + 0x40) || !primary ||
+      !elite_weapon_name(primary, elite_primaries[kind])) return r;
+  Addr weapon_bp = spot_ptr(primary + 0xc8); /* SoldierWeaponUnlockAsset.NonStreamedBlueprint */
+  Addr data = weapon_bp ? spot_ptr(weapon_bp + 0x40) : 0; /* ObjectBlueprint.Object */
+  if (data)
+    r = (EliteResource){.blueprint=clone, .body_data=body, .weapon_asset=primary,
+                        .weapon_blueprint=weapon_bp, .weapon_data=data};
+  return r;
+}
+
+/* Game resources can finish loading after the first bot deploys. Recheck
+   missing references periodically and report their mask once per world. */
+static void elite_resolve(Addr base, ULONGLONG now) {
+  if (base != elite_resources.base) {
+    elite_resources.base = base;
+    elite_resources.available = 0;
+    elite_resources.refresh = 0;
+    memset(elite_resources.types, 0, sizeof elite_resources.types);
+  }
+  if (now < elite_resources.refresh || elite_resources.available == elite_mask) return;
+  elite_resources.refresh = now + 30000;
+  elite_resources.available = 0;
+  if (elite_asset_name(base, "Gameplay/Characters/Soldiers/MpSoldier")) {
+    for (unsigned k = 0; k < 5; k++) {
+      if (!(elite_mask & (1u << k))) continue;
+      elite_resources.types[k] = elite_resource(base, k);
+      if (elite_resources.types[k].blueprint) elite_resources.available |= 1u << k;
+    }
+  }
+  unsigned missing = elite_mask & ~elite_resources.available;
+  if (missing & ~elite_resources.reported) {
+    elite_resources.reported |= missing;
+    plog("elite_deployment companion_missing_mask=%u ordinary_deployment=1", missing);
+  }
+}
+
+static bool elite_identity(Addr p, unsigned bot, unsigned team) {
+  return bot < 256 && playing_team(team) && spot_ptr(repair_mod + 0xbb1c00 + 8 * bot) == p &&
+         spot_ptr(p) == spot_game + PLAYER_VT && spot_int(p + 0x1c34) == team &&
+         spot_ptr(p + 0x38) == UINT64_C(0x4246314400000000) + bot + 1;
+}
+
+static bool elite_current(const EliteAttempt *a) {
+  return a->world == spot_ptr(repair_mod + 0xbadbe8) &&
+         a->generation == spot_int(repair_mod + MOD_GENERATION) &&
+         elite_identity(a->player, a->bot, a->team);
 }
 
 static unsigned elite_choose(Addr p, unsigned bot, Addr kits, unsigned ordinary, unsigned skip) {
   EliteAttempt *a = elite_attempt;
-  if (!a || a->player != p || a->bot != bot || a->seat || ordinary >= 4)
-    return ordinary;
-  if (a->fallback) {
-    Addr rows = spot_ptr(kits + 0x28);
-    unsigned n = rows ? spot_int(rows - 4) : 0;
-    if (n > 32)
-      return UINT32_MAX;
-    for (unsigned k = 0; k < 4; k++) {
-      unsigned cls = (ordinary + k) & 3;
-      if (cls >= n || ((a->failed | skip) & (1u << cls)))
-        continue;
-      Addr kit = spot_ptr(rows + 8 * cls);
-      if (kit) {
-        a->kit = kit;
-        a->ordinary = cls;
-        return cls;
-      }
-    }
-    return UINT32_MAX;
-  }
+  if (!a || a->player != p || a->bot != bot || a->seat || ordinary >= 4) return ordinary;
   unsigned team = spot_int(p + 0x1c34);
-  if (!playing_team(team) || spot_ptr(p) != spot_game + PLAYER_VT ||
-      spot_ptr(p + 0x38) != (UINT64_C(0x4246314400000000) + bot + 1) ||
-      spot_ptr(repair_mod + 0xbb1c00 + 8 * bot) != p)
-    return ordinary;
   Addr world = spot_ptr(repair_mod + 0xbadbe8);
+  if (!world || !elite_identity(p, bot, team)) return ordinary;
   unsigned generation = spot_int(repair_mod + MOD_GENERATION);
-  if (!world)
-    return ordinary;
+  Addr base = spot_ptr(kits + 0x18), rows = spot_ptr(kits + 0x28);
+  unsigned count = rows ? spot_int(rows - 4) : 0;
+  if (!base || count <= ordinary || count > 32) return ordinary;
+  a->base = base;
+  a->team = team;
+  a->world = world;
+  a->generation = generation;
+  if (a->failed) {
+    unsigned first = ordinary;
+    for (unsigned i = 0; i < 4; i++) {
+      unsigned cls = (first + i) & 3;
+      if (cls < count && !((skip | a->failed) & (1u << cls)) && spot_ptr(rows + 8 * cls)) {
+        ordinary = cls;
+        break;
+      }
+      if (i == 3) return UINT32_MAX;
+    }
+  }
+  a->ordinary_index = ordinary;
+  a->ordinary = spot_ptr(rows + 8 * ordinary);
   AcquireSRWLockExclusive(&elite_lock);
   if (world != elite_world || generation != elite_generation) {
     memset(elite_seats, 0, sizeof elite_seats);
     memset(elite_cursor, 0, sizeof elite_cursor);
     memset(elite_refused, 0, sizeof elite_refused);
+    memset(&elite_resources, 0, sizeof elite_resources);
     elite_world = world;
     elite_generation = generation;
   }
   ULONGLONG now = GetTickCount64();
+  elite_resolve(base, now);
   struct EliteSeat *open = NULL;
-  for (unsigned t = 0; t < 2; t++)
+  for (unsigned t = 0; elite_resources.available && t < 2; t++) {
     for (unsigned j = 0; j < elite_limit; j++) {
       struct EliteSeat *s = &elite_seats[t][j];
-      if (s->player && (s->bot == bot || spot_ptr(repair_mod + 0xbb1c00 + s->bot * 8) != s->player ||
-                        spot_int(s->player + 0x1c34) != t + 1)) {
-        s->player = 0;
-        s->after = now + elite_cooldown;
-      }
-      if (t + 1 == team && !open && !s->player && now >= s->after)
-        open = s;
+      if (s->player && !elite_identity(s->player, s->bot, t + 1))
+        *s = (struct EliteSeat){.after = now + elite_cooldown};
+      if (t + 1 == team && !open && !s->player && now >= s->after) open = s;
     }
+  }
   if (open) {
-    Addr rows = spot_ptr(kits + 0x28);
-    unsigned count = rows ? spot_int(rows - 4) : 0;
-    unsigned choices[5] = {0};
-    for (unsigned i = 4; i < count && count <= 32; i++) {
+    Addr kits_by_kind[5] = {0};
+    for (unsigned i = 4; i < count; i++) {
       Addr kit = spot_ptr(rows + 8 * i);
       unsigned k = kit ? elite_type(kit) : 5;
-      if (k < 5 && (elite_mask & (1u << k)) && now >= elite_refused[team - 1][k])
-        choices[k] = i;
+      if (k < 5) kits_by_kind[k] = kit;
     }
     for (unsigned j = 0; j < 5; j++) {
       unsigned k = (elite_cursor[team - 1] + j) % 5;
-      if (!choices[k])
-        continue;
-      ordinary = choices[k];
+      if (!kits_by_kind[k] || !(elite_resources.available & (1u << k)) || now < elite_refused[team-1][k]) continue;
       elite_cursor[team - 1] = (k + 1) % 5;
-      a->kit = spot_ptr(rows + 8 * ordinary);
-      a->world = world;
-      a->generation = generation;
-      a->team = team;
+      a->kit = kits_by_kind[k];
       a->kind = k;
       a->seat = open;
-      *open = (struct EliteSeat){.player = p, .bot = bot};
+      a->resource = elite_resources.types[k];
+      *open = (struct EliteSeat){.player=p, .bot=bot};
       break;
     }
   }
@@ -201,65 +286,180 @@ static unsigned elite_choose(Addr p, unsigned bot, Addr kits, unsigned ordinary,
   return ordinary;
 }
 
-static BYTE elite_build_once(Addr player, unsigned bot, Addr context) {
-  typedef BYTE (*Build)(Addr, unsigned, Addr);
-  Build build = (Build)(repair_mod + 0xf63c0);
-  struct EliteRecovery *retry = &elite_recovery[bot];
-  Addr world = spot_ptr(repair_mod + 0xbadbe8);
-  unsigned gen = spot_int(repair_mod + MOD_GENERATION), team = spot_int(player + 0x1c34);
-  if (retry->player != player || retry->world != world || retry->generation != gen ||
-      retry->team != team)
-    *retry = (struct EliteRecovery){0};
-  EliteAttempt a = {.player = player, .bot = bot};
-  if (!retry->player) {
-    elite_attempt = &a;
-    BYTE result = build(player, bot, context);
-    elite_attempt = NULL;
-    if (!a.seat)
-      return result;
-    bool verified = result && elite_readback(&a);
-    AcquireSRWLockExclusive(&elite_lock);
-    bool current = a.world == spot_ptr(repair_mod + 0xbadbe8) &&
-                   a.generation == spot_int(repair_mod + MOD_GENERATION) && a.world == elite_world &&
-                   a.generation == elite_generation && a.seat->player == player && a.seat->bot == bot &&
-                   spot_ptr(repair_mod + 0xbb1c00 + 8 * bot) == player &&
-                   spot_int(player + 0x1c34) == a.team;
-    if (current && !verified) {
-      *a.seat = (struct EliteSeat){0};
-      elite_refused[a.team - 1][a.kind] = GetTickCount64() + 30000;
-    }
-    ReleaseSRWLockExclusive(&elite_lock);
-    if (!current)
-      return 0;
-    plog("elite_deployment team=%u bot=%u kit=%s verified=%u", a.team, bot, elite_names[a.kind],
-         verified);
-    if (verified)
-      return 1;
-    *retry = (struct EliteRecovery){.player = player, .world = world, .generation = gen, .team = team};
+static void elite_release(const EliteAttempt *a, bool cooldown, bool refused) {
+  AcquireSRWLockExclusive(&elite_lock);
+  if (a->world == elite_world && a->generation == elite_generation && a->seat->player == a->player &&
+      a->seat->bot == a->bot) {
+    ULONGLONG now = GetTickCount64();
+    *a->seat = (struct EliteSeat){.after = cooldown ? now + elite_cooldown : 0};
+    if (refused) elite_refused[a->team - 1][a->kind] = now + 30000;
   }
-  EliteAttempt fallback = {.player = player, .bot = bot, .fallback = true, .failed = retry->failed};
-  elite_attempt = &fallback;
-  BYTE result = build(player, bot, context);
-  elite_attempt = NULL;
-  if (fallback.passthrough || (result && fallback.kit && elite_readback(&fallback))) {
-    *retry = (struct EliteRecovery){0};
-    return result;
-  }
-  /* A previous kit is still on the server. Retry another allowed ordinary class
-     on the next native build, restarting once the current faction is exhausted. */
-  retry->failed = fallback.kit ? retry->failed | (1u << fallback.ordinary) : 0;
-  return 0;
+  ReleaseSRWLockExclusive(&elite_lock);
+}
+
+static Addr elite_visual(Addr player) {
+  unsigned offset = spot_int(spot_game + 0x3497f10);
+  if (offset < 0x1de0 || offset > 0x4000) return 0;
+  Addr rows = spot_ptr(player + offset + 8), end = spot_ptr(player + offset + 0x10);
+  return rows && end > rows && end - rows <= 128 * 8 ? spot_ptr(rows) : 0;
+}
+
+static bool elite_ordinary_ready(const EliteAttempt *a) {
+  unsigned offset = spot_int(spot_game + 0x34a7998);
+  if (!a->ordinary || offset < 0x1de0 || offset > 0x4000 || spot_ptr(a->player + 0x1db0) != a->base)
+    return false;
+  Addr rows = spot_ptr(a->player + offset + 0x740), end = spot_ptr(a->player + offset + 0x748);
+  if (!rows || end < rows || end - rows < 0x60) return false;
+  Addr actual = spot_ptr(rows + 8), submitted = spot_ptr(repair_mod + 0xeb5540 + 128 * a->bot);
+  return (!submitted || submitted == actual) && elite_contains(elite_choices(a->ordinary, 0x50), actual) &&
+         elite_contains(elite_choices(a->ordinary, 0x30), elite_visual(a->player));
+}
+
+static bool elite_set_blueprint(Addr player, Addr blueprint) {
+  typedef void (*SetSpawnBlueprint)(Addr, Addr);
+  ((SetSpawnBlueprint)(spot_game + 0x6364cf0))(player, blueprint);
+  return spot_ptr(player + 0x1db0) == blueprint;
+}
+
+static void elite_unwatch(EliteAttempt *a, bool cooldown, bool refused) {
+  elite_release(a, cooldown, refused);
+  InterlockedExchange(&elite_watching[a->bot], 0);
+  *a = (EliteAttempt){0};
 }
 
 static BYTE elite_build(Addr player, unsigned bot, Addr context) {
   typedef BYTE (*Build)(Addr, unsigned, Addr);
-  if (bot >= 256 || !elite_mask)
-    return ((Build)(repair_mod + 0xf63c0))(player, bot, context);
-  if (InterlockedCompareExchange(elite_building + bot, 1, 0))
-    return 0;
-  EliteAttempt *outer = elite_attempt;
-  BYTE result = elite_build_once(player, bot, context);
+  Build native = (Build)(repair_mod + 0xf63c0);
+  if (bot >= 256 || !elite_mask) return native(player, bot, context);
+  if (InterlockedCompareExchange(elite_building + bot, 1, 0)) return 0;
+  EliteAttempt *prior = elite_pending + bot;
+  if (prior->seat) elite_unwatch(prior, prior->verified || prior->body, false);
+  EliteAttempt a = {.player=player, .bot=bot}, *outer = elite_attempt;
+  struct EliteRetry *retry = elite_retry + bot;
+  if (retry->player == player && retry->world == spot_ptr(repair_mod + 0xbadbe8) &&
+      retry->generation == spot_int(repair_mod + MOD_GENERATION) &&
+      retry->team == spot_int(player + 0x1c34)) {
+    a.check_ordinary = true;
+    a.failed = retry->failed;
+  }
+  *retry = (struct EliteRetry){0};
+  elite_attempt = &a;
+  BYTE result = native(player, bot, context);
   elite_attempt = outer;
+  if ((a.seat || a.check_ordinary) && a.base && elite_current(&a) && !elite_ordinary_ready(&a)) {
+    *retry = (struct EliteRetry){.player=player, .world=a.world, .generation=a.generation,
+                                 .team=a.team, .failed=a.ordinary ? a.failed | (1u << a.ordinary_index) : 0};
+    result = 0;
+  }
+  if (a.seat) {
+    if (result && elite_current(&a)) {
+      a.life = spot_int(repair_mod + 0xebf410 + 4 * bot);
+      bool selected = elite_set_blueprint(player, a.resource.blueprint);
+      if (!elite_current(&a)) {
+        elite_release(&a, false, false);
+      } else if (selected) {
+        a.deadline = GetTickCount64() + 30000;
+        *prior = a;
+        /* The next infantry life must read back its own ordinary gun even if
+           this seat is cooling down or a companion resource became unavailable. */
+        *retry = (struct EliteRetry){.player=player, .world=a.world, .generation=a.generation, .team=a.team};
+        InterlockedExchange(elite_watching + bot, 1);
+        plog("elite_deployment team=%u bot=%u kit=%s stage=blueprint_selected", a.team, bot, elite_names[a.kind]);
+      } else {
+        if (spot_ptr(player + 0x1db0) != a.base && !elite_set_blueprint(player, a.base)) {
+          result = 0;
+          *retry = (struct EliteRetry){.player=player, .world=a.world, .generation=a.generation, .team=a.team};
+        }
+        elite_release(&a, false, true);
+        plog("elite_deployment team=%u bot=%u kit=%s stage=blueprint_rejected ordinary_ready=%u",
+             a.team, bot, elite_names[a.kind], !!result);
+      }
+    } else {
+      elite_release(&a, false, false);
+    }
+  }
   InterlockedExchange(elite_building + bot, 0);
   return result;
+}
+
+/* These are the BF1OFFLINE reflected instance sizes of ServerSoldierEntity and
+   ServerSoldierWeapon. Object ownership is established separately by the native
+   life counter and slot vector. Accept only an exact pointer to the authored
+   EBX object, blueprint or unlock, never a name in player/menu state. */
+static unsigned elite_bound_reference(Addr instance, size_t size, Addr a, Addr b, Addr c) {
+  Addr fields[0x950 / sizeof(Addr)];
+  if (!instance || size > sizeof fields || !spot_read(instance, fields, size)) return 0;
+  for (size_t i = 1; i < size / sizeof(Addr); i++) {
+    Addr value = fields[i];
+    if (value && (value == a || value == b || value == c)) return (unsigned)(i * sizeof(Addr));
+  }
+  return 0;
+}
+
+static Addr elite_live_weapon(Addr soldier) {
+  Addr component = spot_ptr(soldier + 0x8e0);
+  if (spot_ptr(component) != spot_game + 0x2c6c788) return 0;
+  Addr begin = spot_ptr(component + 0x7c0), end = spot_ptr(component + 0x7c8);
+  if (!begin || end <= begin || (end - begin) % 8 || end - begin > 0x200) return 0;
+  Addr weapon = spot_ptr(begin);
+  return spot_ptr(weapon) == spot_game + 0x2c715e0 ? weapon : 0;
+}
+
+/* Called after the original per-bot life tracker. Its counter advances even
+   if the allocator reuses a soldier address. Only current owners can finish
+   the request. The pending spawn and a confirmed grant are distinct events. */
+static void elite_observe(Addr player, unsigned bot) {
+  EliteAttempt *a = elite_pending + bot;
+  if (a->player != player || !elite_current(a)) {
+    elite_unwatch(a, false, false);
+    return;
+  }
+  Addr body = spot_ptr(player + 0x1d18);
+  unsigned life = spot_int(repair_mod + 0xebf410 + 4 * bot);
+  bool new_life = life == a->life + 1;
+  if (a->body && (body != a->body || !new_life)) {
+    elite_unwatch(a, true, false);
+    return;
+  }
+  if (a->verified || a->expired) return;
+  if (!a->body && new_life && body) {
+    a->body = body;
+    a->deadline = GetTickCount64() + 5000;
+  }
+  bool alive = a->body && spot_soldier_alive(body);
+  unsigned body_ref = alive ? elite_bound_reference(body, 0x950, a->resource.body_data, a->resource.blueprint, 0) : 0;
+  Addr weapon = alive ? elite_live_weapon(body) : 0;
+  unsigned weapon_ref = elite_bound_reference(weapon, 0x2b0, a->resource.weapon_data,
+                                              a->resource.weapon_blueprint, a->resource.weapon_asset);
+  bool visual = alive && elite_contains(elite_choices(a->kit, 0x30), elite_visual(player));
+  if (body_ref && weapon_ref) {
+    a->verified = true;
+    plog("elite_deployment team=%u bot=%u kit=%s stage=spawned life=%u body=%p primary_verified=1 "
+         "body_ref_offset=%u weapon_ref_offset=%u selected_kit_matches=%u selected_visual_matches=%u",
+         a->team, bot, elite_names[a->kind], life, (void *)body, body_ref, weapon_ref,
+         spot_ptr(player + 0x11a8) == a->kit, visual);
+  } else if (GetTickCount64() >= a->deadline || (!new_life && life != a->life)) {
+    /* Revert only our own pending blueprint. A later stock selection owns any other value. */
+    bool restored = true;
+    if (spot_ptr(player + 0x1db0) == a->resource.blueprint)
+      restored = elite_set_blueprint(player, a->base);
+    if (!restored) *(volatile BYTE *)(repair_mod + 0xeb5340 + bot) = 0;
+    plog("elite_deployment team=%u bot=%u kit=%s stage=unconfirmed life=%u body=%p body_ref_offset=%u "
+         "primary_entity=%p primary_verified=%u selected_visual_matches=%u ordinary_blueprint_restored=%u",
+         a->team, bot, elite_names[a->kind], life, (void *)body, body_ref, (void *)weapon,
+         !!weapon_ref, visual, restored);
+    /* A partly applied grant can still occupy the live soldier. Keep its seat
+       until this life ends, including when the client-visible result is unknown. */
+    if (a->body) a->expired = true;
+    else elite_unwatch(a, false, true);
+  }
+}
+
+static void elite_spawn_tick(Addr player, unsigned bot, Addr context) {
+  typedef void (*Tick)(Addr, unsigned, Addr);
+  ((Tick)(repair_mod + 0x135ca0))(player, bot, context);
+  if (bot >= 256 || !__atomic_load_n(elite_watching + bot, __ATOMIC_ACQUIRE) ||
+      InterlockedCompareExchange(elite_building + bot, 1, 0)) return;
+  if (elite_pending[bot].seat) elite_observe(player, bot);
+  InterlockedExchange(elite_building + bot, 0);
 }

@@ -870,7 +870,7 @@ function renderSpotAndModTab() {
   rulesCard.appendChild(rulesList);
 
   const eliteCard = document.getElementById("eliteCard");
-  eliteCard.innerHTML = '<div class="card-head"><div><h3>AI 精英兵部署</h3><p class="muted">重启离线游戏后，AI 在出生时尝试装备所选精英职业。地图缺少装备或服务器拒绝发放时，AI 改用普通步兵。</p></div></div>';
+  eliteCard.innerHTML = '<div class="card-head"><div><h3>AI 精英兵部署</h3><p class="muted">先用 Frosty Editor 插件 BF1EliteDeploy 导出精英兵 .fbmod，在 Mod Manager 中启用，再部署配置并重启离线游戏。</p></div></div>';
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.elite_kits)) {

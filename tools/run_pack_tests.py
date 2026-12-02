@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
-from pack_release import CONQUEST_PLUGIN, GUI_FILES
+from pack_release import CONQUEST_PLUGIN, ELITE_PLUGIN, GUI_FILES
 
 INSTALL = "一键安装.bat"
 UNINSTALL = "一键卸载还原.bat"
@@ -48,8 +48,9 @@ def main():
     with ZipFile(args.zip_path) as z, TemporaryDirectory(prefix="bf1bot-pack-") as workspace:
         root = Path(workspace)
         package = z.namelist()[0].split("/")[0]
-        if f"{package}/{CONQUEST_PLUGIN}" in z.namelist():
-            names.add(CONQUEST_PLUGIN)
+        for plugin in (CONQUEST_PLUGIN, ELITE_PLUGIN):
+            if f"{package}/{plugin}" in z.namelist():
+                names.add(plugin)
         assert re.fullmatch(r"BF1BOT-AI-Patch-[0-9A-Za-z.\-]+", package), package
         assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
         assert z.testzip() is None

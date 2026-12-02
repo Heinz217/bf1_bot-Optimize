@@ -60,10 +60,7 @@ static bool weapon_is_banned(const char *path) {
 static unsigned bot_infantry_class(Addr player,unsigned bot,Addr kits,unsigned preferred) {
   typedef unsigned (*PlanClass)(Addr,unsigned,Addr,unsigned);
   unsigned planned=((PlanClass)(repair_mod+0x7c710))(player,bot,kits,preferred);
-  if (planned>=4 || bot>=256) {
-    if (elite_attempt && elite_attempt->fallback) elite_attempt->passthrough=true;
-    return planned;
-  }
+  if (planned>=4 || bot>=256) return planned;
   unsigned skip=banned_classes;
   if (weapon_count) {
     KitRetry *s=kit_retries+bot;

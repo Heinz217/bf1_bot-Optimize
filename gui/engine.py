@@ -159,7 +159,7 @@ RULE_PARAMETERS = {
 }
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
-    "enabled": boolean(False, "部署配置并重启离线游戏后，允许 AI 选择当前阵营已加载的精英兵装备。"),
+    "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
