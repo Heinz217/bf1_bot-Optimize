@@ -323,6 +323,32 @@ class CompilerTests(unittest.TestCase):
         disabled = engine.update_tweaks(existing, engine.default_config())
         self.assertIn(existing.replace("= 1", "= 0"), disabled)
 
+    def test_names_deploy_to_an_existing_proxy_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp) / "game"
+            game.mkdir()
+            source = Path(temp) / engine.PROXY_FILE
+            old = b"old dinput8 proxy attach"
+            new = b"new dinput8 proxy attach"
+            source.write_bytes(new)
+            target = game / engine.PROXY_FILE
+            target.write_bytes(old)
+            config = {"rules": {"random_bot_names": True}}
+            with patch.object(engine, "PROXY_OVERRIDE", source):
+                self.assertFalse(engine._proxy_update_available(game))
+                (game / "bf1bot.dll").touch()
+                self.assertTrue(engine.inspect_game_dir(game)["proxy_update_available"])
+                engine.deploy_to_game_dir(config, game, {"copy_proxy_dll": False})
+                self.assertEqual(target.read_bytes(), old)
+                result = engine.deploy_to_game_dir(config, game)
+                self.assertEqual(target.read_bytes(), new)
+                self.assertTrue(engine.load_game_config(game)["config"]["rules"]["random_bot_names"])
+                self.assertFalse(engine.inspect_game_dir(game)["proxy_update_available"])
+                engine.rollback_backup(game, result["backup_id"])
+                self.assertEqual(target.read_bytes(), old)
+                target.write_bytes(b"original game module")
+                self.assertFalse(engine._proxy_update_available(game))
+
     def test_mortar_repo_deploy_rollback_preserve_bytes(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
             root = Path(temp)

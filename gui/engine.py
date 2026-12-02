@@ -1292,6 +1292,25 @@ def _create_backup(game_dir, before, writes):
     return backup.name
 
 
+def _proxy_update_available(game_dir):
+    source, target = _proxy_dll_path(), game_dir / PROXY_FILE
+    if not (game_dir / "bf1bot.dll").is_file() or not source.is_file() or not target.is_file():
+        return False
+    if source.samefile(target):
+        return False
+    # Only preselect a replacement when both DLLs identify themselves as this
+    # proxy. First-time installations handle the original mod in the installer.
+    marker = b"dinput8 proxy attach"
+    _safe_entry(target)
+    _safe_entry(source)
+    with target.open("rb") as handle:
+        installed = handle.read(2 * 1024 * 1024)
+        if marker not in installed or handle.read(1):
+            return False
+    supplied = source.read_bytes()
+    return marker in supplied and supplied != installed
+
+
 def deploy_to_game_dir(config, game_dir, options=None):
     diagnostics.add_game_dir(game_dir)
     with diagnostics.Operation("game_deploy", "validate", game_dir="<GAME_DIR>") as op:
@@ -1300,11 +1319,12 @@ def deploy_to_game_dir(config, game_dir, options=None):
         for name, value in options.items():
             _check_field(value, boolean(False, ""), name)
         game_dir = _game_path(game_dir)
-        copy_proxy = options.get("copy_proxy_dll", False)
         write_config = options.get("write_mod_config", False)
-        op.fields.update(copy_proxy_dll=copy_proxy, write_mod_config=write_config, row_count=preview["row_count"])
-        op.emit("Deployment preflight passed")
+        op.fields.update(write_mod_config=write_config, row_count=preview["row_count"])
         with WRITE_LOCK:
+            copy_proxy = options["copy_proxy_dll"] if "copy_proxy_dll" in options else _proxy_update_available(game_dir)
+            op.fields["copy_proxy_dll"] = copy_proxy
+            op.emit("Deployment preflight passed")
             op.stage = "snapshot"
             files = DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE)
             before = _snapshot(game_dir, files)
@@ -1465,6 +1485,7 @@ def inspect_game_dir(game_dir):
             result = dict(
                 game_dir=str(game_dir),
                 files={name: _file_info(game_dir / name) for name in GAME_FILES},
+                proxy_update_available=_proxy_update_available(game_dir),
                 patch_log=read_patch_log(game_dir / LOG_FILE),
                 runtime_logs=[dict(name=path.name, path=str(path), pid=int(RUNTIME_NAME.fullmatch(path.name)[1]),
                                    **_file_info(path)) for path in _runtime_logs(game_dir)[:20]],

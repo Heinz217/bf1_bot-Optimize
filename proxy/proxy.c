@@ -2316,6 +2316,24 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
   return snprintf(out,size,"%s%s",prefix[slot >> 4],suffix[slot & 15]);
 }
 
+/* The stock creator reads the server identity back after registration. Preserve
+   its returned bytes and record whether the published name matches the slot. */
+typedef struct { uint64_t id; char name[24]; } BotIdentity;
+static volatile LONG name_matches, name_misses;
+static BotIdentity *bot_name_readback(BotIdentity *dest, const BotIdentity *player_id) {
+  typedef BotIdentity *(*ReadIdentity)(BotIdentity *,const BotIdentity *);
+  BotIdentity *seen=((ReadIdentity)(repair_mod+0x40f50))(dest,player_id);
+  uint64_t number=seen->id-UINT64_C(0x4246314400000000);
+  if (number>=1 && number<=255) {
+    char expected[24];
+    bot_display_name(expected,sizeof(expected),"BF1Bot_%02u",(unsigned)number);
+    bool ok=strncmp(seen->name,expected,sizeof(seen->name))==0;
+    if (InterlockedIncrement(ok ? &name_matches : &name_misses)<=3)
+      plog("bot_name_readback slot=%u expected=%s matched=%u",(unsigned)number,expected,(unsigned)ok);
+  }
+  return seen;
+}
+
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(board_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
@@ -2452,8 +2470,9 @@ static GameplayHook loadout_hooks[] = {
 };
 #define LOADOUT_NHOOK (sizeof(loadout_hooks)/sizeof(*loadout_hooks))
 
-static GameplayHook name_hook = {
-  0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}
+static GameplayHook name_hooks[] = {
+  {0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}},
+  {0x149a76,5,1,"\xe8\xd5\x74\xef\xff",R2_VENEER(p1_call),(Addr)bot_name_readback,{0x149a7b},{0}}
 };
 
 static GameplayHook player_hooks[] = {
@@ -2574,7 +2593,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
   if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
-  if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
+  if (names_active) gameplay_watchdog(name_hooks,2,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
@@ -2938,7 +2957,7 @@ static void configure_grenade_timing(void) {
   }
 }
 
-static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
+static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   apply_topology();          /* once, before any patch/relay work */
   if (!load_patches()) {
     plog("patch table not applied");
@@ -3011,9 +3030,9 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
     unsigned seed = counter.LowPart ^ GetCurrentProcessId();
     name_offset = seed & 255u;
     name_step = ((seed >> 8) & 255u) | 1u;
-    names_active = gameplay_install((Addr)m,1,&name_hook,1,"bot_names");
+    names_active = gameplay_install((Addr)m,1,name_hooks,2,"bot_names");
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
-  }
+  } else plog("bot_names enabled=0");
   aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
   if (aa_pause_ticks>16) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
@@ -3041,6 +3060,42 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
     plog("p1_hooks disabled: EXPECT or relay failed");
   }
   return true;
+}
+
+/* Win32 profile APIs treat a UTF-8 BOM before the first [section] as text.
+   Give those APIs a BOM-free startup snapshot, including for hand-edited INIs. */
+static bool utf8_profile_copy(const WCHAR *source,WCHAR *copy) {
+  FILE *in=_wfopen(source,L"rb");
+  if (!in) return false;
+  BYTE buffer[4096];
+  WCHAR dir[MAX_PATH];
+  DWORD n;
+  if (fread(buffer,1,3,in)!=3 || memcmp(buffer,"\xef\xbb\xbf",3) ||
+      !(n=GetTempPathW(MAX_PATH,dir)) || n>=MAX_PATH || !GetTempFileNameW(dir,L"b1p",0,copy)) {
+    fclose(in);
+    return false;
+  }
+  FILE *out=_wfopen(copy,L"wb");
+  bool ok=out!=NULL;
+  size_t bytes;
+  while (ok && (bytes=fread(buffer,1,sizeof(buffer),in))!=0)
+    ok=fwrite(buffer,1,bytes,out)==bytes;
+  if (ferror(in)) ok=false;
+  fclose(in);
+  if (out && fclose(out)) ok=false;
+  if (!ok) DeleteFileW(copy);
+  return ok;
+}
+
+static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
+  WCHAR copy[MAX_PATH];
+  if (!utf8_profile_copy(g_tweakpath,copy)) return apply_configured_patches(m,image_size);
+  WCHAR *original=_wcsdup(g_tweakpath);
+  if (original) wcscpy(g_tweakpath,copy);
+  bool ok=apply_configured_patches(m,image_size);
+  if (original) { wcscpy(g_tweakpath,original); free(original); }
+  DeleteFileW(copy);
+  return ok;
 }
 
 static DWORD WINAPI deferred_patch_worker(LPVOID param) {

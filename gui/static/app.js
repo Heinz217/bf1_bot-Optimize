@@ -1029,7 +1029,7 @@ function renderProxyStatusCard() {
       chkProxy.checked = false;
       hintProxy.textContent = "（需先编译生成 proxy/dinput8.dll）";
     } else {
-      hintProxy.textContent = `（${fmtBytes(st.dll.size)}）`;
+      hintProxy.textContent = `（${fmtBytes(st.dll.size)}，已安装其他版本代理时默认同步）`;
     }
   }
 }
@@ -1473,6 +1473,8 @@ async function inspectGameDir(dir) {
     app.gameDir = data.game_dir;
     document.getElementById("gameDirInput").value = data.game_dir;
     app.inspectData = data;
+    const proxy = document.getElementById("chkCopyProxyDll");
+    if (!proxy.dataset.userChoice && !proxy.disabled) proxy.checked = data.proxy_update_available;
     renderGameInspection();
     toast("游戏目录扫描完成");
   } catch (err) {
@@ -1501,11 +1503,12 @@ async function deployToGame() {
     return;
   }
   try {
+    const proxy = document.getElementById("chkCopyProxyDll");
     const res = await api("POST", "/api/game-dir/deploy", {
       config: app.config,
       game_dir: dir,
       write_mod_config: document.getElementById("chkWriteModConfig").checked,
-      copy_proxy_dll: document.getElementById("chkCopyProxyDll").checked,
+      copy_proxy_dll: proxy.dataset.userChoice ? proxy.checked : undefined,
     });
     toast(`部署成功！已写入 ${res.written.join(", ")}（备份 ID: ${res.backup_id}）`);
     await inspectGameDir(res.game_dir);
@@ -1650,6 +1653,9 @@ function bindEvents() {
     }
   });
   document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
+  document.getElementById("chkCopyProxyDll").addEventListener("change", event => {
+    event.target.dataset.userChoice = "1";
+  });
 
   // Runtime log verify
   document.getElementById("btnVerifyLog").addEventListener("click", async () => {
