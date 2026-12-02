@@ -99,6 +99,56 @@ begin aa_pause
     jmp [rip+r2_aa_pause_slots+24]
 slots aa_pause,4
 
+/* The normal field-gun, AA and MG matches have already returned. RBP still
+   points at the complete model, before the stock balloon substring scan. */
+begin bl9_kind
+    test rbp,rbp
+    jz 2f
+    mov rcx,rbp
+    call [rip+r2_bl9_kind_slots]
+    test al,al
+    jz 1f
+    mov eax,2
+    jmp [rip+r2_bl9_kind_slots+16]
+1:  jmp [rip+r2_bl9_kind_slots+8]
+2:  xor eax,eax
+    jmp [rip+r2_bl9_kind_slots+16]
+slots bl9_kind,3
+
+/* GBR_BL9's enabled AimingConstraintEntityData covers 45..85 degrees in
+   pitch and +/-95 in yaw. All five callers of this stock solver share this
+   block. Its weapon copy already has the live seat's pitch/speed keys. The
+   native solver bounds pitch, then the caller checks yaw against XMM6. */
+begin bl9_limits
+    cmp edi,1
+    je 1f
+    cmp edi,2
+    jne 2f
+    lea rcx,[r14+0x80]
+    call [rip+r2_bl9_limits_slots]
+    test al,al
+    jz 2f
+    mov dword ptr [rsp+0x11c],0x3f490fdb
+    mov dword ptr [rsp+0x120],0x3fbde44e
+    movss xmm6,[rip+.Lbl9_yaw_limit]
+    jmp [rip+r2_bl9_limits_slots+24]
+1:  jmp [rip+r2_bl9_limits_slots+8]
+2:  jmp [rip+r2_bl9_limits_slots+16]
+.Lbl9_yaw_limit: .long 0x3fd43b67
+slots bl9_limits,4
+
+/* Directly after native seat aim publication. The frame has the world-space
+   aim vector, solved pitch, fixed gun snapshot and owning bot index. */
+begin bl9_input
+    mov rcx,r13
+    mov edx,[rbp-0x68]
+    lea r8,[rbp+0x40]
+    movss xmm3,[rbp-0x34]
+    call [rip+r2_bl9_input_slots]
+    mov byte ptr [rbp-0x7e],1
+    jmp [rip+r2_bl9_input_slots+8]
+slots bl9_input,2
+
 /* Only the stock soldier/health-vtable branch reaches this site. The input
    selector uses its original aligned local; the stock call and HP reads stay. */
 begin soldier_damage

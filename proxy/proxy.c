@@ -1511,6 +1511,7 @@ static VehicleRecovery vehicle_recovery[256];
 /* The native exit checks use the driver's last physical advance. A route reply
    starts a planning window, but does not itself advance that clock. */
 enum { CREW_EXIT_TICKS=900, DRIVER_EXIT_TICKS=1800, ROUTE_GRACE_TICKS=240 };
+enum { MOD_ROUTE_OWNER=0x613eb8, BUSY_LEG_DELAY=60, BUSY_LEG_INTERVAL=90 };
 typedef struct {
   Addr entity;
   unsigned generation, slot_key;
@@ -1524,7 +1525,7 @@ typedef struct {
   SpotVec wall_pos;
   int wall_goal;
   unsigned wall_retries;
-  uint64_t reply_tick, progress_tick, first_hold[2];
+  uint64_t reply_tick, progress_tick, first_hold[2], busy_leg_due;
 } RouteReply;
 static RouteReply route_reply[256];
 static SRWLOCK route_reply_lock=SRWLOCK_INIT;
@@ -1537,6 +1538,13 @@ typedef struct {
 } RejectedCorner;
 static RejectedCorner rejected_corner[256];
 static unsigned char corner_pending[256];
+
+/* 0xb1a83 distinguishes a different driver's active search from this
+   driver's own pending result. Both reach 0xb1ed7 and return -1. */
+static bool other_route_owner(unsigned bot) {
+  unsigned owner=__atomic_load_n((unsigned *)(repair_mod+MOD_ROUTE_OWNER),__ATOMIC_RELAXED);
+  return owner<256 && owner!=bot;
+}
 
 /* 94284 is reached only after a definitive native sweep rejection. Capture
    neighbouring points before the stock driver releases its reservation and
@@ -1591,6 +1599,10 @@ static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick
   }
   if (reset) *r=(RouteReply){.entity=entity,.generation=generation,.slot_key=slot_key};
   /* A new goal invalidates the old reply, but cannot renew an unmoving vehicle's grace. */
+  if (result==-1 && other_route_owner(bot)) {
+    if (!r->busy_leg_due || goal!=r->goal || tick-r->reply_tick>2)
+      r->busy_leg_due=tick+BUSY_LEG_DELAY;
+  } else r->busy_leg_due=0;
   r->goal=goal;
   r->reply_tick=tick;
   r->result=result;
@@ -1699,14 +1711,6 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   memcpy(&until,record+0xdd0,sizeof(until));
   if (record[0xc97] || record[0xdc4] || record[0xea2] || record[0xf11]) return goal;
   memcpy(&now,(const void *)(repair_mod+MOD_TICK),sizeof(now));
-  if (until && now>=until) return goal;
-  if (!until) {
-    /* 94365..94377 clears count, cursor and partial, and makes the next
-       search due on the tick that the hull reaches the partial end. */
-    uint64_t due;
-    memcpy(&due,record+0xc68,sizeof(due));
-    if (now<due || now-due>30) return goal;
-  }
   memcpy(&entity,record,sizeof(entity));
   memcpy(&generation,record+8,sizeof(generation));
   memcpy(&slot_key,record+0xdc0,sizeof(slot_key));
@@ -1719,13 +1723,24 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   ReleaseSRWLockShared(&route_reply_lock);
   if (reply.entity!=entity || reply.generation!=generation || reply.slot_key!=slot_key || now<reply.reply_tick)
     return goal;
+  /* A long queue can keep a distant vehicle parked while other drivers use
+     the only A* search. Try one native terrain-checked leg per three polls.
+     Leave the search owner and its source coordinates alone. */
+  bool busy=reply.busy_leg_due && now>=reply.busy_leg_due && objective==reply.goal &&
+            now-reply.reply_tick<=2 && (now-reply.busy_leg_due)%BUSY_LEG_INTERVAL<30 &&
+            !record[0xea3] && !record[0xd4d] && !record[0xd4e] && other_route_owner(bot);
   if (until) {
-    if (reply.result!=0 || until-reply.reply_tick!=180) return goal;
+    if (!busy && (now>=until || reply.result!=0 || until-reply.reply_tick!=180)) return goal;
+  } else {
+    /* 94365..94377 clears both indices and makes a fresh search due when
+       the hull reaches a partial end. A busy search retries after one tick. */
+    uint64_t due=*(const uint64_t *)(record+0xc68);
+    if (now<due || now-due>30) return goal;
   }
   float dx=goal->x-from->x, dz=goal->z-from->z;
   float distance2=dx*dx+dz*dz;
   if (!isfinite(distance2) || !isfinite(from->y) || !isfinite(goal->y)) return goal;
-  if (!until) {
+  if (!until && !busy) {
     if (retry && reply.wall_retries>=2 && now==reply.wall_tick+1 && objective==reply.wall_goal &&
         distance_xz2(*from,reply.wall_pos)<4.0f && distance2>=14.0f*14.0f &&
         !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
@@ -1742,9 +1757,9 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   }
   /* A failed search suppresses even a different objective while the hull
      stays within 12 m. Leave one native poll interval between retries. */
-  if (until && objective!=reply.goal && now-reply.reply_tick>=30)
+  if (until && !busy && objective!=reply.goal && now-reply.reply_tick>=30)
     memset(record+0xdd0,0,sizeof(until));
-  if (retry && until && objective==reply.goal && distance2>=14.0f*14.0f &&
+  if (retry && until && !busy && objective==reply.goal && distance2>=14.0f*14.0f &&
       !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
     retry->tick=now;
     retry->reply=reply.reply_tick;
@@ -2082,6 +2097,20 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   }
   SpotVec pos=hull->pos;
 
+  /* The stock tracked driver requests 0.15 throttle for a sharp turn after
+     its swept-hull test (958dc..95a75). The steering controller at 1389a0
+     records signed hull yaw rate in c9c. A turning tank can have almost no
+     translation. Keep turning in the requested direction while it responds. */
+  if (!s->phase && throttle==0.15f && r[0xc95] && r[0xd89] && r[0xca4] &&
+      !r[0xca5] && !r[0xd4d] && !r[0xd4e] && !r[0xea3] && fabsf(steer)>=0.65f) {
+    float yaw_rate=*(const float *)(r+0xc9c);
+    float toward=steer>0 ? yaw_rate : -yaw_rate;
+    if (toward>=0.04f && toward<=2.0f) {
+      s->stall_ms=0; s->move_at=0; s->tick_at=0;
+      return drive_pair(throttle,copysignf(1.0f,steer));
+    }
+  }
+
   /* Give the route back as soon as the hull clears the obstruction. */
   if (s->until) {
     if (s->dist2<9.0f && now<s->until)
@@ -2300,6 +2329,7 @@ R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(weapon_filter); R2_DECL(weapon_verify);
 R2_DECL(soldier_damage);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
+R2_DECL(bl9_kind); R2_DECL(bl9_limits); R2_DECL(bl9_input);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
   unsigned rva,len,feature;
@@ -2374,6 +2404,36 @@ static GameplayHook aa_pause_hook = {
   0x84d47,7,1,"\x48\x8b\x05\x12\x56\xe4\x00",R2_VENEER(aa_pause),(Addr)&aa_pause_ticks,
   {MOD_TICK,0xeca360,0x84d4e},{0}
 };
+
+/* The Verdun census identifies this exact vehicle blueprint. Wrecks, the
+   scenery variant and other Xpack vehicles must keep their stock classes. */
+static bool is_bl9(const char *model) {
+  return model && (*model=='X' || *model=='x') &&
+         !_stricmp(model,"Xpack1/Gameplay/Vehicles/GBR_BL9/GBR_BL9");
+}
+
+/* The mod's mortar seat publishes world-space aim into its own bot input row
+   after applying the mounted controller (0x8ed45). AimArtillery uses the same
+   gunner axes and indirect-fire HUD. The fixed seat already owns the snapshot,
+   selected target, trajectory checks, action keys and current weapon state. */
+static void bl9_input(const CrewSnapshot *seat,unsigned bot,const SpotVec *direction,float pitch) {
+  if (bot>=256 || !is_bl9(seat->model) || !isfinite(pitch) ||
+      !isfinite(direction->x) || !isfinite(direction->z) ||
+      (direction->x==0 && direction->z==0)) return;
+  BYTE *input=(BYTE *)(repair_mod+0xbb27f0+(Addr)bot*0x1000);
+  *(uint32_t *)(input+0x4d0)|=1;
+  input[0x4dc]&=0xfc;
+  *(float *)(input+0x4f0)=-atan2f(direction->x,direction->z);
+  *(float *)(input+0x4f4)=pitch;
+}
+
+static bool bl9_active;
+static GameplayHook bl9_hooks[] = {
+ {0xab1de,5,1,"\x48\x85\xed\x74\x6c",R2_VENEER(bl9_kind),(Addr)is_bl9,{0xab1e3,0xab251},{0}},
+ {0xd2156,5,1,"\x83\xff\x01\x75\x18",R2_VENEER(bl9_limits),(Addr)is_bl9,{0xd215b,0xd2173,0xd2189},{0}},
+ {0x84b9e,6,1,"\xc6\x45\x82\x01\xeb\x06",R2_VENEER(bl9_input),(Addr)bl9_input,{0x84baa},{0}}
+};
+#define BL9_NHOOK (sizeof(bl9_hooks)/sizeof(*bl9_hooks))
 
 static GameplayHook crate_hooks[] = {
  {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),0,{0xf6a3b},{0}},
@@ -2509,6 +2569,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
+  if (bl9_active) gameplay_watchdog(bl9_hooks,BL9_NHOOK,1,"bl9_howitzer");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
@@ -2956,6 +3017,10 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
   if (aa_pause_ticks>16) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
+  if (GetPrivateProfileIntW(L"vehicles",L"enable_bl9_howitzer",1,g_tweakpath)==1) {
+    bl9_active=gameplay_install((Addr)m,1,bl9_hooks,BL9_NHOOK,"bl9_howitzer");
+    if (!bl9_active) plog("bl9_howitzer unavailable");
+  }
 
   p1_mod=(Addr)m;
   for (int i=0;i<g_npatch;++i) {

@@ -1,7 +1,11 @@
 /* gcc -O2 -Iproxy proxy/tests/vehicle_side_routes.c proxy/tests/gameplay_frame.S proxy/repair.S -o vehicle_side_routes.exe
    vehicle_side_routes.exe unpacked-rva-image.bin
-   The stock local planner, its three-track floor tests and swept hull turns run
-   against synthetic collision geometry. The hull, start and goal are from PID 48392. */
+   The stock local planner, collision and steering run against fixture geometry.
+   Vehicle and route samples come from PID 48392 and PID 8884. */
+#include <windows.h>
+static ULONGLONG test_time;
+static ULONGLONG test_clock(void) { return test_time; }
+#define GetTickCount64 test_clock
 #include "proxy.c"
 #include <assert.h>
 
@@ -22,7 +26,7 @@ enum { AX,CX,DX,R8,R9,R10,R11,SI,DI,BP,R12,R13,R14,R15,BX };
 Addr frame_gpr[15],frame_entry,frame_roster,frame_manager;
 float frame_xmm[16];
 BYTE frame_branch;
-extern void run_game_frame(void),frame_yes(void);
+extern void run_game_frame(void),frame_yes(void),frame_no(void);
 static BYTE locals[0x400];
 
 static void jump(unsigned offset,Addr fn) {
@@ -88,6 +92,15 @@ static BYTE area(unsigned bot,const SpotVec *a,const SpotVec *b,unsigned check) 
   return terrain!=OUT_OF_BOUNDS || fabsf(across(*b))<0.5f;
 }
 
+static void bind_fixture_tls(unsigned slot,unsigned table_read) {
+  assert(!memcmp((void *)(repair_mod+slot),"\x8b\x0d",2));
+  memcpy((void *)(repair_mod+slot),"\x31\xc9\x90\x90\x90\x90",6);
+  BYTE table[]={0x48,0x8d,0x05,0,0,0,0,0x90,0x90};
+  int disp=0x320000-(table_read+7);
+  memcpy(table+3,&disp,4);
+  memcpy((void *)(repair_mod+table_read),table,sizeof(table));
+}
+
 static void setup_native(const char *image) {
   repair_mod=(Addr)VirtualAlloc(NULL,0x7300000,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
   FILE *f=fopen(image,"rb");
@@ -101,12 +114,8 @@ static void setup_native(const char *image) {
   poll=(LocalLeg)(ip-4);
   /* Replace the image's module TLS selector/table with an isolated table.
      Keep its query generation reads and comparison inside the local planner. */
-  assert(!memcmp((void *)(repair_mod+0x13e575),"\x8b\x0d",2));
-  memcpy((void *)(repair_mod+0x13e575),"\x31\xc9\x90\x90\x90\x90",6);
-  BYTE table[]={0x48,0x8d,0x05,0,0,0,0,0x90,0x90};
-  disp=0x320000-(0x13e58a+7);
-  memcpy(table+3,&disp,4);
-  memcpy((void *)(repair_mod+0x13e58a),table,sizeof(table));
+  bind_fixture_tls(0x13e575,0x13e58a);
+  bind_fixture_tls(0xd929a,0xd92a0);
   AT(Addr,repair_mod,0x320000)=(Addr)tls;
   tls[0x4d238]=1;
   jump(0x1d10a0,(Addr)hypotf);
@@ -205,7 +214,12 @@ static void test_mark_v_retries(void) {
   ux=(goal.x-from.x)/distance; uz=(goal.z-from.z)/distance;
   grade=(goal.y-ground_y(from))/distance;
   install(0x96002);
-  jump(0x95f0d,(Addr)frame_yes); jump(0x9600e,(Addr)frame_yes);
+  /* The adjacent steering block starts at 95f13. Use a five-byte branch
+     there so both native blocks can run independently in the pivot fixture. */
+  jump(0x310000,(Addr)frame_yes);
+  AT(BYTE,repair_mod,0x95f0d)=0xe9;
+  AT(int32_t,repair_mod,0x95f0e)=0x310000-0x95f12;
+  jump(0x9600e,(Addr)frame_yes);
   AT(BYTE,repair_mod,0x110a80)=0xc3;
   assert(FlushInstructionCache(GetCurrentProcess(),(void *)repair_mod,0x305000));
   for (unsigned scenario=0;scenario<5;scenario++) {
@@ -234,6 +248,142 @@ static void test_mark_v_retries(void) {
     }
   }
   puts("PASS: repeated full-route obstacle releases trigger one validated side attempt; traffic, moving hull and wall vetoes hold.");
+}
+
+/* Run the planner's real owner check and its driver's real -1 consumer. */
+static void native_queue_reply(unsigned tick) {
+  AT(uint64_t,repair_mod,MOD_TICK)=tick;
+  frame_gpr[R13]=driver;
+  frame_entry=repair_mod+0xb1a83; frame_branch=0; run_game_frame();
+  assert(frame_branch && (int)frame_gpr[DI]==-1);
+  frame_gpr[SI]=(Addr)row; frame_gpr[R15]=driver; frame_gpr[R14]=tick;
+  frame_entry=repair_mod+0x93581; frame_branch=0; run_game_frame();
+  assert(frame_branch && AT(uint64_t,row,0xc68)==tick+1);
+}
+
+static void test_rolls_royce_queue(void) {
+  /* PID 8884, MP_Desert, driver 41 waited for goal 0 while the single
+     shared planner ran for 59, 10 and 40. Its own request arrived at 701734 ms. */
+  driver=41; row=(BYTE *)(repair_mod+0x522d10+driver*0xf30);
+  AT(unsigned,repair_mod,0xbadc18)=driver+1;
+  AT(Addr,repair_mod,0xbb1c00+8*driver)=(Addr)player;
+  hull.entity=0x166afc25b0ULL;
+  from=(SpotVec){-294.250f,142.878f,-1.388f}; goal=(SpotVec){-200.695f,152.240f,179.443f};
+  hull.pos=from;
+  AT(SpotVec,&hull,0x60)=((SpotVec){-1.03f,-0.5f,-2.48f});
+  AT(SpotVec,&hull,0x70)=((SpotVec){1.03f,1.8f,2.48f});
+  width=1.03f+0.15f;
+  float length=sqrtf(distance_xz2(from,goal));
+  ux=(goal.x-from.x)/length; uz=(goal.z-from.z)/length;
+  grade=(goal.y-ground_y(from))/length;
+  /* The pending status word is zero for both this driver and a different
+     driver. The actual native return value is identical in the two cases. */
+  AT(unsigned,repair_mod,0x613ecc)=0;
+  jump(0xb27e6,(Addr)frame_yes); jump(0x936c0,(Addr)frame_yes);
+  install(0x93581);
+  for (unsigned scenario=0;scenario<8;++scenario) {
+    reset(scenario==1 ? MISSING_EDGE : BRIDGE);
+    memset(route_reply+driver,0,sizeof(*route_reply));
+    AT(int,row,0xc50)=0; AT(uint64_t,row,0xdd0)=0;
+    for (unsigned tick=1000;tick<1060;++tick) {
+      AT(unsigned,repair_mod,0x613eb8)=scenario==2 ? driver : tick<1020 ? 59 : tick<1040 ? 10 : 40;
+      if (scenario==3 && tick==1050) ++AT(int,row,0xc50);
+      if (scenario==4 && tick>=1020 && tick<=1040) continue;
+      if (tick==1030) assert(!step(tick));
+      native_queue_reply(tick);
+    }
+    if (scenario==5) AT(unsigned,repair_mod,0x613eb8)=driver; /* acquired between polls */
+    if (scenario==6) row[0xd4e]=1;
+    if (scenario==7) ++AT(unsigned,row,0xdc0);
+    int owner=AT(int,repair_mod,0x613eb8);
+    assert((step(1060)!=0)==(scenario==0));
+    assert(AT(int,repair_mod,0x613eb8)==owner && AT(uint64_t,row,0xc68)==1060);
+    if (scenario==0) {
+      SpotVec end=AT(SpotVec,row,0x3c);
+      assert(AT(int,row,0xc54)==1 && row[0xd4f] && route_reply[driver].short_leg);
+      assert(fabsf(length-sqrtf(distance_xz2(end,goal))-22.0f)<0.02f);
+    } else {
+      assert(!AT(int,row,0xc54));
+      if (scenario==1) {
+        assert(edge_misses);
+        unsigned previous=grids;
+        for (unsigned t=1060;t<1150;++t) {
+          if (t==1090 || t==1120) assert(!step(t) && grids==previous);
+          native_queue_reply(t);
+        }
+        assert(!step(1150) && grids>previous);
+      } else assert(!grids);
+    }
+  }
+  puts("PASS Rolls-Royce shared planner wait: native partial leg, unchanged owner, terrain veto, retry spacing and stale replies");
+}
+
+typedef struct { unsigned ms; SpotVec pos; float yaw,error,speed; } PivotSample;
+static const PivotSample a7v_turn[]={
+  {392359,{326.635f,84.277f,501.646f},-.405f,1.166f,.453f},
+  {395375,{327.174f,84.409f,502.383f}, .071f,1.202f,.195f},
+  {398359,{327.275f,84.513f,502.755f}, .316f,1.164f,.089f},
+  {401484,{327.250f,84.589f,502.969f}, .509f,1.087f,.064f},
+  {404484,{327.143f,84.664f,503.125f}, .681f,1.006f,.067f}
+};
+static float interpolate(float a,float b,float t) { return a+t*(b-a); }
+
+static void test_a7v_turn(void) {
+  /* PID 8884, MP_Fields. Feed recorded hull angles/positions on waypoint
+     36/63 through the stock tracked-turn producer and yaw-rate controller. */
+  driver=65; row=(BYTE *)(repair_mod+0x522d10+driver*0xf30);
+  hull.entity=0x173005f530ULL;
+  AT(SpotVec,&hull,0x60)=((SpotVec){-1.78f,-0.5f,-4.25f});
+  AT(SpotVec,&hull,0x70)=((SpotVec){1.78f,2.5f,4.25f});
+  BYTE (*tracked)(const char *)=(void *)(repair_mod+0x13c600);
+  assert(tracked("Gameplay/Vehicles/GER_A7V/GER_A7V") && !tracked("Gameplay/Vehicles/GER_Romfell/GER_Romfell"));
+  jump(0xb0a20,(Addr)cast); jump(0x960e5,(Addr)frame_no);
+  assert(FlushInstructionCache(GetCurrentProcess(),(void *)repair_mod,0x305000));
+  for (unsigned scenario=0;scenario<6;++scenario) {
+    reset(scenario==3 ? WALL : BRIDGE);
+    memset(vehicle_recovery+driver,0,sizeof(*vehicle_recovery));
+    AT(int,row,0xc50)=13; AT(int,row,0xc54)=63; AT(int,row,0xc58)=36;
+    AT(SpotVec,row,0x3c+36*sizeof(SpotVec))=((SpotVec){325.418f,84.941f,502.923f});
+    row[0xc95]=1; row[0xd4e]=scenario==4;
+    int direction=scenario==5 ? -1 : 1;
+    unsigned assisted=0,reversed=0;
+    unsigned tick=12000;
+    for (unsigned i=0;i+1<sizeof(a7v_turn)/sizeof(*a7v_turn);++i) {
+      const PivotSample *a=&a7v_turn[i],*b=a+1;
+      for (unsigned j=0;j<90;++j,++tick) {
+        float t=j/90.f;
+        test_time=a->ms+(unsigned)(t*(b->ms-a->ms));
+        float yaw=scenario==1 ? a7v_turn[0].yaw : interpolate(a->yaw,b->yaw,t)*direction;
+        float error=interpolate(a->error,b->error,t)*direction;
+        if (scenario==2) yaw=-yaw; /* rotation away from the requested direction */
+        hull.pos=(SpotVec){interpolate(a->pos.x,b->pos.x,t),interpolate(a->pos.y,b->pos.y,t),
+                           interpolate(a->pos.z,b->pos.z,t)};
+        AT(SpotVec,&hull,0x20)=((SpotVec){cosf(yaw),0,sinf(yaw)});
+        AT(SpotVec,&hull,0x40)=((SpotVec){-sinf(yaw),0,cosf(yaw)});
+        AT(float,row,0xc3c)=interpolate(a->speed,b->speed,t);
+        AT(uint64_t,repair_mod,MOD_TICK)=tick;
+        Addr bp=(Addr)locals+0x100;
+        AT(unsigned,bp,-0x74)=driver; AT(Addr,bp,-0x50)=(Addr)&hull;
+        AT(float,bp,-0x54)=yaw; AT(float,bp,-0x58)=error;
+        AT(float,bp,-0x10)=(b->ms-a->ms)/90000.f;
+        AT(BYTE,bp,-0x80)=0;
+        memset(frame_gpr,0,sizeof(frame_gpr)); memset(frame_xmm,0,sizeof(frame_xmm));
+        frame_gpr[BP]=bp; frame_gpr[SI]=(Addr)row; frame_gpr[R13]=1;
+        frame_xmm[11]=error;
+        frame_entry=repair_mod+0x95891; frame_branch=0; run_game_frame();
+        assert(frame_branch && frame_xmm[15]==(scenario==3 || scenario==4 ? 0 : 0.15f));
+        frame_gpr[AX]=0;
+        frame_entry=repair_mod+0x95f13; run_game_frame();
+        assert(frame_branch==(scenario!=3 && scenario!=4));
+        assisted+=frame_xmm[15]==0.15f && frame_xmm[10]==direction;
+        reversed+=frame_xmm[15]<0;
+      }
+    }
+    assert(turn_rays && (assisted>300)==(scenario==0 || scenario==5));
+    assert((reversed>0)==(scenario==1 || scenario==2));
+    assert(AT(int,row,0xc58)==36 && AT(int,row,0xc54)==63);
+  }
+  puts("PASS A7V recorded pivot: both turn directions, measured yaw, stalled/wrong-way recovery, collision and traffic vetoes");
 }
 
 int main(int argc,char **argv) {
@@ -273,4 +423,6 @@ int main(int argc,char **argv) {
   reset(MISSING_EDGE); assert(!step(1001)); assert(!step(1180) && !turn_rays);
   puts("PASS: native three-track support, submerged bank, slope/bridge, turn, width, area and stale request checks.");
   test_mark_v_retries();
+  test_rolls_royce_queue();
+  test_a7v_turn();
 }

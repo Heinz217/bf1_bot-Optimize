@@ -16,7 +16,7 @@ V3_4_ROWS = 107
 V3_5_ROWS = 111
 V3_5_R2_ROWS = 113
 V3_EVENTS = set("""mortar_deploy_begin mortar_native_shot mortar_replenished mortar_seat_exit
-vehicle_crew_autoboard vehicle_native_enter vehicle_approach_selected mounted_weapon mounted_native_discharge
+vehicle_crew_autoboard vehicle_native_enter vehicle_approach_selected mounted_weapon mounted_native_discharge fixed_native_discharge
 operations_defender_spawn_choice operations_defender_squad_spawn""".split())
 SPOT_EVENTS = {"spot", "spotting", "commorose", "mark_target", "enemy_spotted", "spot_native_input"}
 TELEMETRY = V3_EVENTS | SPOT_EVENTS
@@ -38,6 +38,8 @@ def vehicle_class(model):
 
 def family(model):
     m = model.lower()
+    if m == "xpack1/gameplay/vehicles/gbr_bl9/gbr_bl9":
+        return "BL 9.2"
     groups = (
         ("MG", ("vickershmg", "heavy_machine_gun", "dummydualmgs", "stationarymg", "maxim_hmg")),
         ("AA", ("qf1", "stationaryaa")),
@@ -102,6 +104,15 @@ def read_log(lines, extra=None, movement=None, air_deployment=None):
                 count["mortar_limit_"+d["team_limit"]] += 1
             if event == "vehicle_crew_autoboard":
                 detail.append(line.strip())
+            if event in ("native_vehicle_census", "vehicle_approach_selected", "vehicle_native_enter", "fixed_native_discharge"):
+                model = d.get("model") or models.get(d.get("entity"), (0, ""))[1]
+                if family(model) == "BL 9.2":
+                    if event == "native_vehicle_census":
+                        count["bl9_seen"] += 1
+                    elif event == "vehicle_approach_selected" and d.get("fixed") == "1":
+                        count["bl9_approach"] += 1
+                    elif event == "fixed_native_discharge":
+                        count["bl9_discharge"] += 1
             if event in ("vehicle_native_enter", "vehicle_approach_selected") and d.get("fixed") == "1":
                 count["fixed_approach" if event == "vehicle_approach_selected" else
                       "fixed_enter" if d.get("confirmed") == "1" else "fixed_failed"] += 1
@@ -277,8 +288,11 @@ def main(path):
     print(f"  存活 bot 就近补位确认：{len(detail)} 次")
     for line in detail:
         print("    " + line)
-    weapons = ", ".join(f"{k}={count['fixed_'+k]}" for k in ("AA","MG","野战炮","其他","未知"))
+    weapons = ", ".join(f"{k}={count['fixed_'+k]}" for k in ("AA","MG","野战炮","BL 9.2","其他","未知"))
     print(f"  定点武器：接近 {count['fixed_approach']}，原生上座成功 {count['fixed_enter']}（{weapons}），失败 {count['fixed_failed']}")
+    if count["bl9_seen"]:
+        print(f"  BL 9.2 攻城炮观测 {count['bl9_seen']} 条，AI 接近 {count['bl9_approach']} 次，"
+              f"确认入座 {count['fixed_BL 9.2']} 次，实际出弹记录 {count['bl9_discharge']} 条")
     for event, label in (("mounted_weapon","选敌采样"), ("mounted_native_discharge","实际出弹采样")):
         prefix = "air_"+event+"_"
         n = sum(v for k,v in count.items() if k.startswith(prefix))
@@ -299,12 +313,18 @@ def main(path):
             peak = "未记录" if air["peak_points"] is None else air["peak_points"]
             print(f"  第 {i} 次 {air['map']}，导航资源{navigation}，载具部署点峰值 {peak}，"
                   f"等待可用阵营出生点 {air['wait_events']} 次")
-    patchlog = path.parent.parent / "bf1bot_patch.log"
+    patchlog = path.parent / "bf1bot_patch.log"
+    if not patchlog.is_file() and path.parent.name.lower() == "reports":
+        patchlog = path.parent.parent / "bf1bot_patch.log"
     pid = path.stem.split('_')[-1]
     if patchlog.is_file():
         own = [line for line in patchlog.read_text(encoding="utf8",errors="replace").splitlines() if f"pid={pid}]" in line]
         starts = [i for i,line in enumerate(own) if "proxy attach" in line]
         own = own[starts[-1]:] if starts else []
+        if own:
+            revision = re.search(r"\brevision=([\w-]+)", own[0])
+            hooks = next((m[1] for line in own if (m := re.search(r"\bv35_hooks installed=(\d+)", line))), None)
+            print(f"同 PID 代理提交 {revision[1] if revision else '未记录'}，载具与行动钩子数 {hooks or '未记录'}")
         actual = next((m for line in own if (m := re.search(r"watchdog end: applied=(\d+) failed=0 total=\1\s*$", line))), None)
         if actual and not any("REVERTED" in line for line in own):
             n = int(actual[1])
