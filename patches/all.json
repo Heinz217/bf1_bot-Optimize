@@ -1,5 +1,5 @@
 {
-  "area": "all_v3_4",
+  "area": "all_v3_5",
   "patches": [
     {
       "rva": "0x227800",
@@ -642,6 +642,42 @@
       "expect": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "bytes": "C3 F5 A8 3E 3D 0A D7 3E 0A D7 A3 3C 29 5C 8F 3E 66 66 36 40",
       "why": "Private vault thresholds; do not edit shared floats"
+    },
+    {
+      "rva": "0x227E90",
+      "expect": "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "bytes": "41 83 FC 02 72 09 0F 2F 0D 13 00 00 00 EB 03 0F 2F C8 0F 82 24 58 EF FF E9 39 54 EF FF",
+      "why": "Compare native contact age only; crowd >=2 uses a private threshold."
+    },
+    {
+      "rva": "0x227EB0",
+      "expect": "00 00 00 00",
+      "bytes": "AE 47 61 3E",
+      "why": "Dense contact seconds (INI)."
+    },
+    {
+      "rva": "0x11D2DD",
+      "expect": "0F 2F C8 0F 82 E6 03 00 00",
+      "bytes": "E9 AE AB 10 00 90 90 90 90",
+      "why": "Dense contact gate, native failure/success continuations."
+    },
+    {
+      "rva": "0x11D6B3",
+      "expect": "48 05 C2 01 00 00",
+      "bytes": "48 05 F8 00 00 00",
+      "why": "Post-result cooldown base (INI); keep native per-bot jitter."
+    },
+    {
+      "rva": "0x966F0",
+      "expect": "49 8D 81 8C 0A 00 00",
+      "bytes": "49 8D 81 2C 01 00 00",
+      "why": "Failed driver route: 2700 -> 300 ticks; transport delivery untouched"
+    },
+    {
+      "rva": "0x96733",
+      "expect": "41 B8 5A 00 00 00",
+      "bytes": "41 B8 0A 00 00 00",
+      "why": "Matching nominal cooldown log: 90 -> 10 seconds"
     }
   ]
 }

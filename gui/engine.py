@@ -1,4 +1,4 @@
-"""Compile, validate and deploy BF1BOT v3.4 configurations using the standard library."""
+"""Compile, validate and deploy BF1BOT v3.5 configurations using the standard library."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -30,11 +30,12 @@ PROXY = REPO / "proxy"
 CAVE_START, CAVE_END = 0x22725C, 0x227FFF  # inclusive
 PATCH_FILE, SPOT_FILE, MOD_FILE = "bf1bot_patches.txt", "bf1bot_spot.ini", "config.txt"
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
-DEPLOY_FILES = (PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE)
-GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, LOG_FILE, "reports")
+TWEAK_FILE = "bf1bot_tweaks.ini"
+DEPLOY_FILES = (TWEAK_FILE, PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE)
+GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE, LOG_FILE, "reports")
 BUILTINS = ("v34_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
 WRITE_LOCK = threading.RLock()
-BASELINE_PATH = GUI / "baseline_v34.json"
+BASELINE_PATH = GUI / "baseline_v35.json"
 PARAM_COMMENT = "# bf1bot-gui dormant parameters: "
 RVA = re.compile(r"0x[0-9a-f]{1,8}", re.IGNORECASE)
 BYTE_LIST = re.compile(r"(?:[0-9a-f]{2}|\?\?)(?:[ \t,]+(?:[0-9a-f]{2}|\?\?))*", re.IGNORECASE | re.ASCII)
@@ -43,6 +44,7 @@ MODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 GAME_MODES = ("Conquest0", "Breakthrough0", "Rush0", "Domination0", "TeamDeathMatch0", "Frontlines0")
 BOT_SWITCHES = ("Grenades", "Support", "Vehicles", "Behemoths", "Aircraft")
 MODULE_LABELS = {
+    "dense_contact": "进点投掷节奏", "driver_retry": "弃车重试冷却",
     "grenades": "手雷投掷", "support": "医疗与弹药支援", "vehicle_crew": "载具席位补充",
     "autoboard": "存活人机自动上车", "mortar_nerf": "迫击炮限制",
     "aircraft_anti_aa": "飞机优先对付防空炮", "dynamic_deploy": "动态部署",
@@ -80,6 +82,7 @@ def boolean(default, description):
 
 
 PARAMETERS = {
+    "dense_contact": {}, "driver_retry": {},
     "grenades": {
         "max_distance_m": field("enum", 40, "入口和投掷前的距离上限（米）", choices=(36, 38, 40, 50)),
         "contact_mode": field("enum", "fast", "fast 为 0.8 / 0.4 秒，stock 为 5.0 / 2.25 秒", choices=("fast", "stock")),
@@ -152,6 +155,10 @@ SPOT_PARAMETERS = {
     "spot_aa_range_m": integer(500, 50, 1000, "防空炮标记距离（米）"),
     "spot_bot_cooldown_ms": integer(6000, 1000, 30000, "同一人机的标记冷却（毫秒）"),
     "spot_target_cooldown_ms": integer(7500, 1000, 30000, "同一目标的标记冷却（毫秒）"),
+    "spot_max_per_sec": integer(6, 0, 240, "全局每秒最多调用原生标记的次数（0 = 关闭该限流）"),
+    "spot_min_interval_ms": integer(150, 0, 5000, "两次原生标记调用之间的最小间隔（毫秒，0 = 关闭）"),
+    "spot_fail_cooldown_ms": integer(2500, 0, 30000, "原生标记被引擎拒绝后的冷却（毫秒，0 = 关闭）"),
+    "spot_mounted_interval_ms": integer(250, 0, 5000, "乘员射线标记两轮之间的最小间隔（毫秒，0 = 关闭）"),
 }
 RESERVED_EXTENSIONS = (
     dict(id="primary_weapon_rules", title="主武器禁用规则", status="reserved",
@@ -385,11 +392,11 @@ def _verify_baseline():
     groups = _canonical_groups()
     snapshot = _baseline()
     counts = {module: len(rows) for module, rows in groups.items()}
-    if snapshot["version"] != "v3.4" or counts != snapshot["modules"] or sum(counts.values()) != 107:
-        raise RuntimeError("invalid v3.4 baseline partition")
+    if snapshot["version"] != "v3.5" or counts != snapshot["modules"] or sum(counts.values()) != 113:
+        raise RuntimeError("invalid v3.5 baseline partition")
     _, _, errors = _index_rows(baseline_rows())
     if errors:
-        raise RuntimeError("invalid v3.4 baseline: " + "; ".join(errors))
+        raise RuntimeError("invalid v3.5 baseline: " + "; ".join(errors))
     for module, rows in groups.items():
         for operands in OPERANDS.get(module, {}).values():
             for operand in operands:
@@ -448,6 +455,7 @@ def default_config():
         "spot": defaults(SPOT_PARAMETERS),
         "mod_config": {"bots": None, "mode": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "weapon_extensions": {},
+        "mortar_enabled": True,
     }
 
 
@@ -528,7 +536,7 @@ def normalize_config(config, extensions=None):
             if missing:
                 raise ConfigError(f"weapon_extensions.{key} requires {', '.join(missing)}")
             chosen[key] = True
-    return dict(modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
+    return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
                 mod_config=_normalize_mod(config.get("mod_config", {})), weapon_extensions=chosen)
 
 
@@ -818,6 +826,10 @@ def update_mod_config(text, mod_config):
     mod = _normalize_mod(mod_config)
     root = {key: str(mod[key]) for key in ("bots", "mode") if mod[key] is not None}
     bots = {key.casefold(): (key, str(int(val))) for key, val in mod["bots_switches"].items() if val is not None}
+    return _update_ini_section(text, root, "bots", bots)
+
+
+def _update_ini_section(text, root, target_section, bots):
     newline = (re.search(r"\r\n|\n|\r", text) or ["\n"])[0]
     bom, text = ("\ufeff", text[1:]) if text.startswith("\ufeff") else ("", text)
     lines = text.splitlines(keepends=True)
@@ -828,7 +840,7 @@ def update_mod_config(text, mod_config):
             first_section = min(first_section, index)
             if in_bots and bots_end is None:
                 bots_end = index
-            in_bots = section == "bots"
+            in_bots = section == target_section
             continue
         if not match:
             continue
@@ -836,7 +848,7 @@ def update_mod_config(text, mod_config):
         if not section and key in root:
             value = root[key]
             seen_root.add(key)
-        elif section == "bots" and key in bots:
+        elif section == target_section and key in bots:
             value = bots[key][1]
             seen_bots.add(key)
         else:
@@ -856,10 +868,16 @@ def update_mod_config(text, mod_config):
     new_bots = [f"{name}={value}" for key, (name, value) in bots.items() if key not in seen_bots]
     if new_bots:
         if bots_end is None and not in_bots:
-            new_bots.insert(0, "[Bots]")
+            new_bots.insert(0, "[Bots]" if target_section == "bots" else f"[{target_section}]")
         insert(bots_end if bots_end is not None else len(lines), new_bots)
     insert(first_section, [f"{key}={value}" for key, value in root.items() if key not in seen_root])
     return bom + "".join(lines)
+
+
+def update_mortar(text, config):
+    values = {"enabled": int(config["mortar_enabled"]),
+              "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
+    return _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
 
 
 def _read_ini(path):
@@ -884,7 +902,18 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
         modules[name].update(values)
     spot = parse_spot_ini(_read_ini(spot_ini_path) if spot_ini_path.is_file() else "")
     mod = parse_mod_config(_read_ini(Path(mod_config_path))) if mod_config_path and Path(mod_config_path).is_file() else {}
-    config = normalize_config(dict(modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+    tweaks = patches_txt_path.with_name(TWEAK_FILE)
+    mortar_enabled = True
+    if tweaks.is_file():
+        for section, match, _ in _ini_lines(_read_ini(tweaks)):
+            if section != "mortar" or not match:
+                continue
+            key, value = match[2].lower(), _unquote(match[3])
+            if key == "enabled":
+                mortar_enabled = value != "0"
+            elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
+                modules["mortar_nerf"][key] = min(127, max(60, int(value)))
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
     return config, len(rows)
 
 
@@ -975,6 +1004,7 @@ def _preview_config(config, op):
             "\n", _line_ending(PATCHES / "all.json")
         ),
         SPOT_FILE: format_spot_ini(config["spot"]),
+        TWEAK_FILE: update_mortar("", config),
         MOD_FILE: update_mod_config("", config["mod_config"]),
     }
     return dict(checked, config=config, files=files, diff=diff)
@@ -1078,24 +1108,26 @@ def _checked_preview(config):
 def save_repo(config):
     with diagnostics.Operation("repo_save", "validate") as op:
         preview = _checked_preview(config)
-        names = (PATCH_FILE, "all.json", SPOT_FILE)
+        names = (PATCH_FILE, "all.json", SPOT_FILE, TWEAK_FILE)
         op.fields.update(row_count=preview["row_count"], target_files=list(names))
         with WRITE_LOCK:
             op.stage = "snapshot"
             before = _snapshot(PATCHES, names)
             op.stage = "commit"
-            changed = _commit(PATCHES, {name: preview["files"][name].encode("utf-8") for name in names}, before, op)
+            desired = {name: preview["files"][name].encode("utf-8") for name in names if name != TWEAK_FILE}
+            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_mortar)
+            changed = _commit(PATCHES, desired, before, op)
         op.emit("Repository configuration saved", saved=list(names), written=changed)
         return dict(saved=list(names), row_count=preview["row_count"])
 
 
-def _mod_update_bytes(before, mod_config):
+def _ini_update_bytes(before, config, update):
     before = before or b""
     for bom, encoding in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xef\xbb\xbf", "utf-8")):
         if before.startswith(bom):
             text = before[len(bom):].decode(encoding, errors="surrogateescape")
-            return bom + update_mod_config(text, mod_config).encode(encoding, errors="surrogateescape")
-    return update_mod_config(before.decode("utf-8", errors="surrogateescape"), mod_config).encode("utf-8", errors="surrogateescape")
+            return bom + update(text, config).encode(encoding, errors="surrogateescape")
+    return update(before.decode("utf-8", errors="surrogateescape"), config).encode("utf-8", errors="surrogateescape")
 
 
 def _create_backup(game_dir, before, writes):
@@ -1134,12 +1166,13 @@ def deploy_to_game_dir(config, game_dir, options=None):
         op.emit("Deployment preflight passed")
         with WRITE_LOCK:
             op.stage = "snapshot"
-            files = (PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE) if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE)
+            files = DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE)
             before = _snapshot(game_dir, files)
             desired = {name: preview["files"][name].encode("utf-8") for name in (PATCH_FILE, SPOT_FILE)}
+            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_mortar)
             if write_config:
                 op.stage = "parse"
-                desired[MOD_FILE] = _mod_update_bytes(before[MOD_FILE], preview["config"]["mod_config"])
+                desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"]["mod_config"], update_mod_config)
             if copy_proxy:
                 op.stage = "snapshot"
                 source = PROXY / PROXY_FILE

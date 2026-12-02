@@ -24,7 +24,7 @@
         </div>
         <div class="brand-text">
           <div class="brand-title">BF1BOT AI 战术配置台</div>
-          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.4（107 条热补丁 + 原生标记）</div>
+          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.5（113 条热补丁 + 原生标记）</div>
         </div>
       </div>
 
@@ -32,13 +32,13 @@
         <label class="sr-only" for="quickPresetSelect">快速预设</label>
         <select id="quickPresetSelect" class="select-compact" title="选择预设配置"></select>
         <button id="btnApplyPreset" class="btn btn-ghost btn-sm" type="button">套用预设</button>
-        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.4 默认 107 条与标准标记参数">恢复默认</button>
+        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.5 默认 113 条与标准标记参数">恢复默认</button>
       </div>
 
       <div class="topbar-actions">
         <div class="status-cluster">
           <span class="pill pill-neutral" id="pillValidation">校验中…</span>
-          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 107 条</span>
+          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 113 条</span>
           <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
         </div>
         <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到仓库</button>
@@ -182,7 +182,7 @@
               <p>可视化管理人机可使用与受限的武器/装备体系（手雷、迫击炮、定点重机枪/AA/野战炮、飞机反 AA），并支持原子级安全开关。</p>
             </div>
             <div class="panel-header-tools">
-              <button id="btnToggleBanMortar" class="btn btn-outline-warn btn-sm" type="button">一键禁迫击炮</button>
+              <button id="btnToggleBanMortar" class="btn btn-outline-warn btn-sm" type="button">AI 迫击炮部署开关</button>
               <button id="btnToggleHeavyMg" class="btn btn-ghost btn-sm" type="button">切换定点重机枪</button>
             </div>
           </div>
@@ -292,6 +292,7 @@
               <div class="code-tabs" id="previewFileTabs">
                 <button class="code-tab active" data-file="bf1bot_patches.txt" type="button">bf1bot_patches.txt</button>
                 <button class="code-tab" data-file="bf1bot_spot.ini" type="button">bf1bot_spot.ini</button>
+                <button class="code-tab" data-file="bf1bot_tweaks.ini" type="button">bf1bot_tweaks.ini（局部更新）</button>
                 <button class="code-tab" data-file="config.txt" type="button">config.txt</button>
                 <button class="code-tab" data-file="all.json" type="button">all.json</button>
               </div>

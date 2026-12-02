@@ -87,10 +87,10 @@ class CompilerTests(unittest.TestCase):
         spec = engine.read_json(engine.PATCHES / "all.json")
         text = (engine.PATCHES / engine.PATCH_FILE).read_text(encoding="utf-8")
         rows = engine.compile_patches(engine.default_config())
-        self.assertEqual(len(rows), 107)
-        self.assertEqual(spec["area"], "all_v3_4")
+        self.assertEqual(len(rows), 113)
+        self.assertEqual(spec["area"], "all_v3_5")
         self.assertEqual(spec["patches"], rows)
-        self.assertEqual(text.splitlines()[0], "# BF1BOT v0.3 / v3.4 / 107 entries: RVA | EXPECT | BYTES | WHY")
+        self.assertEqual(text.splitlines()[0], "# BF1BOT v0.3 / v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY")
         self.assertIn("# [模块] 翻越阈值优化", text.splitlines())
         self.assertEqual(engine.parse_patch_text(text), rows)
         preview = self.round_trip(engine.default_config())
@@ -100,13 +100,13 @@ class CompilerTests(unittest.TestCase):
             canonical = (engine.PATCHES / name).read_bytes()
             compiled = preview["files"][name].encode("utf-8")
             self.assertEqual(compiled, canonical)
-        self.assertEqual(preview["diff"], {"added": [], "removed": [], "changed": [], "unchanged": 107, "no_ops": []})
+        self.assertEqual(preview["diff"], {"added": [], "removed": [], "changed": [], "unchanged": 113, "no_ops": []})
 
     def test_all_module_toggles_and_cave_accounting(self):
-        counts = dict(grenades=8, support=9, vehicle_crew=15, autoboard=10, mortar_nerf=10, aircraft_anti_aa=6,
+        counts = dict(dense_contact=4, driver_retry=2, grenades=8, support=9, vehicle_crew=15, autoboard=10, mortar_nerf=10, aircraft_anti_aa=6,
                       dynamic_deploy=10, fixed_weapons=11, frontline_fix=9, stuck_recovery=9, vault_optimization=10)
         self.assertEqual({name: spec["patch_count"] for name, spec in engine.get_schema()["modules"].items()}, counts)
-        for off, expected in [(set(), 107), (set(counts), 0), *(({key}, 107 - count) for key, count in counts.items())]:
+        for off, expected in [(set(), 113), (set(counts), 0), *(({key}, 113 - count) for key, count in counts.items())]:
             with self.subTest(off=off):
                 config = {"modules": {key: {"enabled": False} for key in off}}
                 result = self.round_trip(config)
@@ -115,7 +115,7 @@ class CompilerTests(unittest.TestCase):
                 self.assertEqual(cave["size"], 0x227FFF - 0x22725C + 1)
                 self.assertEqual(cave["size"], cave["used_bytes"] + cave["free_bytes"])
                 if not off:
-                    self.assertEqual((cave["used_bytes"], cave["free_bytes"]), (2255, 1237))
+                    self.assertEqual((cave["used_bytes"], cave["free_bytes"]), (2288, 1204))
                     self.assertEqual([segment for segment in cave["allocations"] if segment["module"] == "vault_optimization"], [
                         {"start_rva": "0x227E20", "end_rva": "0x227E7B", "size": 92, "module": "vault_optimization"},
                         {"start_rva": "0x227E7C", "end_rva": "0x227E8F", "size": 20, "module": "vault_optimization"},
@@ -215,11 +215,11 @@ class CompilerTests(unittest.TestCase):
             root = Path(temp)
             for version in ("v3.2", "v3.3"):
                 with self.subTest(version=version):
-                    write_text(root / engine.PATCH_FILE, legacy.replace("v3.4 / 107 entries", f"{version} / 97 entries", 1))
+                    write_text(root / engine.PATCH_FILE, legacy.replace("v3.5 / 113 entries", f"{version} / 97 entries", 1))
                     config = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
                     self.assertFalse(config["modules"]["vault_optimization"]["enabled"])
                     self.assertTrue(all(settings["enabled"] for name, settings in config["modules"].items()
-                                        if name != "vault_optimization"))
+                                        if name not in {"vault_optimization", "dense_contact", "driver_retry"}))
                     self.assertEqual(engine.compile_patches(config), engine.parse_patch_text(legacy))
 
     def test_bad_table_overlap_bytes_and_atomicity(self):
@@ -251,12 +251,38 @@ class CompilerTests(unittest.TestCase):
             "vault_optimization": {"enabled": False, "probe_retry_ticks": 27},
         }})
         self.assertIn("dormant parameters", result["files"][engine.PATCH_FILE])
-        self.assertEqual(result["row_count"], 87)
+        self.assertEqual(result["row_count"], 93)
+
+    def test_mortar_repo_deploy_rollback_preserve_bytes(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
+            root = Path(temp)
+            game = root / "game"
+            game.mkdir()
+            path = root / engine.TWEAK_FILE
+            src = "; 保留注释\r\n[vehicles]\r\nunstuck_trigger_ms=1234\r\n[performance]\nfuture=7\n[mortar]\r\nEnabled = 1 ; keep\r\npost_shot_ticks=128\r\n"
+            path.write_bytes(src.encode("utf-16"))
+            game_path = game / engine.TWEAK_FILE
+            before = b"\xef\xbb\xbf[unknown]\nraw=\xfe\n"
+            game_path.write_bytes(before)
+            config = engine.default_config()
+            (root / engine.PATCH_FILE).write_text(engine.format_patch_text(engine.compile_patches(config)), "utf8")
+            config = engine.load_repo_config()
+            self.assertEqual(config["modules"]["mortar_nerf"]["post_shot_ticks"], 127)
+            config["mortar_enabled"] = False
+            config["modules"]["mortar_nerf"]["team_limit"] = 4
+            engine.save_repo(config)
+            self.assertEqual(path.read_bytes(), src.replace("= 1 ;", "= 0 ;").replace("=128", "=127").encode("utf-16"))
+            self.assertEqual(engine.load_repo_config(), config)
+            result = engine.deploy_to_game_dir(config, game)
+            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n")
+            self.assertEqual(engine.load_game_config(game)["config"], config)
+            engine.rollback_backup(game, result["backup_id"])
+            self.assertEqual(game_path.read_bytes(), before)
 
     def test_save_and_reset_uses_immutable_snapshot(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
             custom = {"modules": {"support": {"enabled": False}, "grenades": {"max_distance_m": 50}}}
-            self.assertEqual(engine.save_repo(custom)["row_count"], 98)
+            self.assertEqual(engine.save_repo(custom)["row_count"], 104)
             root = Path(temp)
             loaded = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
             self.assertEqual(loaded, engine.normalize_config(custom))
@@ -290,7 +316,7 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(slots["primary_weapon_rules"]["status"], "available")
             self.assertEqual(slots["secondary_weapon_rules"]["status"], "reserved")
             selected = {"weapon_extensions": {"primary_weapon_rules": True}}
-            self.assertEqual(self.round_trip(selected)["row_count"], 108)
+            self.assertEqual(self.round_trip(selected)["row_count"], 114)
             selected["modules"] = {"support": {"enabled": False}}
             self.assertFalse(engine.preview_config(selected)["valid"])
 
@@ -327,7 +353,7 @@ spot_target_cooldown_ms = 999999999999999999
         self.assertEqual(engine.parse_mod_config(actual), value)
         self.assertEqual(engine.update_mod_config(old, {}), old)
         raw = b"\xff\xfe" + old[1:].encode("utf-16-le")
-        self.assertEqual(engine._mod_update_bytes(raw, value), b"\xff\xfe" + expected[1:].encode("utf-16-le"))
+        self.assertEqual(engine._ini_update_bytes(raw, value, engine.update_mod_config), b"\xff\xfe" + expected[1:].encode("utf-16-le"))
         bad = {"mod_config": {"bots": 256}}
         self.assertFalse(engine.preview_config(bad)["valid"])
 
@@ -338,7 +364,7 @@ class GameDirectoryTests(unittest.TestCase):
             root = Path(temp)
             protected = {name: f"protected {name}".encode() for name in
                          ("BF1OFFLINE.exe", "bf1bot.dll", "2042LSX.dll", "navigation.bf1pack")}
-            prior = {engine.PATCH_FILE: b"previous patches\r\n", engine.SPOT_FILE: b"[BF1Bot]\r\n",
+            prior = {engine.TWEAK_FILE: b"[performance]\r\nboost_priority=1\r\n", engine.PATCH_FILE: b"previous patches\r\n", engine.SPOT_FILE: b"[BF1Bot]\r\n",
                      engine.MOD_FILE: b"\xef\xbb\xbf; original\r\nbots=33\r\nuntouched=\xfe\r\n",
                      engine.PROXY_FILE: b"previous proxy"}
             for name, data in (prior | protected).items():
@@ -401,7 +427,7 @@ class GameDirectoryTests(unittest.TestCase):
             result = engine.deploy_to_game_dir({"mod_config": {"bots": 16}}, root, {"write_mod_config": True})
             self.assertEqual((root / engine.MOD_FILE).read_bytes(), b"bots=16\n")
             rolled = engine.rollback_backup(root, result["backup_id"])
-            self.assertEqual(set(rolled["removed"]), {engine.PATCH_FILE, engine.SPOT_FILE, engine.MOD_FILE})
+            self.assertEqual(set(rolled["removed"]), {engine.PATCH_FILE, engine.SPOT_FILE, engine.MOD_FILE, engine.TWEAK_FILE})
             self.assertFalse((root / engine.MOD_FILE).exists())
 
     def test_partial_patch_log_without_attach(self):
@@ -499,8 +525,8 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/"), b"Smoke test fixture")
         schema = self.request("GET", "/api/schema")
         self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/3.4")
-        self.assertEqual(schema["version"], "v3.4")
-        self.assertEqual(schema["baseline_rows"], 107)
+        self.assertEqual(schema["version"], "v3.5")
+        self.assertEqual(schema["baseline_rows"], 113)
         self.assertEqual(schema["default_config"], engine.default_config())
         vault = schema["modules"]["vault_optimization"]
         self.assertEqual((vault["title"], vault["default_enabled"], vault["patch_count"]), ("翻越阈值优化", True, 10))
@@ -513,7 +539,7 @@ class HTTPTests(unittest.TestCase):
         self.request("DELETE", f"/api/presets/{item['id']}")
         self.request("DELETE", "/api/presets/v34_default", status=400)
         preview = self.request("POST", "/api/preview", {"config": {}})
-        self.assertEqual(preview["row_count"], 107)
+        self.assertEqual(preview["row_count"], 113)
         invalid = self.request("POST", "/api/preview", {"config": {"spot": {"spot_aa_range_m": 0}}})
         self.assertFalse(invalid["valid"])
         game = {"game_dir": str(self.game_dir)}
@@ -522,7 +548,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/state")["game_dir"], str(self.game_dir))
         self.assertEqual(engine.read_json(self.state_path), game)
         deploy = self.request("POST", "/api/game-dir/deploy", game | {"config": {}})
-        self.assertEqual(deploy["row_count"], 107)
+        self.assertEqual(deploy["row_count"], 113)
         self.assertEqual(self.request("POST", "/api/game-dir/load", game)["config"], engine.default_config())
         fixture_logs(self.game_dir)
         logs = self.request("POST", "/api/logs/verify", game)
@@ -558,8 +584,8 @@ class HTTPTests(unittest.TestCase):
         events = self.request("GET", "/api/app-logs")["events"]
         start = next(event for event in events if event["event"] == "server_start")
         self.assertIsNone(start["request_id"])
-        self.assertEqual(start["app_version"], "v3.4")
-        self.assertEqual(start["baseline_rows"], 107)
+        self.assertEqual(start["app_version"], "v3.5")
+        self.assertEqual(start["baseline_rows"], 113)
         self.assertEqual(start["config_source"], "repo")
         self.assertEqual(start["port"], self.httpd.server_address[1])
         self.assertIn("exists", start["proxy"])
@@ -645,11 +671,11 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(steps[1]["backup_id"], deploy["backup_id"])
         self.assertEqual(steps[2]["written"], deploy["written"])
         self.assertEqual(steps[2]["game_dir"], "<GAME_DIR>")
-        self.assertEqual(steps[2]["row_count"], 107)
+        self.assertEqual(steps[2]["row_count"], 113)
         self.assertTrue(steps[2]["write_mod_config"])
         self.assertFalse(steps[2]["copy_proxy_dll"])
         _, req = self.traced_request("POST", "/api/game-dir/load", game)
-        self.assertEqual(next(e for e in self.events_for(req) if e["event"] == "game_load")["row_count"], 107)
+        self.assertEqual(next(e for e in self.events_for(req) if e["event"] == "game_load")["row_count"], 113)
         rolled, req = self.traced_request("POST", "/api/game-dir/rollback", game | {"backup_id": deploy["backup_id"]})
         entry = next(e for e in self.events_for(req) if e["event"] == "game_rollback")
         self.assertEqual(entry["removed"], rolled["removed"])
@@ -793,7 +819,7 @@ class HTTPTests(unittest.TestCase):
         operation = next(e for e in self.events_for(req) if e["event"] == "repo_save")
         self.assertEqual(operation["stage"], "commit")
         self.assertEqual(operation["saved"], saved["saved"])
-        self.assertEqual(operation["row_count"], 107)
+        self.assertEqual(operation["row_count"], 113)
         preset, req = self.traced_request("POST", "/api/presets",
                                           {"name": "Private Display Name", "config": {}}, status=201)
         created = next(e for e in self.events_for(req) if e["event"] == "preset_save")
@@ -824,7 +850,7 @@ class HTTPTests(unittest.TestCase):
             self.addCleanup(thread.join, 5)
             try:
                 with patch.object(self, "httpd", httpd):
-                    self.assertEqual(self.request("GET", "/api/schema")["version"], "v3.4")
+                    self.assertEqual(self.request("GET", "/api/schema")["version"], "v3.5")
                     self.assertFalse(self.request("GET", "/api/app-logs")["events"])
                     self.assertFalse(self.request("POST", "/api/logs/client-error", {"message": "test"})["logged"])
             finally:

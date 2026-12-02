@@ -1,12 +1,14 @@
 "use strict";
 
 const MODULE_GROUPS = {
-  weapons: ["mortar_nerf", "grenades", "fixed_weapons", "aircraft_anti_aa"],
-  support_vehicles: ["support", "vehicle_crew", "autoboard"],
+  weapons: ["mortar_nerf", "grenades", "fixed_weapons", "aircraft_anti_aa", "dense_contact"],
+  support_vehicles: ["support", "vehicle_crew", "autoboard", "driver_retry"],
   tactics: ["dynamic_deploy", "frontline_fix", "stuck_recovery", "vault_optimization"],
 };
 
 const MODULE_META = {
+  dense_contact: {subtitle: "使用进点投掷冷却。", badge: "投掷武器"},
+  driver_retry: {subtitle: "无路线进展后重新尝试补位。", badge: "载具补位"},
   mortar_nerf: {
     subtitle: "控制每队迫击炮席位（0 = 禁止部署）、禁自动补弹与射速冷却。",
     badge: "武器限额",
@@ -72,7 +74,7 @@ const PARAM_LABELS = {
   dismount_cooldown_ticks: "离座后再部署冷却",
   failed_deploy_cooldown_ticks: "部署失败重试冷却",
   poll_interval_ticks: "迫击炮状态轮询间隔",
-  post_shot_ticks: "开火后间隔",
+  post_shot_ticks: "AI 迫击炮射后间隔（值越大开火越慢，60–127）",
   no_discharge_retry_ticks: "未出弹重试间隔",
   aa_acquisition_range_m: "防空炮索敌距离",
   aa_priority_bonus: "防空炮优先加分",
@@ -102,6 +104,10 @@ const PARAM_LABELS = {
   spot_aa_range_m: "占用中防空炮标记距离上限",
   spot_bot_cooldown_ms: "单个人机标记冷却",
   spot_target_cooldown_ms: "同一目标重复标记冷却",
+  spot_max_per_sec: "每秒原生标记调用上限",
+  spot_min_interval_ms: "两次标记最小间隔（毫秒）",
+  spot_fail_cooldown_ms: "引擎拒绝后的标记冷却（毫秒）",
+  spot_mounted_interval_ms: "乘员射线标记最小间隔（毫秒）",
 };
 
 const MOD_SWITCH_LABELS = {
@@ -171,6 +177,7 @@ function fmtBytes(n) {
 
 function fmtValueHint(key, val, spec) {
   if (val == null) return "保留原值";
+  if (key === "post_shot_ticks") return `${val} tick`;
   if (key.endsWith("_ticks")) {
     return `${val} tick (≈ ${(val / 60).toFixed(2)} s)`;
   }
@@ -379,7 +386,7 @@ function renderWeaponMatrix() {
   const spot = app.config.spot;
   const modSw = app.config.mod_config.bots_switches;
 
-  const mortarBanned = m.mortar_nerf.enabled && m.mortar_nerf.team_limit === 0;
+  const mortarBanned = m.mortar_nerf.enabled && (!app.config.mortar_enabled || m.mortar_nerf.team_limit === 0);
   const mortarLimited = m.mortar_nerf.enabled && m.mortar_nerf.team_limit > 0;
   const mgAllowed = m.fixed_weapons.enabled && m.fixed_weapons.allow_heavy_mg;
   const grenModOff = modSw.Grenades === false;
@@ -482,7 +489,8 @@ function renderWeaponMatrix() {
 
   // Update quick toggle button label
   const banBtn = document.getElementById("btnToggleBanMortar");
-  banBtn.textContent = mortarBanned ? "恢复迫击炮（1 席/队）" : "一键禁迫击炮（0 席）";
+  banBtn.textContent = "AI 迫击炮部署开关：" + (mortarBanned ? "关" : "开");
+  banBtn.setAttribute("aria-pressed", String(!mortarBanned));
   const mgBtn = document.getElementById("btnToggleHeavyMg");
   mgBtn.textContent = mgAllowed ? "禁用定点重机枪" : "允许定点重机枪";
 }
@@ -1353,7 +1361,7 @@ async function saveToRepo() {
     app.savedSignature = JSON.stringify(app.config);
     updateDirtyIndicator();
     document.getElementById("configSourceBadge").textContent = "来源: patches/";
-    toast(`已保存到仓库 patches/（共 ${res.row_count} 条补丁 + bf1bot_spot.ini）`);
+    toast(`已保存到仓库 patches/（共 ${res.row_count} 条补丁 + 标记及 tweaks 配置）`);
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1413,15 +1421,10 @@ function bindEvents() {
   // Quick weapon toolbar buttons
   document.getElementById("btnToggleBanMortar").addEventListener("click", () => {
     const mortar = app.config.modules.mortar_nerf;
-    if (mortar.enabled && mortar.team_limit === 0) {
-      mortar.team_limit = 1;
-      toast("已恢复每队 1 席迫击炮");
-    } else {
-      mortar.enabled = true;
-      mortar.team_limit = 0;
-      mortar.disable_auto_refill = true;
-      toast("已禁止人机架设迫击炮（每队上限 0）", "warn");
-    }
+    const wasOff = mortar.enabled && (!app.config.mortar_enabled || mortar.team_limit === 0);
+    mortar.enabled = true;
+    app.config.mortar_enabled = wasOff;
+    if (wasOff && mortar.team_limit === 0) mortar.team_limit = 1;
     renderAllModuleGrids();
     schedulePreview();
   });

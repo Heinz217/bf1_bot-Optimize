@@ -352,6 +352,87 @@ static unsigned spot_players, spot_local_team;
 static int spot_enabled;
 static float spot_ranges[SPOT_TYPES] = {175.0f,425.0f,500.0f};
 static unsigned spot_bot_cooldown_ms = 6000, spot_target_cooldown_ms = 7500;
+/* v3.5 perf limiters; every value may be set to 0 to disable that limiter. */
+static unsigned spot_max_per_sec = 6, spot_min_interval_ms = 150;
+static unsigned spot_fail_cooldown_ms = 2500, spot_mounted_interval_ms = 250;
+
+/* Lock-free perf counters; flushed to bf1bot_patch.log at most every 30 s. */
+static volatile LONG spot_calls, spot_native, spot_fail_cd, spot_throttled;
+static volatile LONG veh_calls, v35_calls;
+static LONG64 spot_qpc_sum, veh_qpc_sum, v35_qpc_sum;
+static LARGE_INTEGER spot_qpc_freq;
+static ULONGLONG spot_perf_at;
+static unsigned spot_summary_pending[SPOT_TYPES];
+static volatile LONG spot_summary_flag, spot_flush_busy;
+
+/* Cheap per-bot and per-ray gates: no RPM and no lock before these pass. */
+static ULONGLONG spot_idx_until[256];
+static ULONGLONG spot_mount_at;
+static ULONGLONG spot_roster_at;
+static bool spot_roster_stale = true;
+
+/* Native-call budget, guarded by spot_lock. */
+static ULONGLONG spot_rate_sec, spot_last_native;
+static unsigned spot_rate_count;
+
+#define SPOT_ROSTER_MS 100
+#define SPOT_REJECT_GATE_MS 100   /* stop re-validating a bot that cannot spot yet */
+
+static LONG64 spot_enter(void) {
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  return c.QuadPart;
+}
+static void spot_exit(LONG64 start) {
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  __atomic_fetch_add(&spot_qpc_sum, c.QuadPart - start, __ATOMIC_RELAXED);
+  InterlockedIncrement(&spot_calls);
+}
+/* Same accounting for the vehicle and v3.5 relays; keeps the 30 s line one-shot. */
+static void perf_exit(LONG64 start, volatile LONG *calls, LONG64 *sum) {
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  __atomic_fetch_add(sum, c.QuadPart - start, __ATOMIC_RELAXED);
+  InterlockedIncrement(calls);
+}
+/* Runs outside spot_lock: the 30 s counters were snapshotted while the lock was held. */
+static void spot_flush(ULONGLONG now) {
+  if (!spot_perf_at) spot_perf_at = now + 30000;
+  bool stats = InterlockedCompareExchange(&spot_summary_flag, 0, 0) != 0;
+  bool perf = now >= spot_perf_at;
+  if (!stats && !perf) return;
+  if (InterlockedCompareExchange(&spot_flush_busy, 1, 0) != 0) return;
+  if (stats && InterlockedExchange(&spot_summary_flag, 0)) {
+    unsigned c[SPOT_TYPES];
+    for (unsigned i = 0; i < SPOT_TYPES; ++i) {
+      c[i] = spot_summary_pending[i];
+      spot_summary_pending[i] = 0;
+    }
+    plog("spot_stats total=%u infantry=%u vehicle=%u aa=%u", c[0] + c[1] + c[2], c[0], c[1], c[2]);
+  }
+  if (now >= spot_perf_at) {
+    spot_perf_at = now + 30000;
+    LONG calls = InterlockedExchange(&spot_calls, 0);
+    LONG native = InterlockedExchange(&spot_native, 0);
+    LONG fails = InterlockedExchange(&spot_fail_cd, 0);
+    LONG throttled = InterlockedExchange(&spot_throttled, 0);
+    LONG vcalls = InterlockedExchange(&veh_calls, 0);
+    LONG rcalls = InterlockedExchange(&v35_calls, 0);
+    LONG64 qpc = __atomic_exchange_n(&spot_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+    LONG64 vqpc = __atomic_exchange_n(&veh_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+    LONG64 rqpc = __atomic_exchange_n(&v35_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+    QueryPerformanceFrequency(&spot_qpc_freq);
+    double freq = (double)spot_qpc_freq.QuadPart;
+    double us = freq ? (double)qpc * 1000000.0 / freq : 0.0;
+    double vus = freq ? (double)vqpc * 1000000.0 / freq : 0.0;
+    double rus = freq ? (double)rqpc * 1000000.0 / freq : 0.0;
+    plog("perf_stats spot_calls=%ld spot_native=%ld spot_fail_cd=%ld spot_throttled=%ld spot_us=%.0f "
+         "veh_calls=%ld veh_us=%.0f v35_calls=%ld v35_us=%.0f",
+         calls, native, fails, throttled, us, vcalls, vus, rcalls, rus);
+  }
+  InterlockedExchange(&spot_flush_busy, 0);
+}
 
 static unsigned spot_ini_uint(const WCHAR *ini, const WCHAR *key, unsigned fallback,
                               long minimum, long maximum) {
@@ -377,6 +458,10 @@ static void spot_load_config(const WCHAR *ini) {
   spot_ranges[SPOT_AA] = (float)spot_ini_uint(ini, L"spot_aa_range_m", 500, 50, 1000);
   spot_bot_cooldown_ms = spot_ini_uint(ini, L"spot_bot_cooldown_ms", 6000, 1000, 30000);
   spot_target_cooldown_ms = spot_ini_uint(ini, L"spot_target_cooldown_ms", 7500, 1000, 30000);
+  spot_max_per_sec = spot_ini_uint(ini, L"spot_max_per_sec", 6, 0, 240);
+  spot_min_interval_ms = spot_ini_uint(ini, L"spot_min_interval_ms", 150, 0, 5000);
+  spot_fail_cooldown_ms = spot_ini_uint(ini, L"spot_fail_cooldown_ms", 2500, 0, 30000);
+  spot_mounted_interval_ms = spot_ini_uint(ini, L"spot_mounted_interval_ms", 250, 0, 5000);
 }
 static bool spot_read(Addr a, void *out, SIZE_T length) {
   SIZE_T got;
@@ -447,43 +532,61 @@ static bool spot_check_engine(void) {
   return true;
 }
 
+/* One RPM on the common path; the roster is rebuilt lazily by spot_ensure_roster(). */
 static void spot_frame(ULONGLONG now) {
+  if (!spot_summary_at) spot_summary_at = now + 30000;
+  if (now >= spot_summary_at) {
+    for (unsigned i = 0; i < SPOT_TYPES; ++i) {
+      spot_summary_pending[i] = spot_count[i];
+      spot_count[i] = 0;
+    }
+    InterlockedExchange(&spot_summary_flag, 1);   /* logged outside spot_lock */
+    spot_summary_at = now + 30000;
+  }
   ULONGLONG tick;
+  if (!spot_read(spot_mod + MOD_TICK, &tick, sizeof(tick)) || tick == spot_sample) return;
+  spot_sample = tick;
   ULONG generation = spot_int(spot_mod + MOD_GENERATION);
   Addr context = spot_ptr(spot_game + GAME_CONTEXT);
   if (generation != spot_generation || context != spot_context) {
     memset(spot_recent, 0, sizeof(spot_recent));
     memset(spot_bot_until, 0, sizeof(spot_bot_until));
     memset(spot_priority_until, 0, sizeof(spot_priority_until));
+    memset(spot_idx_until, 0, sizeof(spot_idx_until));
     spot_generation = generation;
     spot_context = context;
-    spot_sample = ~(ULONGLONG)0;
+    spot_roster_stale = true;
   }
-  if (!spot_summary_at) spot_summary_at = now + 30000;
-  if (now >= spot_summary_at) {
-    plog("spot_stats total=%u infantry=%u vehicle=%u aa=%u",
-         spot_count[0] + spot_count[1] + spot_count[2], spot_count[0], spot_count[1], spot_count[2]);
-    memset(spot_count, 0, sizeof(spot_count));
-    spot_summary_at = now + 30000;
-  }
-  if (!spot_read(spot_mod + MOD_TICK, &tick, sizeof(tick)) || tick == spot_sample) return;
-  spot_sample = tick;
+}
+
+/* Lazy roster refresh: one bulk read per player at most every SPOT_ROSTER_MS. */
+static bool spot_ensure_roster(ULONGLONG now) {
+  if (!spot_roster_stale && now - spot_roster_at < SPOT_ROSTER_MS) return spot_players != 0;
+  spot_roster_at = now;
+  spot_roster_stale = false;
   spot_players = spot_local_team = 0;
+  Addr context = spot_context;
+  if (!context || !spot_game) return false;
   Addr manager = spot_ptr(context + 104), roster = spot_ptr(manager + 0x2c0);
   unsigned n = spot_int(manager + 16);
   Addr local = spot_ptr(spot_mod + MOD_LOCAL_ID);
   if (!spot_ptr(spot_game + SERVER_WORLD) || !local || n > 255 || !n ||
-      !spot_read(roster, spot_player, n * sizeof(*spot_player))) return;
+      !spot_read(roster, spot_player, n * sizeof(*spot_player))) return false;
   spot_players = n;
   for (unsigned i = 0; i < n; ++i) {
     Addr p = spot_player[i];
-    if (p && spot_ptr(p + 0x38) == local && spot_ptr(p) == spot_game + PLAYER_VT
-          && spot_int(p + 0x1d08) == i) {
-      unsigned team = spot_int(p + 0x1c34);
-      if (team == 1 || team == 2) spot_local_team = team;
-      break;
-    }
+    unsigned char row[0x40];                      /* vt at +0, entity id at +0x38 */
+    Addr vt, id;
+    if (!p || !spot_read(p, row, sizeof(row))) continue;
+    memcpy(&vt, row, sizeof(vt));
+    memcpy(&id, row + 0x38, sizeof(id));
+    if (id != local || vt != spot_game + PLAYER_VT) continue;
+    if (spot_int(p + 0x1d08) != i) continue;
+    unsigned team = spot_int(p + 0x1c34);
+    if (team == 1 || team == 2) spot_local_team = team;
+    break;
   }
+  return spot_local_team != 0;
 }
 
 static bool spot_player_valid(Addr player, unsigned team, unsigned *slot) {
@@ -541,11 +644,29 @@ static bool spot_near(SpotVec a, SpotVec b, unsigned kind) {
   return spot_within(a,b,spot_ranges[kind]);
 }
 
+/* Native-call budget; always evaluated while spot_lock is held. */
+static bool spot_rate_take(ULONGLONG now) {
+  if (spot_min_interval_ms && spot_last_native && now - spot_last_native < spot_min_interval_ms) return false;
+  if (spot_max_per_sec) {
+    ULONGLONG sec = now / 1000;
+    if (sec != spot_rate_sec) { spot_rate_sec = sec; spot_rate_count = 0; }
+    if (spot_rate_count >= spot_max_per_sec) return false;
+    ++spot_rate_count;
+  }
+  spot_last_native = now;
+  return true;
+}
+
 static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
                        SpotVec src, SpotVec dst, ULONGLONG now) {
   if (!spot_near(src, dst, kind)) return;
   SpotRecent *recent = spot_cooldown(target, slot, kind, now);
-  if (!recent) return;
+  if (!recent) {
+    /* Window closed: skip this bot's per-tick re-validation for ~6 ticks. */
+    spot_idx_until[slot & 255] = now + SPOT_REJECT_GATE_MS;
+    InterlockedIncrement(&spot_throttled);
+    return;
+  }
   Addr list = spot_ptr(target + 0x38), vt = spot_ptr(target);
   if (!list || spot_ptr(vt + 0x118) != spot_game + FIND_COMPONENT) return;
   Addr comp = ((Addr (*)(Addr, Addr))(spot_game + FIND_COMPONENT))(target, spot_game + SPOT_TYPEINFO);
@@ -557,17 +678,35 @@ static void spot_apply(Addr player, unsigned slot, Addr target, unsigned kind,
       || !spot_read(comp + 0x70, &before, sizeof(before)) || !isfinite(before.time)
       || before.type >= 5 || before.type == 2 || before.begin != comp + 0x98
       || before.end < before.begin || before.end > before.begin + 64 || ((before.end - before.begin) & 7)) return;
+  /* Native-call budget: hard cap before the engine is touched. */
+  if (!spot_rate_take(now)) {
+    /* Do not re-validate this bot on every tick while the budget is exhausted. */
+    spot_idx_until[slot & 255] = now + (spot_min_interval_ms ? spot_min_interval_ms : 200);
+    InterlockedIncrement(&spot_throttled);
+    return;
+  }
   /* The native setter owns weak references, the Active timer and the replicated dirty state. */
   ((void (*)(Addr,Addr))(spot_game+ACTIVE_SPOT))(comp,player);
-  if (!spot_read(comp+0x70,&after,sizeof(after)) || after.type!=1 || !(after.time>before.time)) return;
-  *recent = (SpotRecent){target,now+spot_target_cooldown_ms};
-  spot_bot_until[slot]=now+spot_bot_cooldown_ms;
-  spot_priority_until[kind]=now+(kind==SPOT_INF ? 500 : 250);
-  if (kind==SPOT_AA) {
-    spot_priority_until[SPOT_INF]=now+1000;
-    spot_priority_until[SPOT_VEH]=now+500;
+  InterlockedIncrement(&spot_native);
+  bool accepted = spot_read(comp+0x70,&after,sizeof(after)) && after.type==1 && after.time>before.time;
+  if (accepted) {
+    *recent = (SpotRecent){target,now+spot_target_cooldown_ms};
+    spot_bot_until[slot]=now+spot_bot_cooldown_ms;
+    spot_idx_until[slot & 255]=now+spot_bot_cooldown_ms;
+    spot_priority_until[kind]=now+(kind==SPOT_INF ? 500 : 250);
+    if (kind==SPOT_AA) {
+      spot_priority_until[SPOT_INF]=now+1000;
+      spot_priority_until[SPOT_VEH]=now+500;
+    }
+    ++spot_count[kind];
+  } else if (spot_fail_cooldown_ms) {
+    /* A silent native rejection must never retry every tick. */
+    unsigned fail = spot_fail_cooldown_ms;
+    *recent = (SpotRecent){target,now+fail};
+    spot_bot_until[slot]=now+fail;
+    spot_idx_until[slot & 255]=now+fail;
+    InterlockedIncrement(&spot_fail_cd);
   }
-  ++spot_count[kind];
 }
 
 static Addr spot_mounted_bot(Addr mount, unsigned *slot, ULONGLONG now) {
@@ -584,85 +723,121 @@ static Addr spot_mounted_bot(Addr mount, unsigned *slot, ULONGLONG now) {
 static uintptr_t spot_after_scan(Addr player, unsigned idx, const SpotVec *origin, const SpotVec *eye, float heading) {
   typedef uintptr_t (*Scan)(Addr, unsigned, const SpotVec *, const SpotVec *, float);
   uintptr_t result = ((Scan)(spot_mod + MOD_SCAN))(player, idx, origin, eye, heading);
-  if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || idx >= 255 ||
-      !TryAcquireSRWLockExclusive(&spot_lock)) {
-    return result;
-  }
-  if (spot_check_engine()) {
+  LONG64 started = spot_enter();
+  do {
+    if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || idx >= 255) break;
     ULONGLONG now = GetTickCount64();
-    spot_frame(now);
-    Addr r = spot_mod + MOD_COMBAT + 504u * idx;
-    unsigned gate = spot_int(r + 0x5c), slot, enemy_slot;
-    Addr enemy = spot_ptr(r), body = spot_ptr(r + 8);
-    SpotVec dst;
-    if ((gate & 0xffff) == 1 && spot_ptr(r + 0x50) == spot_sample &&
-        spot_bot_valid(player, 0, &slot) && now >= spot_bot_until[slot] &&
-        spot_player_valid(enemy, 3 - spot_local_team, &enemy_slot) &&
-        spot_ptr(enemy + 0x1d18) == body && spot_soldier_alive(body) &&
-        spot_read(r + 384, &dst, sizeof(dst))) {
-      Addr mount = spot_ptr(enemy + 0x1d58);
-      int kind = mount && mount != body ? spot_vehicle_kind(mount, spot_local_team) : SPOT_INF;
-      if (kind >= 0) spot_apply(player, slot, kind == SPOT_INF ? body : mount, (unsigned)kind, *origin, dst, now);
+    /* Cheap per-bot gate: no RPM and no lock while this bot is cooling down. */
+    if (now < __atomic_load_n(&spot_idx_until[idx], __ATOMIC_RELAXED)) {
+      InterlockedIncrement(&spot_throttled);
+      spot_flush(now);
+      break;
     }
-  }
-  ReleaseSRWLockExclusive(&spot_lock);
+    if (!TryAcquireSRWLockExclusive(&spot_lock)) break;
+    if (spot_check_engine()) {
+      spot_frame(now);
+      Addr r = spot_mod + MOD_COMBAT + 504u * idx;
+      unsigned gate = spot_int(r + 0x5c), slot, enemy_slot;
+      Addr enemy = spot_ptr(r), body = spot_ptr(r + 8);
+      SpotVec dst;
+      if ((gate & 0xffff) == 1 && spot_ptr(r + 0x50) == spot_sample &&
+          spot_ensure_roster(now) &&
+          spot_bot_valid(player, 0, &slot) && now >= spot_bot_until[slot] &&
+          spot_player_valid(enemy, 3 - spot_local_team, &enemy_slot) &&
+          spot_ptr(enemy + 0x1d18) == body && spot_soldier_alive(body) &&
+          spot_read(r + 384, &dst, sizeof(dst))) {
+        Addr mount = spot_ptr(enemy + 0x1d58);
+        int kind = mount && mount != body ? spot_vehicle_kind(mount, spot_local_team) : SPOT_INF;
+        if (kind >= 0) spot_apply(player, slot, kind == SPOT_INF ? body : mount, (unsigned)kind, *origin, dst, now);
+      }
+    }
+    ReleaseSRWLockExclusive(&spot_lock);
+    spot_flush(now);
+  } while (0);
+  spot_exit(started);
   return result;
 }
 
+/* Rows are read once into a static buffer while spot_lock is held (no 16 KB stack copy). */
 static bool spot_mounted_enemy_soldier(Addr target) {
-  struct { Addr player, body; unsigned char rest[48]; } rows[255];
+  static unsigned char rows[255 * 64];
   unsigned n = spot_int(spot_mod + MOD_SOLDIER_COUNT);
-  if (n > 255 || !n || !spot_read(spot_mod + MOD_SOLDIER_ROWS, rows, n * sizeof(*rows))) return false;
-  for (unsigned i = 0; i < n; ++i) if (rows[i].body == target) {
-    Addr p = rows[i].player;
+  if (n > 255 || !n || !spot_read(spot_mod + MOD_SOLDIER_ROWS, rows, n * 64)) return false;
+  for (unsigned i = 0; i < n; ++i) {
+    Addr player, body;
+    memcpy(&player, rows + 64 * i, sizeof(player));
+    memcpy(&body, rows + 64 * i + sizeof(Addr), sizeof(body));
+    if (body != target) continue;
     unsigned slot;
-    return spot_player_valid(p, 3 - spot_local_team, &slot)
-      && spot_ptr(p + 0x1d18) == target && spot_soldier_alive(target);
+    return spot_player_valid(player, 3 - spot_local_team, &slot)
+      && spot_ptr(player + 0x1d18) == target && spot_soldier_alive(target);
   }
   return false;
 }
+
+static bool spot_mount_due(ULONGLONG now) {
+  if (!spot_mounted_interval_ms) return true;
+  return now - __atomic_load_n(&spot_mount_at, __ATOMIC_RELAXED) >= spot_mounted_interval_ms;
+}
+static bool spot_mount_take(ULONGLONG now) {
+  if (!spot_mounted_interval_ms) return true;
+  ULONGLONG last = __atomic_load_n(&spot_mount_at, __ATOMIC_RELAXED);
+  if (now - last < spot_mounted_interval_ms) return false;
+  return __atomic_compare_exchange_n(&spot_mount_at, &last, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 static void spot_mounted(Addr owner, Addr target, const SpotVec *a, const SpotVec *b) {
+  ULONGLONG now = GetTickCount64();
+  if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0) return;
   float range = fmaxf(spot_ranges[SPOT_INF], fmaxf(spot_ranges[SPOT_VEH], spot_ranges[SPOT_AA]));
-  if (__atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) < 0 || !spot_within(*a, *b, range) ||
-      !TryAcquireSRWLockExclusive(&spot_lock)) {
-    return;
-  }
+  if (!spot_within(*a, *b, range)) return;
+  if (!spot_mount_take(now)) { InterlockedIncrement(&spot_throttled); return; }
+  if (!TryAcquireSRWLockExclusive(&spot_lock)) return;
   if (spot_check_engine()) {
-    ULONGLONG now = GetTickCount64();
     spot_frame(now);
     unsigned slot;
     Addr vt = spot_ptr(target);
     bool inf = vt == spot_game + SOLDIER_VT;
     bool eligible = inf ? now >= spot_priority_until[SPOT_INF] && spot_near(*a, *b, SPOT_INF) :
       vt == spot_game + VEHICLE_VT && (now >= spot_priority_until[SPOT_VEH] || now >= spot_priority_until[SPOT_AA]);
-    Addr player = eligible ? spot_mounted_bot(owner, &slot, now) : 0;
+    Addr player = 0;
+    if (eligible && spot_ensure_roster(now)) player = spot_mounted_bot(owner, &slot, now);
     if (player) {
       int kind = inf ? (spot_mounted_enemy_soldier(target) ? SPOT_INF : -1) : spot_vehicle_kind(target, spot_local_team);
       if (kind >= 0) spot_apply(player, slot, target, (unsigned)kind, *a, *b, now);
     }
   }
   ReleaseSRWLockExclusive(&spot_lock);
+  spot_flush(now);
 }
 
 static bool spot_after_ray(const SpotVec *a, const SpotVec *b, Addr owner, Addr target, float tolerance) {
   typedef bool (*Ray)(const SpotVec *, const SpotVec *, Addr, Addr, float);
   bool clear = ((Ray)(spot_mod + MOD_RAY))(a, b, owner, target, tolerance);
-  if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0 &&
-      (spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0) {
-    spot_mounted(owner, target, a, b);
+  LONG64 started = spot_enter();
+  if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0) {
+    ULONGLONG now = GetTickCount64();          /* interval gate before any RPM or lock */
+    if (!spot_mount_due(now)) InterlockedIncrement(&spot_throttled);
+    else if ((spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0) spot_mounted(owner, target, a, b);
+    spot_flush(now);
   }
+  spot_exit(started);
   return clear;
 }
 static unsigned char spot_after_cached_ray(Addr cache, const SpotVec *a, const SpotVec *b,
                                            Addr owner, Addr target, Addr sensor, float tolerance) {
   typedef unsigned char (*Ray)(Addr, const SpotVec *, const SpotVec *, Addr, Addr, Addr, float);
   unsigned char clear = ((Ray)(spot_mod + MOD_CACHED_RAY))(cache, a, b, owner, target, sensor, tolerance);
+  LONG64 started = spot_enter();
   /* A cached hit is valid for combat smoothing but is not sufficient for a new spot. */
-  if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0 &&
-      (spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0 &&
-      spot_ptr(cache + 56) == spot_ptr(spot_mod + MOD_TICK)) {
-    spot_mounted(owner, target, a, b);
+  if (clear && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) >= 0) {
+    ULONGLONG now = GetTickCount64();          /* interval gate before any RPM or lock */
+    if (!spot_mount_due(now)) InterlockedIncrement(&spot_throttled);
+    else if ((spot_int(spot_mod + MOD_SIGHT_DEFERRED) & 255) == 0 &&
+             spot_ptr(cache + 56) == spot_ptr(spot_mod + MOD_TICK)) spot_mounted(owner, target, a, b);
+    spot_flush(now);
   }
+  spot_exit(started);
   return clear;
 }
 
@@ -745,9 +920,10 @@ rollback:
 /* Stage 1 install: check INI flag and BF1BOT's 3 CALL sites only; native EXE checks are deferred until Stage 2. */
 static void spot_install(HMODULE mod) {
   spot_load_config(g_spotpath);
-  plog("spot_config inf=%u veh=%u aa=%u bot_cd=%u target_cd=%u",
+  plog("spot_config inf=%u veh=%u aa=%u bot_cd=%u target_cd=%u max_ps=%u min_ms=%u fail_cd=%u mount_ms=%u",
        (unsigned)spot_ranges[SPOT_INF], (unsigned)spot_ranges[SPOT_VEH],
-       (unsigned)spot_ranges[SPOT_AA], spot_bot_cooldown_ms, spot_target_cooldown_ms);
+       (unsigned)spot_ranges[SPOT_AA], spot_bot_cooldown_ms, spot_target_cooldown_ms,
+       spot_max_per_sec, spot_min_interval_ms, spot_fail_cooldown_ms, spot_mounted_interval_ms);
   if (!spot_enabled) {
     plog("spot_hooks disabled: enable_auto_spot is off");
     return;
@@ -814,77 +990,163 @@ typedef Addr (*CrewRead)(Addr);
 typedef BYTE (*CrewPredicate)(Addr);
 typedef unsigned (*CrewClass)(const char *, const char *);
 
-static bool vehicle_passenger_target(Addr driver, const CrewSnapshot *v, const BYTE *frame, bool *in_range) {
-  unsigned team;
-  memcpy(&team, frame + 0x54, sizeof(team));
-  if (!v->entity || !v->seats || v->count < 2 || v->count > 64 ||
-      (team != 1 && team != 2) || (v->team && v->team != team) ||
-      !v->model[0] || !memchr(v->model, 0, sizeof(v->model))) return false;
-  const SpotVec *bot;
-  memcpy(&bot, frame + 0x78, sizeof(bot));
-  const float dx = bot->x - v->pos.x, dz = bot->z - v->pos.z;
-  const float d2 = dx*dx + dz*dz;
-  if (!(d2 <= 18.0f * 18.0f && fabsf(bot->y - v->pos.y) < 3.0f)) return false;
-  if (spot_ptr(driver + 0x1d38) != v->entity ||
-      !((CrewPredicate)(vehicle_mod + 0xde380))(driver) ||
-      ((unsigned (*)(Addr))(vehicle_mod + 0x40dd0))(driver + 0x1c34) != team ||
-      ((CrewPredicate)(vehicle_mod + 0x730c0))((Addr)v->model) ||
-      ((CrewClass)(vehicle_mod + 0x7d6a0))(v->model, NULL) != 2) return false;
+/* ---- vehicle hot-path caches: one RPM per 8 ms instead of one per hook call ---- */
+static ULONGLONG veh_cache_at;
+static Addr veh_cache_mod, veh_cache_world;
+static uint64_t veh_cache_tick;
 
-  bool vacant = false;
-  for (unsigned i = 1; i < v->count && i <= 2; ++i) {
-    Addr seat = 0, occupant = 0;
-    if (read_exact((const void *)(v->seats + sizeof(Addr)*i), &seat, sizeof(seat)) && seat &&
-        read_exact((const void *)(seat + 0xa8), &occupant, sizeof(occupant)) && !occupant) {
-      vacant = true;
-      break;
-    }
-  }
-  if (!vacant) return false;
-
-  Addr world = spot_ptr(vehicle_mod + 0xbadbe8);
-  uint64_t tick = spot_ptr(vehicle_mod + MOD_TICK);
-  *in_range = d2 < 25.0f;
-  return world && vehicle_slow(world, v->entity, driver, tick, v->pos);
+static void veh_cache_refresh(Addr mod) {
+  if (!mod) return;
+  ULONGLONG now = GetTickCount64();
+  if (veh_cache_at && veh_cache_mod == mod && now - veh_cache_at < 8) return;
+  Addr world = spot_ptr(mod + 0xbadbe8);
+  uint64_t tick = (uint64_t)spot_ptr(mod + MOD_TICK);
+  if (world) { veh_cache_mod = mod; veh_cache_world = world; veh_cache_at = now; }
+  if (tick) { veh_cache_mod = mod; veh_cache_tick = tick; veh_cache_at = now; }
+}
+static Addr world_now(Addr mod) {
+  if (!mod) return 0;
+  veh_cache_refresh(mod);
+  return veh_cache_mod == mod ? veh_cache_world : spot_ptr(mod + 0xbadbe8);
+}
+static uint64_t tick_now(Addr mod) {
+  veh_cache_refresh(mod);
+  return veh_cache_tick;
 }
 
-static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame);
+/* Per (vehicle, driver, bot, tick) memo. 0x6CBD1 and 0x6CF55 evaluate the same slot in
+   one AI tick, so the second pass reuses the first one instead of re-running it. */
+typedef struct {
+  Addr entity, driver, mod;
+  unsigned bot;
+  uint64_t tick;
+  unsigned char model_valid, model_ok;
+  unsigned char ent_valid, ent_ok;
+  unsigned char target_valid, target_ok, in_range;
+} CrewMemo;
+#define CREW_MEMO 64
+static CrewMemo crew_memo[CREW_MEMO];
+
+static CrewMemo *crew_memo_get(const CrewSnapshot *v, Addr driver, const BYTE *frame) {
+  unsigned bot = 0;
+  memcpy(&bot, frame + 0x74, sizeof(bot));
+  uint64_t tick = tick_now(vehicle_mod);
+  CrewMemo *m = crew_memo + (((v->entity >> 4) ^ (v->entity >> 11) ^ (driver >> 4) ^ bot) & (CREW_MEMO - 1));
+  if (!tick || m->entity != v->entity || m->driver != driver || m->bot != bot || m->tick != tick) {
+    memset(m, 0, sizeof(*m));
+    m->entity = v->entity;
+    m->driver = driver;
+    m->bot = bot;
+    m->tick = tick;
+  }
+  return m;
+}
+static bool crew_model_ok(Addr mod, const CrewSnapshot *v, CrewMemo *m) {
+  if (!mod) return false;
+  if (m && m->mod == mod && m->model_valid) return m->model_ok != 0;
+  bool ok = !((CrewPredicate)(mod + 0x730c0))((Addr)v->model) &&
+            ((CrewClass)(mod + 0x7d6a0))(v->model, NULL) == 2;
+  if (m && (!m->mod || m->mod == mod)) { m->mod = mod; m->model_valid = 1; m->model_ok = ok; }
+  return ok;
+}
+static bool driver_entity_ok(Addr driver, const CrewSnapshot *v, CrewMemo *m) {
+  if (!driver) return false;
+  if (m && m->ent_valid) return m->ent_ok != 0;
+  bool ok = spot_ptr(driver + 0x1d38) == v->entity;
+  if (m) { m->ent_valid = 1; m->ent_ok = ok; }
+  return ok;
+}
+
+static bool vehicle_passenger_target(Addr driver, const CrewSnapshot *v, const BYTE *frame,
+                                     bool *in_range, CrewMemo *m) {
+  *in_range = false;
+  if (m && m->target_valid) { *in_range = m->in_range != 0; return m->target_ok != 0; }
+  bool ok = false;
+  do {
+    unsigned team;
+    memcpy(&team, frame + 0x54, sizeof(team));
+    if (!v->entity || !v->seats || v->count < 2 || v->count > 64 ||
+        (team != 1 && team != 2) || (v->team && v->team != team) ||
+        !v->model[0] || !memchr(v->model, 0, sizeof(v->model))) break;
+    const SpotVec *bot;
+    memcpy(&bot, frame + 0x78, sizeof(bot));
+    const float dx = bot->x - v->pos.x, dz = bot->z - v->pos.z;
+    const float d2 = dx*dx + dz*dz;
+    if (!(d2 <= 18.0f * 18.0f && fabsf(bot->y - v->pos.y) < 3.0f)) break;
+    if (!driver_entity_ok(driver, v, m) ||
+        !((CrewPredicate)(vehicle_mod + 0xde380))(driver) ||
+        ((unsigned (*)(Addr))(vehicle_mod + 0x40dd0))(driver + 0x1c34) != team ||
+        !crew_model_ok(vehicle_mod, v, m)) break;
+
+    bool vacant = false;
+    for (unsigned i = 1; i < v->count && i <= 2; ++i) {
+      Addr seat = 0, occupant = 0;
+      if (read_exact((const void *)(v->seats + sizeof(Addr)*i), &seat, sizeof(seat)) && seat &&
+          read_exact((const void *)(seat + 0xa8), &occupant, sizeof(occupant)) && !occupant) {
+        vacant = true;
+        break;
+      }
+    }
+    if (!vacant) break;
+
+    Addr world = world_now(vehicle_mod);
+    uint64_t tick = tick_now(vehicle_mod);
+    *in_range = d2 < 25.0f;
+    ok = world && vehicle_slow(world, v->entity, driver, tick, v->pos);
+  } while (0);
+  if (m) { m->target_valid = 1; m->target_ok = ok; m->in_range = *in_range; }
+  return ok;
+}
+
+static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame, CrewMemo *m);
 
 static Addr vehicle_candidate(Addr slot, const CrewSnapshot *v, const BYTE *frame) {
+  LONG64 started = spot_enter();
   Addr driver = ((CrewRead)(vehicle_mod + 0x413e0))(slot);
-  observe_driver(driver,v,frame);
-  if (!passenger_approach) return driver;
-  bool in_range;
-  if (driver && vehicle_passenger_target(driver, v, frame, &in_range) && !in_range) return 0;
+  CrewMemo *m = driver ? crew_memo_get(v, driver, frame) : NULL;
+  observe_driver(driver, v, frame, m);
+  if (passenger_approach && driver) {
+    bool in_range;
+    if (vehicle_passenger_target(driver, v, frame, &in_range, m) && !in_range) driver = 0;
+  }
+  perf_exit(started, &veh_calls, &veh_qpc_sum);
+  spot_flush(GetTickCount64());
   return driver;
 }
 
 /* 0 = continue native checks and route; 1 = native cancellation; 2 = hand off to the next stock scan. */
 static int vehicle_follow(Addr slot, const CrewSnapshot *v, const BYTE *frame, BYTE *record) {
-  Addr driver = ((CrewRead)(vehicle_mod + 0x413e0))(slot);
-  if (!driver) return 0;
-  if (!passenger_approach) return 1;
-  bool in_range;
-  if (!vehicle_passenger_target(driver, v, frame, &in_range)) return 1;
-  if (!in_range) return 0;
+  LONG64 started = spot_enter();
+  int result = 0;
+  do {
+    Addr driver = ((CrewRead)(vehicle_mod + 0x413e0))(slot);
+    if (!driver) { result = 0; break; }
+    if (!passenger_approach) { result = 1; break; }
+    CrewMemo *m = crew_memo_get(v, driver, frame);
+    bool in_range;
+    if (!vehicle_passenger_target(driver, v, frame, &in_range, m)) { result = 1; break; }
+    if (!in_range) { result = 0; break; }
 
-  uint64_t start, tick = spot_ptr(vehicle_mod + MOD_TICK);
-  memcpy(&start, record + 0x40, sizeof(start));
-  if (tick - start > 1800) return 1;
+    uint64_t start, tick = tick_now(vehicle_mod);
+    memcpy(&start, record + 0x40, sizeof(start));
+    if (tick - start > 1800) { result = 1; break; }
 
-  unsigned bot;
-  const SpotVec *pos;
-  Addr input;
-  memcpy(&bot, frame + 0x74, sizeof(bot));
-  memcpy(&pos, frame + 0x78, sizeof(pos));
-  memcpy(&input, (const BYTE *)v - 0x10, sizeof(input));
-  if (((BYTE (*)(unsigned, const SpotVec *, Addr))(vehicle_mod + 0xc8700))(bot, pos, input))
-    return 1;
+    unsigned bot;
+    const SpotVec *pos;
+    Addr input;
+    memcpy(&bot, frame + 0x74, sizeof(bot));
+    memcpy(&pos, frame + 0x78, sizeof(pos));
+    memcpy(&input, (const BYTE *)v - 0x10, sizeof(input));
+    if (((BYTE (*)(unsigned, const SpotVec *, Addr))(vehicle_mod + 0xc8700))(bot, pos, input)) { result = 1; break; }
 
-  ((void (*)(unsigned, const char *))(vehicle_mod + 0x76b40))(bot, "passenger_handoff");
-  /* Only arrival skips the native 180-tick cancellation backoff; next scan still owns entry. */
-  memcpy(record + 0x28, &tick, sizeof(tick));
-  return 2;
+    ((void (*)(unsigned, const char *))(vehicle_mod + 0x76b40))(bot, "passenger_handoff");
+    /* Only arrival skips the native 180-tick cancellation backoff; next scan still owns entry. */
+    memcpy(record + 0x28, &tick, sizeof(tick));
+    result = 2;
+  } while (0);
+  perf_exit(started, &veh_calls, &veh_qpc_sum);
+  spot_flush(GetTickCount64());
+  return result;
 }
 
 static struct {
@@ -980,20 +1242,42 @@ static void vehicle_watchdog(void) {
        ok == VEHICLE_NHOOK ? "" : " REVERTED detected; live code left untouched");
 }
 
-enum { R2_TAKEOVER, R2_PROMOTE, R2_UNSTUCK, R2_SPAWN, R2_REPUSH, R2_NSTATS };
+enum { R2_TAKEOVER, R2_PROMOTE, R2_UNSTUCK, R2_SPAWN, R2_REPUSH,
+       R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_NSTATS };
 static bool repair_unstuck, repair_ops;
 static unsigned repair_delay_ms;
+/* Unstuck tuning (bf1bot_tweaks.ini [vehicles]); defaults match the shipped INI. */
+static unsigned unstuck_trigger_ms = 1200, unstuck_reverse_ms = 2800, unstuck_forward_ms = 800;
+static unsigned unstuck_max_attempts = 4;
+static float unstuck_speed_max = 0.85f, unstuck_min_move_m = 1.5f;
 static Addr repair_mod;
 static volatile LONG repair_counts[R2_NSTATS];
 static void repair_metric(unsigned field) {
   InterlockedIncrement(repair_counts + field);
 }
 
+typedef struct {
+  const char *reason;
+  ULONGLONG ms;
+  float dist2, spd0, spd1;
+  LONG ready;
+} RecoverySample;
+static RecoverySample recovery_samples[6];
+static LONG sample_count;
+
 static void repair_summary(void) {
+  static unsigned printed;
+  while (printed<6 && __atomic_load_n(&recovery_samples[printed].ready,__ATOMIC_ACQUIRE)) {
+    RecoverySample *d=&recovery_samples[printed++];
+    plog("veh_unstuck_dbg reason=%s ms=%llu dist=%.3f spd0=%.3f spd1=%.3f",
+         d->reason,d->ms,sqrtf(d->dist2),d->spd0,d->spd1);
+  }
   LONG count[R2_NSTATS];
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
-  plog("v35_stats takeover=%ld seat_promote=%ld veh_unstuck=%ld ops_spawn_override=%ld ops_repush=%ld",
-       count[0],count[1],count[2],count[3],count[4]);
+  plog("v35_stats takeover=%ld seat_promote=%ld veh_unstuck=%ld unstuck_ok=%ld wait_crew=%ld "
+       "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld",
+       count[R2_TAKEOVER],count[R2_PROMOTE],count[R2_UNSTUCK],count[R2_UNSTUCK_OK],
+       count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT]);
 }
 
 static float distance_xz2(SpotVec a, SpotVec b) {
@@ -1001,11 +1285,12 @@ static float distance_xz2(SpotVec a, SpotVec b) {
   return x*x+z*z;
 }
 
-typedef struct { Addr world, vehicle, seats; ULONGLONG seen, human_at, vacant_at, retry_at; } SeatGrace;
+typedef struct { Addr world, vehicle, seats; ULONGLONG seen, human_at, vacant_at, retry_at;
+                 unsigned char waiting; } SeatGrace;
 static SeatGrace seat_grace[64];
 
 static SeatGrace *seat_state(const CrewSnapshot *v, ULONGLONG now) {
-  Addr world = spot_ptr(repair_mod + 0xbadbe8);
+  Addr world = world_now(repair_mod);
   SeatGrace *s = seat_grace + (((v->entity >> 4) ^ (v->entity >> 13)) & 63);
   if (!world || s->world != world || s->vehicle != v->entity || s->seats != v->seats ||
       now - s->seen > 12000)
@@ -1014,11 +1299,10 @@ static SeatGrace *seat_state(const CrewSnapshot *v, ULONGLONG now) {
   return s;
 }
 
-static bool crew_ground(const CrewSnapshot *v, unsigned team) {
+static bool crew_ground_m(const CrewSnapshot *v, unsigned team, Addr mod, CrewMemo *m) {
   return v->entity && v->seats && v->count && v->count<=64 && (team==1 || team==2) &&
     (!v->team || v->team==team) && v->model[0] && memchr(v->model,0,sizeof(v->model)) &&
-    ((CrewClass)(repair_mod+0x7d6a0))(v->model,NULL)==2 &&
-    !((CrewPredicate)(repair_mod+0x730c0))((Addr)v->model);
+    crew_model_ok(mod, v, m);
 }
 
 /* A missing seat object is not a free seat. */
@@ -1027,19 +1311,27 @@ static Addr seat_occupant(const CrewSnapshot *v, unsigned seat) {
   return at && spot_read(at+0xa8,&player,sizeof(player)) ? player : UINTPTR_MAX;
 }
 
+static volatile LONG seat_ready_cached;   /* 1 = verified once; never re-probed */
+static ULONGLONG seat_ready_at;           /* retry throttle while not ready yet */
 static bool seat_engine_ready(void) {
+  if (__atomic_load_n(&seat_ready_cached, __ATOMIC_ACQUIRE) == 1) return true;
+  ULONGLONG now = GetTickCount64();
+  if (seat_ready_at && now - seat_ready_at < 500) return false;
+  seat_ready_at = now;
   static const BYTE expected[] = {0x48,0x8b,0xc4,0x41,0x56,0x48,0x83,0xec,0x70,
                                   0x48,0xc7,0x40,0xa8,0xfe,0xff,0xff,0xff};
   Addr f = spot_game + 0xd461d0;
-  return spot_game && spot_ptr(repair_mod+0xeca360)==spot_game &&
+  bool ok = spot_game && spot_ptr(repair_mod+0xeca360)==spot_game &&
          spot_executable(f) && spot_bytes(f,expected,sizeof(expected));
+  if (ok) __atomic_store_n(&seat_ready_cached, 1, __ATOMIC_RELEASE);
+  return ok;
 }
 
-static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame) {
+static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame, CrewMemo *m) {
   if (!repair_takeover || !driver || !repair_mod) return;
   unsigned team;
   memcpy(&team,frame+0x54,sizeof(team));
-  if (!crew_ground(v,team) || spot_ptr(driver+0x1d38)!=v->entity ||
+  if (!crew_ground_m(v,team,repair_mod,m) || !driver_entity_ok(driver,v,m) ||
       !((CrewPredicate)(repair_mod+0xde380))(driver)) return;
   ULONGLONG now=GetTickCount64();
   SeatGrace *s=seat_state(v,now);
@@ -1048,21 +1340,26 @@ static void observe_driver(Addr driver, const CrewSnapshot *v, const BYTE *frame
 }
 
 /* Let embarked crew have first refusal; stock scans still own route and native entry. */
-static BYTE repair_wait_crew(const CrewSnapshot *v, unsigned team) {
-  if (!crew_ground(v,team) || seat_occupant(v,0)!=0) return 0;
+static BYTE repair_wait_crew_calc(const CrewSnapshot *v, unsigned team) {
+  if (!crew_ground_m(v,team,repair_mod,NULL) || seat_occupant(v,0)!=0) return 0;
   ULONGLONG now=GetTickCount64();
   SeatGrace *s=seat_state(v,now);
   if (!s->vacant_at) s->vacant_at=now;
   if (s->human_at && s->vacant_at-s->human_at<12000 &&
-      now-s->vacant_at<repair_delay_ms) return 1;
+      now-s->vacant_at<repair_delay_ms) {
+    if (!s->waiting) { s->waiting=1; repair_metric(R2_WAIT_CREW); }
+    return 1;
+  }
+  s->waiting=0;
   if (now-s->vacant_at >= repair_delay_ms+1200 || !seat_engine_ready()) return 0;
   const unsigned roster = spot_int(repair_mod+0xbadc18);
   if (roster>255) return 0;
+  Addr players[255];            /* one bulk read replaces up to 255 per-seat RPMs */
+  if (!roster || !spot_read(repair_mod+0xbb1c00, players, roster*sizeof(*players))) return 0;
   for (unsigned i=1; i<v->count; ++i) {
     Addr p=seat_occupant(v,i);
     if (!p || p==UINTPTR_MAX) continue;
-    for (unsigned j=0; j<roster; ++j)
-      if (spot_ptr(repair_mod+0xbb1c00+8*j)==p) return 1;
+    for (unsigned j=0; j<roster; ++j) if (players[j]==p) return 1;
   }
   return 0;
 }
@@ -1072,7 +1369,7 @@ typedef BYTE (*NativeSeatEnter)(Addr,Addr,unsigned);
 static BYTE promote_to_driver(const CrewSnapshot *v, Addr player, ULONGLONG now,
                               NativeSeatEnter enter) {
   unsigned seat=spot_int(player+0x1d30), team=spot_int(player+0x1c34);
-  if (!seat || seat>=v->count || !crew_ground(v,team) ||
+  if (!seat || seat>=v->count || !crew_ground_m(v,team,repair_mod,NULL) ||
       seat_occupant(v,seat)!=player || spot_ptr(player+0x1d38)!=v->entity) return 0;
   SeatGrace *s=seat_state(v,now);
   if (seat_occupant(v,0)!=0) { s->vacant_at=0; return 0; }
@@ -1086,23 +1383,25 @@ static BYTE promote_to_driver(const CrewSnapshot *v, Addr player, ULONGLONG now,
   return 1;
 }
 
-static BYTE repair_promote(unsigned bot, const CrewSnapshot *v, Addr player) {
+static BYTE repair_promote_calc(unsigned bot, const CrewSnapshot *v, Addr player) {
   ((void (*)(unsigned,const CrewSnapshot *))(repair_mod+0xeb1f0))(bot,v);
   if (!spot_int(player+0x1d30)) return 0;
   NativeSeatEnter enter=seat_engine_ready() ? (NativeSeatEnter)(spot_game+0xd461d0) : NULL;
   return promote_to_driver(v,player,GetTickCount64(),enter);
 }
 
-static void repair_takeover_count(unsigned confirmed, unsigned vehicle_class) {
+static void repair_takeover_count_calc(unsigned confirmed, unsigned vehicle_class) {
   if (confirmed && vehicle_class==2) repair_metric(R2_TAKEOVER);
 }
 
 typedef struct {
   Addr world,key;
-  SpotVec sample, obstruction;
-  ULONGLONG sample_at, until, last;
+  SpotVec obstruction, move_from;
+  ULONGLONG until, last, move_at, tick_at;
   unsigned attempt;
-  float turn;
+  unsigned long long stall_ms;
+  unsigned char phase;      /* 0 idle, 1 reversing, 2 straightening pull */
+  float turn, spd0, spd1, dist2;
 } VehicleRecovery;
 static VehicleRecovery vehicle_recovery[256];
 
@@ -1113,28 +1412,61 @@ static uint64_t drive_pair(float throttle, float steer) {
   return data;
 }
 
-static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer) {
+static void recovery_end(VehicleRecovery *s, ULONGLONG now, bool interrupted) {
+  bool ok=s->dist2>=9.0f;
+  repair_metric(ok ? R2_UNSTUCK_OK : interrupted ? R2_ABORT : R2_SHORT);
+  if (__atomic_load_n(&sample_count,__ATOMIC_RELAXED)<6) {
+    LONG i=__atomic_fetch_add(&sample_count,1,__ATOMIC_RELAXED);
+    if (i<6) {
+      RecoverySample *d=&recovery_samples[i];
+      d->reason=ok ? (interrupted ? "early_ok" : "ok") : interrupted ? "abort" : "short";
+      d->ms=now-s->last; d->dist2=s->dist2; d->spd0=s->spd0; d->spd1=s->spd1;
+      __atomic_store_n(&d->ready,1,__ATOMIC_RELEASE);
+    }
+  }
+  s->until=0; s->phase=0;
+}
+
+static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float steer) {
   if (bot>=256) return drive_pair(throttle,steer);
-  Addr world=spot_ptr(repair_mod+0xbadbe8), vehicle=spot_ptr((Addr)r);
-  if (!world || !vehicle) return drive_pair(throttle,steer);
+  Addr world=world_now(repair_mod), vehicle=spot_ptr((Addr)r);
   ULONGLONG now=GetTickCount64();
   VehicleRecovery *s=vehicle_recovery+bot;
-  if (s->world!=world || s->key!=vehicle)
+  if (s->world!=world || s->key!=vehicle) {
+    if (s->phase) recovery_end(s,now,true);
     *s=(VehicleRecovery){.world=world,.key=vehicle};
+  }
+  if (!world || !vehicle) return drive_pair(throttle,steer);
   SpotVec pos;
   float speed;
   memcpy(&pos,r+0x30,sizeof(pos));
   memcpy(&speed,r+0xc3c,sizeof(speed));
   int routes;
   memcpy(&routes,r+0xc54,sizeof(routes));
+  if (s->phase && isfinite(pos.x) && isfinite(pos.z)) {
+    s->dist2=distance_xz2(pos,s->obstruction);
+    s->spd1=speed;
+  }
   /* Native combat, arrival, crew delivery and no route are not wall stalls. */
   if (r[0xea2] || r[0xc97] || r[0xdc4] || routes<=0) {
-    s->sample_at=s->until=0;
+    if (s->phase) recovery_end(s,now,true);
+    s->attempt=0; s->stall_ms=0;
+    s->move_from=pos; s->move_at=now; s->tick_at=now;
     return drive_pair(throttle,steer);
   }
+  if (!isfinite(pos.x) || !isfinite(pos.z)) return drive_pair(throttle,steer);
+
+  /* Recovery cycle: reverse on full lock, then a short straightening pull. */
   if (s->until) {
-    if (now<s->until) return drive_pair(-0.9f,s->turn);
-    s->until=s->sample_at=0;
+    if (now<s->until)
+      return drive_pair(s->phase==1 ? -0.95f : 0.55f, s->phase==1 ? s->turn : 0.0f);
+    if (s->phase==1) {
+      s->phase=2;
+      s->until=now+unstuck_forward_ms;
+      return drive_pair(0.55f,0.0f);
+    }
+    recovery_end(s,now,false); s->stall_ms=0;
+    s->move_from=pos; s->move_at=now; s->tick_at=now;
     uint64_t retry=spot_ptr(repair_mod+MOD_TICK)+1, zero=0;
     ((void (*)(unsigned))(repair_mod+0x110a80))(bot);
     memcpy(r+0xc54,&zero,8);
@@ -1142,24 +1474,45 @@ static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer)
     r[0xd88]=0;
     return drive_pair(0,0);
   }
-  if (!(throttle>=0.1f && speed<0.5f && isfinite(pos.x) && isfinite(pos.z))) {
-    s->sample_at=0;
+
+  ULONGLONG dt = s->tick_at ? now-s->tick_at : 16;
+  if (dt > 250) dt = 250;
+  s->tick_at = now;
+  bool parked = fabsf(throttle)<=0.01f && fabsf(steer)<=0.01f;
+  bool intent = fabsf(throttle)>=0.1f;
+  bool slow = !(speed >= unstuck_speed_max);
+  if (parked) {
+    /* Gunner, reload or waiting with no drive request is never a stall. */
+    s->stall_ms=0;
+    s->move_from=pos;
+    s->move_at=now;
     return drive_pair(throttle,steer);
   }
-  if (!s->sample_at || now-s->sample_at>2500 || distance_xz2(pos,s->sample)>0.64f) {
-    s->sample_at=now;
-    s->sample=pos;
-  }
-  if (now-s->sample_at<2000) return drive_pair(throttle,steer);
+  /* Leaky bucket: accumulate while trying but not making speed, decay on brief jitter. */
+  if (intent && slow) s->stall_ms += dt;
+  else if (s->stall_ms) s->stall_ms = s->stall_ms>dt/2 ? s->stall_ms-dt/2 : 0;
+  if (!s->move_at) { s->move_from=pos; s->move_at=now; }
+  float moved2 = distance_xz2(pos,s->move_from);
+  bool real_move = moved2 >= unstuck_min_move_m*unstuck_min_move_m;
+  if (real_move) { s->move_from=pos; s->move_at=now; s->stall_ms=0; }
+  /* Short-window net displacement catches wall scraping and wheel spin at 0.7 m/s. */
+  bool window_stuck = !real_move && (now-s->move_at >= unstuck_trigger_ms);
+  if (!window_stuck && s->stall_ms < unstuck_trigger_ms) return drive_pair(throttle,steer);
+
   if (now-s->last>15000 || distance_xz2(pos,s->obstruction)>16.0f) s->attempt=0;
-  if (s->attempt>=2) return drive_pair(throttle,steer);
-  s->turn=s->attempt ? -s->turn : (steer>=0 ? -0.85f : 0.85f);
+  if (s->attempt>=unstuck_max_attempts) return drive_pair(throttle,steer);
+  /* Flip the steering sign on every retry at the same spot. */
+  s->turn = s->attempt ? -s->turn : (steer>=0 ? -1.0f : 1.0f);
   s->obstruction=pos;
+  s->spd0=s->spd1=speed; s->dist2=0;
   s->last=now;
-  s->until=now+1800;
+  s->phase=1;
+  s->until=now+unstuck_reverse_ms;
   ++s->attempt;
+  s->stall_ms=0;
+  s->move_from=pos; s->move_at=now; s->tick_at=now;
   repair_metric(R2_UNSTUCK);
-  return drive_pair(-0.9f,s->turn);
+  return drive_pair(-0.95f,s->turn);
 }
 
 typedef struct {
@@ -1179,7 +1532,7 @@ static float ops_point_score(const OpsPoint *p) {
          fminf(3.0f*(float)p->pending,30.0f);
 }
 
-static int repair_spawn(const OpsPoint *points, const Addr *entities, unsigned n, int selected) {
+static int repair_spawn_calc(const OpsPoint *points, const Addr *entities, unsigned n, int selected) {
   if (selected<0 || (unsigned)selected>=n || n>128 || points[selected].team!=1 ||
       !repair_breakthrough()) return selected;
   const OpsPoint *base=points+selected;
@@ -1197,7 +1550,7 @@ static int repair_spawn(const OpsPoint *points, const Addr *entities, unsigned n
   return best;
 }
 
-static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos, unsigned kind) {
+static void repair_repush_calc(unsigned bot, unsigned native_try, const SpotVec *pos, unsigned kind) {
   static struct { Addr world, soldier; SpotVec pos; ULONGLONG hit, retry; } stuck[256];
   if (bot<256 && kind==2 && native_try && repair_breakthrough()) {
     Addr world=spot_ptr(repair_mod+0xbadbe8);
@@ -1220,6 +1573,48 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
     }
   }
   ((void (*)(unsigned,unsigned))(repair_mod+0x110c20))(bot,native_try);
+}
+
+/* v3.5 relay wrappers: one QPC pair each so the 30 s perf_stats stays one line. */
+static BYTE repair_wait_crew(const CrewSnapshot *v, unsigned team) {
+  LONG64 t = spot_enter();
+  BYTE out = repair_wait_crew_calc(v, team);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+  return out;
+}
+static BYTE repair_promote(unsigned bot, const CrewSnapshot *v, Addr player) {
+  LONG64 t = spot_enter();
+  BYTE out = repair_promote_calc(bot, v, player);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+  return out;
+}
+static void repair_takeover_count(unsigned confirmed, unsigned vehicle_class) {
+  LONG64 t = spot_enter();
+  repair_takeover_count_calc(confirmed, vehicle_class);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+}
+static uint64_t repair_drive(BYTE *r, unsigned bot, float throttle, float steer) {
+  LONG64 t = spot_enter();
+  uint64_t out = repair_drive_calc(r, bot, throttle, steer);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+  return out;
+}
+static int repair_spawn(const OpsPoint *points, const Addr *entities, unsigned n, int selected) {
+  LONG64 t = spot_enter();
+  int out = repair_spawn_calc(points, entities, n, selected);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
+  return out;
+}
+static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos, unsigned kind) {
+  LONG64 t = spot_enter();
+  repair_repush_calc(bot, native_try, pos, kind);
+  perf_exit(t, &v35_calls, &v35_qpc_sum);
+  spot_flush(GetTickCount64());
 }
 
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
@@ -1345,6 +1740,284 @@ static DWORD WINAPI watchdog(LPVOID param) {
   return 0;
 }
 
+/* ================= process CPU topology (KERNEL32 only) ================= */
+#define TOPO_MAX_L3 8
+#define TOPO_MAX_CORES 128
+
+typedef struct {
+  ULONGLONG sys_mask, proc_mask;
+  bool force;
+  unsigned group_count;
+  unsigned l3_count;
+  struct { unsigned size_kb; ULONGLONG mask; } l3[TOPO_MAX_L3];
+  unsigned core_count;
+  struct { unsigned eff; ULONGLONG mask; } cores[TOPO_MAX_CORES];
+} TopoInput;
+
+typedef struct {
+  int applied;
+  const char *mode;
+  const char *reason;
+  ULONGLONG mask;
+  unsigned phys, lps;
+  unsigned l3_top_mb, l3_second_mb, eff_tiers;
+} TopoDecision;
+
+static unsigned topo_popcount(ULONGLONG v) {
+  unsigned n = 0;
+  while (v) { v &= v - 1; ++n; }
+  return n;
+}
+
+/* Pure decision function (no Win32 calls) so the offline unit test can drive it. */
+static TopoDecision topo_decide(const TopoInput *in) {
+  TopoDecision d;
+  memset(&d, 0, sizeof(d));
+  d.mode = "off";
+  d.reason = "";
+  if (in->group_count > 1) { d.reason = "multigroup"; return d; }
+  if (!in->sys_mask) { d.reason = "no_mask"; return d; }
+  if (!in->force && in->proc_mask != in->sys_mask) { d.reason = "already_restricted"; return d; }
+
+  unsigned best = 0, second = 0;
+  int best_i = -1;
+  for (unsigned i = 0; i < in->l3_count && i < TOPO_MAX_L3; ++i) {
+    unsigned kb = in->l3[i].size_kb;
+    if (kb > best) { second = best; best = kb; best_i = (int)i; }
+    else if (kb > second) second = kb;
+  }
+  d.l3_top_mb = best / 1024;
+  d.l3_second_mb = second / 1024;
+  bool l3_ok = in->l3_count >= 2 && best_i >= 0 && second > 0 &&
+               (ULONGLONG)best * 2 >= (ULONGLONG)second * 3;
+
+  unsigned max_eff = 0, min_eff = ~0u;
+  for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i) {
+    if (in->cores[i].eff > max_eff) max_eff = in->cores[i].eff;
+    if (in->cores[i].eff < min_eff) min_eff = in->cores[i].eff;
+  }
+  bool eff_ok = in->core_count > 0 && max_eff > min_eff;
+  ULONGLONG eff_mask = 0;
+  unsigned tiers = 0;
+  for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i)
+    if (eff_ok && in->cores[i].eff == max_eff) eff_mask |= in->cores[i].mask;
+  for (unsigned e = 0; e <= max_eff && e < 8; ++e) {
+    bool seen = false;
+    for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i)
+      if (in->cores[i].eff == e) seen = true;
+    if (seen) ++tiers;
+  }
+  d.eff_tiers = tiers;
+
+  if (l3_ok && eff_ok) { d.mask = in->l3[best_i].mask & eff_mask; d.mode = "l3+eff"; }
+  else if (l3_ok) { d.mask = in->l3[best_i].mask; d.mode = "l3"; }
+  else if (eff_ok) { d.mask = eff_mask; d.mode = "eff"; }
+  else { d.reason = in->l3_count >= 2 ? "symmetric_l3" : "uniform"; return d; }
+
+  d.mask &= in->proc_mask & in->sys_mask;
+  if (!d.mask) { d.reason = "empty_mask"; return d; }
+  if (d.mask == in->proc_mask) { d.reason = "no_change"; return d; }
+
+  unsigned phys = 0;
+  for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i) {
+    ULONGLONG m = in->cores[i].mask;
+    if (m && (m & ~d.mask) == 0) ++phys;
+  }
+  d.phys = phys;
+  d.lps = topo_popcount(d.mask);
+  /* Never starve the renderer: need >= 4 physical cores and >= 6 logical CPUs. */
+  if (phys < 4 || d.lps < 6) { d.reason = "too_few_cores"; d.mask = 0; return d; }
+  d.applied = 1;
+  return d;
+}
+
+static bool topo_collect(TopoInput *in) {
+  memset(in, 0, sizeof(*in));
+  in->group_count = GetActiveProcessorGroupCount();
+  DWORD_PTR proc = 0, sys = 0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return false;
+  in->proc_mask = (ULONGLONG)proc;
+  in->sys_mask = (ULONGLONG)sys;
+
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+  if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && len) {
+    BYTE *buf = (BYTE *)malloc(len);
+    if (buf) {
+      if (GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        for (DWORD off = 0; off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len; ) {
+          SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+          if (!e->Size) break;
+          if (e->Relationship == RelationCache && e->Cache.Level == 3 &&
+              e->Cache.Type == CacheUnified && e->Cache.CacheSize) {
+            ULONGLONG m = (ULONGLONG)e->Cache.GroupMask.Mask;
+            unsigned kb = e->Cache.CacheSize / 1024;
+            unsigned j = 0;
+            while (j < in->l3_count && in->l3[j].mask != m) ++j;
+            if (j == in->l3_count && in->l3_count < TOPO_MAX_L3) { in->l3[j].mask = m; ++in->l3_count; }
+            if (j < in->l3_count && kb > in->l3[j].size_kb) in->l3[j].size_kb = kb;
+          }
+          off += e->Size;
+        }
+      }
+      free(buf);
+    }
+  }
+
+  len = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+  if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && len) {
+    BYTE *buf = (BYTE *)malloc(len);
+    if (buf) {
+      if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        for (DWORD off = 0; off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len; ) {
+          SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+          if (!e->Size) break;
+          if (e->Relationship == RelationProcessorCore && in->core_count < TOPO_MAX_CORES) {
+            in->cores[in->core_count].eff = e->Processor.EfficiencyClass;
+            in->cores[in->core_count].mask = (ULONGLONG)e->Processor.GroupMask[0].Mask;
+            ++in->core_count;
+          }
+          off += e->Size;
+        }
+      }
+      free(buf);
+    }
+  }
+  return true;
+}
+
+typedef struct { ULONG Version; ULONG ControlMask; ULONG StateMask; } TopoThrottleState;
+
+static void topo_disable_throttling(void) {
+  HMODULE k = GetModuleHandleW(L"kernel32.dll");
+  typedef BOOL (WINAPI *PFN_SetProcessInformation)(HANDLE, int, PVOID, DWORD);
+  PFN_SetProcessInformation fn = k ? (PFN_SetProcessInformation)GetProcAddress(k, "SetProcessInformation") : NULL;
+  if (!fn) { plog("perf_throttle disabled=0 reason=unsupported"); return; }
+  TopoThrottleState st;
+  st.Version = 1;                 /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */
+  st.ControlMask = 0x1;           /* PROCESS_POWER_THROTTLING_EXECUTION_SPEED */
+  st.StateMask = 0x0;             /* clear it: no execution-speed throttling */
+  if (fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st)))
+    plog("perf_throttle disabled=1");
+  else
+    plog("perf_throttle disabled=0 win32=%lu", GetLastError());
+}
+
+enum { TOPO_OFF, TOPO_AUTO, TOPO_FORCE };
+static int topology_mode(const WCHAR *pref) {
+  if (!_wcsicmp(pref,L"force")) return TOPO_FORCE;
+  if (!_wcsicmp(pref,L"off") || wcschr(L"0fFnN",pref[0])) return TOPO_OFF;
+  return TOPO_AUTO;
+}
+
+static void apply_topology(void) {
+  static LONG once;
+  if (InterlockedCompareExchange(&once, 1, 0)) return;
+
+  WCHAR pref[32];
+  GetPrivateProfileStringW(L"performance", L"prefer_vcache_or_pcores", L"auto", pref, 32, g_tweakpath);
+  int mode = topology_mode(pref);
+  UINT boost = (UINT)GetPrivateProfileIntW(L"performance", L"boost_priority", 0, g_tweakpath);
+  UINT throttle = (UINT)GetPrivateProfileIntW(L"performance", L"disable_power_throttling", 1, g_tweakpath);
+
+  if (throttle) topo_disable_throttling();
+  if (boost) {
+    DWORD cls = boost >= 2 ? HIGH_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS;
+    plog("perf_priority class=%lu ok=%d", (unsigned long)cls,
+         SetPriorityClass(GetCurrentProcess(), cls) ? 1 : 0);
+  }
+
+  TopoInput in={0};
+  TopoDecision d;
+  if (mode==TOPO_OFF) {
+    memset(&d, 0, sizeof(d));
+    d.mode = "off";
+    d.reason = "ini";
+  } else if (!topo_collect(&in)) {
+    memset(&d, 0, sizeof(d));
+    d.mode = "off";
+    d.reason = "query";
+  } else {
+    in.force = mode==TOPO_FORCE;
+    d = topo_decide(&in);
+  }
+
+  int applied = 0;
+  if (d.applied) {
+    applied = SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)d.mask) ? 1 : 0;
+    if (!applied) d.reason = "set_failed";
+  }
+  char extra[80] = "";
+  if (!applied && d.reason && d.reason[0]) snprintf(extra, sizeof(extra), " reason=%s", d.reason);
+  char masks[80]="";
+  if (in.sys_mask) snprintf(masks,sizeof(masks)," proc_mask=0x%llX sys_mask=0x%llX",in.proc_mask,in.sys_mask);
+  plog("perf_topology mode=%s l3=%uMB/%uMB eff_tiers=%u pick=0x%llX phys=%u lps=%u applied=%d%s%s",
+       d.mode ? d.mode : "off", d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
+       (unsigned long long)d.mask, d.phys, d.lps, applied, extra, masks);
+}
+
+/* Clamped float reader for [vehicles] tuning keys such as unstuck_speed_max=0.85. */
+static float tweak_float(const WCHAR *section, const WCHAR *key, float fallback, float lo, float hi) {
+  WCHAR value[64], *end;
+  DWORD n = GetPrivateProfileStringW(section, key, L"", value,
+                                     (DWORD)(sizeof(value)/sizeof(value[0])), g_tweakpath);
+  if (!n || n >= (DWORD)(sizeof(value)/sizeof(value[0]))-1) return fallback;
+  double v = wcstod(value, &end);
+  if (end == value) return fallback;
+  if (!(v >= (double)lo)) return lo;
+  if (v > (double)hi) return hi;
+  return (float)v;
+}
+
+/* Runtime rewrite of the shipped patch repl bytes (bf1bot_patches.txt stays untouched). */
+static void configure_runtime_tuning(void) {
+  UINT retry = (UINT)GetPrivateProfileIntW(L"vehicles", L"driver_retry_ticks", 600, g_tweakpath);
+  if (retry < 300) retry = 300;
+  if (retry > 2700) retry = 2700;
+  UINT aa = (UINT)GetPrivateProfileIntW(L"aircraft", L"aa_acquisition_m", 800, g_tweakpath);
+  if (aa < 300) aa = 300;
+  if (aa > 1500) aa = 1500;
+  float aa_m = (float)aa;
+  WCHAR value[32];
+  int enabled=GetPrivateProfileIntW(L"mortar",L"enabled",1,g_tweakpath);
+  int ticks=-1, cap=-1, interval=-1;
+  if (GetPrivateProfileStringW(L"mortar",L"post_shot_ticks",L"",value,32,g_tweakpath)) {
+    long n=wcstol(value,NULL,10);
+    ticks=n<60 ? 60 : n>127 ? 127 : (int)n;
+  }
+  int tuned_retry = 0, tuned_aa = 0;
+  for (int i = 0; i < g_npatch; ++i) {
+    PATCH *p = g_patches + i;
+    if ((p->rva==0x11dc02 && p->len==5 && p->repl[0]==0xb9) ||
+        (p->rva==0x11e25a && p->len==5 && p->repl[0]==0xbb) ||
+        (p->rva==0x11e262 && p->len==3 && !memcmp(p->repl,"\x83\xf8",2))) {
+      int off=p->len==3 ? 2 : 1;
+      if (!enabled) memset(p->repl+off,0,p->len-off);
+      if (p->rva==0x11dc02) cap=p->repl[off];
+    }
+    if (p->rva==0x8e715 && p->len==4 && !memcmp(p->repl,"\x48\x83\xc0",3)) {
+      if (ticks>=0) p->repl[3]=(BYTE)ticks;
+      interval=p->repl[3];
+    }
+    if (p->rva == 0x966f0 && p->len == 7 && !memcmp(p->repl, "\x49\x8d\x81\x2c\x01\0\0", 7)) {
+      memcpy(p->repl + 3, &retry, sizeof(retry));
+      tuned_retry = 1;
+    }
+    if (p->rva == 0x96733 && p->len == 6 && !memcmp(p->repl, "\x41\xb8\x0a\0\0\0", 6)) {
+      UINT secs = retry / 30;
+      memcpy(p->repl + 2, &secs, sizeof(secs));
+    }
+    if (p->rva == 0x227bdb && p->len == 8 && !memcmp(p->repl, "\x00\x40\x9c\x44\x00\x00\xfa\x43", 8)) {
+      memcpy(p->repl, &aa_m, sizeof(aa_m));
+      tuned_aa = 1;
+    }
+  }
+  plog("mortar_tuning enabled=%d team_limit=%d post_shot_ticks=%d",enabled,cap,interval);
+  plog("perf_tuning driver_retry_ticks=%u applied=%d aa_acquisition_m=%u applied=%d",
+       retry, tuned_retry, aa, tuned_aa);
+}
+
 static void configure_grenade_timing(void) {
   UINT pct = GetPrivateProfileIntW(L"grenades", L"base_cooldown_pct", 55, g_tweakpath);
   UINT ms = GetPrivateProfileIntW(L"grenades", L"dense_contact_ms", 220, g_tweakpath);
@@ -1362,6 +2035,7 @@ static void configure_grenade_timing(void) {
 }
 
 static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
+  apply_topology();          /* once, before any patch/relay work */
   if (!load_patches()) {
     plog("patch table not applied");
     return false;
@@ -1370,8 +2044,18 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   repair_takeover=GetPrivateProfileIntW(L"vehicles",L"enable_driver_takeover",1,g_tweakpath)==1;
   repair_unstuck=GetPrivateProfileIntW(L"vehicles",L"enable_vehicle_unstuck",1,g_tweakpath)==1;
   repair_ops=GetPrivateProfileIntW(L"operations",L"enable_ops_frontline_fix",1,g_tweakpath)==1;
-  repair_delay_ms=GetPrivateProfileIntW(L"vehicles",L"driver_takeover_delay_ms",2500,g_tweakpath);
-  if (repair_delay_ms<1500 || repair_delay_ms>7000) repair_delay_ms=2500;
+  repair_delay_ms=GetPrivateProfileIntW(L"vehicles",L"driver_takeover_delay_ms",1500,g_tweakpath);
+  if (repair_delay_ms<1500 || repair_delay_ms>7000) repair_delay_ms=1500;
+  unstuck_trigger_ms=(unsigned)GetPrivateProfileIntW(L"vehicles",L"unstuck_trigger_ms",1200,g_tweakpath);
+  if (unstuck_trigger_ms<400 || unstuck_trigger_ms>5000) unstuck_trigger_ms=1200;
+  unstuck_reverse_ms=(unsigned)GetPrivateProfileIntW(L"vehicles",L"unstuck_reverse_ms",2800,g_tweakpath);
+  if (unstuck_reverse_ms<800 || unstuck_reverse_ms>6000) unstuck_reverse_ms=2800;
+  unstuck_forward_ms=(unsigned)GetPrivateProfileIntW(L"vehicles",L"unstuck_forward_ms",800,g_tweakpath);
+  if (unstuck_forward_ms<200 || unstuck_forward_ms>3000) unstuck_forward_ms=800;
+  unstuck_max_attempts=(unsigned)GetPrivateProfileIntW(L"vehicles",L"unstuck_max_attempts",4,g_tweakpath);
+  if (unstuck_max_attempts<1 || unstuck_max_attempts>8) unstuck_max_attempts=4;
+  unstuck_speed_max=tweak_float(L"vehicles",L"unstuck_speed_max",0.85f,0.1f,3.0f);
+  unstuck_min_move_m=tweak_float(L"vehicles",L"unstuck_min_move_m",1.5f,0.2f,10.0f);
   if (!repair_takeover) {
     for (int i=0;i<g_npatch;++i) {
       PATCH *p=g_patches+i;
@@ -1379,6 +2063,7 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
         memcpy(p->repl,p->expect,p->len);
     }
   }
+  configure_runtime_tuning();   /* [vehicles]/[aircraft] knobs, after the takeover restore */
   for (int i = 0; i < g_npatch; ++i) {
     if (!patch_preflight(m, image_size, g_patches + i)) {
       plog("preflight failed; nothing written");

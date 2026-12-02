@@ -136,7 +136,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
         except Exception:
             proxy = dict(exists=None, needs_recompile=None)
         log.emit("server", "server_start", "Loopback server ready", stage="startup",
-                 duration_ms=diagnostics.elapsed_ms(started_at), app_version="v3.4", baseline_rows=len(engine.baseline_rows()),
+                 duration_ms=diagnostics.elapsed_ms(started_at), app_version="v3.5", baseline_rows=len(engine.baseline_rows()),
                  python_version=platform.python_version(), os_platform=sys.platform, machine=platform.machine(),
                  port=server.server_address[1], config_source=config_source, proxy=proxy)
         server._started = True

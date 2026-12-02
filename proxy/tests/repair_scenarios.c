@@ -72,28 +72,75 @@ int main(void) {
   BYTE rec[0xf30]={0};
   *(Addr *)rec=test_vehicle;
   *(int *)(rec+0xc54)=10;
+
+  /* (0) native combat / no route is never a stall, even at full throttle */
+  rec[0xea2]=1;
+  wall=10000;
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=2001;
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  rec[0xea2]=0;
+
+  /* (3) deliberate parking: zero throttle AND zero steer never accumulates */
+  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
+  wall=20000;
+  for (int i=0;i<10;++i) { wall+=500; expect_pair(repair_drive(rec,1,0,0),0,0); }
+  assert(repair_counts[R2_UNSTUCK]==0);
+
+  /* (1) short throttle jitter must not reset the 1200 ms net-displacement window */
+  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
+  *(float *)(rec+0xc3c)=0.0f;
+  wall=30000;
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=700;  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=100;  expect_pair(repair_drive(rec,1,0.02f,0),0.02f,0);      /* jitter only decays the bucket */
+  wall+=450;  expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);   /* 1250 ms -> trigger */
+  assert(repair_counts[R2_UNSTUCK]==1);
+  wall+=1000; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);   /* reverse, full lock */
+  wall+=1801; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);     /* forward, straighten */
+  wall+=801;  expect_pair(repair_drive(rec,1,1,.2f),0,0);            /* native re-path */
+  assert(repair_counts[R2_SHORT]==1);
+  assert(!*(int *)(rec+0xc54) && discarded==1);
+
+  /* (2) 0.7 m/s wall scrape with < 1.5 m net movement still triggers */
+  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
+  *(int *)(rec+0xc54)=11;
+  *(float *)(rec+0xc3c)=0.7f;
+  wall=40000;
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,-1.0f);
+  assert(repair_counts[R2_UNSTUCK]==2);
+  *(float *)(rec+0x30)=3;
   rec[0xea2]=1;
   expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=2001;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f); // stationary combat, even with drive input
+  assert(repair_counts[R2_UNSTUCK_OK]==1 && !repair_counts[R2_ABORT]);
   rec[0xea2]=0;
-  expect_pair(repair_drive(rec,1,0,.2f),0,.2f);
-  wall+=2001;
-  expect_pair(repair_drive(rec,1,0,.2f),0,.2f); // ordinary parked
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=2001;
-  expect_pair(repair_drive(rec,1,1,.2f),-.9f,-.85f);
-  wall+=1000;
-  expect_pair(repair_drive(rec,1,-.5f,0),-.9f,-.85f);
-  wall+=801;
-  expect_pair(repair_drive(rec,1,1,.2f),0,0);
-  assert(!*(int *)(rec+0xc54) && discarded==1);
-  *(int *)(rec+0xc54)=11;
-  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
-  wall+=2001;
-  expect_pair(repair_drive(rec,1,1,.2f),-.9f,.85f);
-  assert(repair_counts[R2_UNSTUCK]==2);
+  *(float *)(rec+0xc3c)=0.0f;
 
+  /* (4) repeated stalls flip the steering sign and stop at unstuck_max_attempts=4 */
+  memset(vehicle_recovery,0,sizeof(vehicle_recovery));
+  *(int *)(rec+0xc54)=12;
+  wall=50000;
+  const float turn[4]={-1.0f,1.0f,-1.0f,1.0f};
+  for (int k=0;k<4;++k) {
+    expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+    wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),-0.95f,turn[k]);
+    wall+=2800; expect_pair(repair_drive(rec,1,1,.2f),0.55f,0.0f);
+    wall+=800;  expect_pair(repair_drive(rec,1,1,.2f),0,0);
+    *(int *)(rec+0xc54)=12;
+  }
+  assert(repair_counts[R2_UNSTUCK]==6);
+  /* 5th stall: the per-cycle cap is reached -> plain driving, no reverse */
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  wall+=1250; expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  assert(repair_counts[R2_UNSTUCK]==6);
+
+  assert(sample_count==6 && repair_counts[R2_SHORT]==5);
+  assert(!strcmp(recovery_samples[1].reason,"early_ok") && recovery_samples[1].dist2==9);
+  vehicle_recovery[1].phase=1;
+  *(Addr *)rec=0;
+  expect_pair(repair_drive(rec,1,1,.2f),1,.2f);
+  assert(repair_counts[R2_ABORT]==1 && sample_count==6);
   OpsPoint p[]={
     {.team=1,.valid=1,.non_base=1,.front_distance=30},
     {.team=1,.valid=1,.non_base=1,.front_distance=15,.nearby=35},
@@ -118,5 +165,6 @@ int main(void) {
   wall+=4000;
   repair_repush(1,1,&pos,2);
   assert(reroute==1); // no repeated clears during cooldown
-  puts("PASS: native seat mock with grace and confirmation, empty foot search, parked combat, reverse and mirrored retry, Ops spawn and corridor repush");
+  puts("PASS: seat grace/confirmation, foot search, parked combat, jitter leaky bucket, 1200ms window,");
+  puts("      full-lock reverse + straightening pull, mirrored turn flip and 4-attempt cap, Ops spawn, corridor repush");
 }
