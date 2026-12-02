@@ -1468,3 +1468,14 @@ input[type="range"]:disabled {
     grid-template-columns: 1fr;
   }
 }
+
+.elite-classes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+.elite-classes legend { margin-bottom: 8px; font-weight: 600; }
+.elite-classes label { display: inline-flex; align-items: center; gap: 4px; }

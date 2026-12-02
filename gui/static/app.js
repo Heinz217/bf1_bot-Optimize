@@ -61,6 +61,10 @@ const PARAM_LABELS = {
   ban_medic: "禁用 AI 医疗兵",
   ban_support: "禁用 AI 支援兵",
   ban_scout: "禁用 AI 侦察兵",
+  max_per_team: "每队精英兵上限",
+  respawn_cooldown_s: "名额冷却（秒）",
+  classes: "可部署职业",
+  prefer_vcache_or_pcores: "CPU 亲和度模式",
   banned_weapons: "禁用 AI 武器",
   soldier_damage_percent: "士兵承伤倍率（%）",
   prefer_ammo_crate: "支援兵优先携带并自动投放弹药箱",
@@ -372,6 +376,8 @@ function renderTopStatus() {
     const base = app.schema.default_config;
     const config = p.config;
     const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
+      || Object.keys(base.elite_kits).some(k => config.elite_kits[k] !== base.elite_kits[k])
+      || config.performance.prefer_vcache_or_pcores !== base.performance.prefer_vcache_or_pcores
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || config.mod_config.mode !== base.mod_config.mode
       || config.mod_config.bots !== base.mod_config.bots
@@ -586,7 +592,35 @@ function renderModuleCard(modId) {
 
 function createParamControl(targetObj, key, spec, disabled) {
   const row = document.createElement("div");
-  const label = PARAM_LABELS[key] || key;
+  const label = spec.label || PARAM_LABELS[key] || key;
+
+  if (spec.type === "elite_classes") {
+    row.className = "param-row";
+    const group = document.createElement("fieldset");
+    group.className = "elite-classes";
+    const title = document.createElement("legend");
+    title.textContent = label;
+    group.appendChild(title);
+    const controls = Object.entries(spec.choices).map(([id, name]) => {
+      const option = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = targetObj[key].split(",").includes(id);
+      option.append(box, " " + name + " ");
+      group.appendChild(option);
+      return box;
+    });
+    group.addEventListener("change", () => {
+      targetObj[key] = controls.filter(box => box.checked).map(box => box.value).join(",");
+      schedulePreview();
+    });
+    const help = document.createElement("div");
+    help.className = "param-desc";
+    help.textContent = spec.description;
+    row.append(group, help);
+    return row;
+  }
 
   if (spec.type === "weapon_ids") {
     row.className = "param-row";
@@ -653,6 +687,8 @@ function createParamControl(targetObj, key, spec, disabled) {
         btn.textContent = `${choice} m`;
       } else if (key === "contact_mode") {
         btn.textContent = choice === "fast" ? "快速 (0.8 / 0.4s)" : "原版 (5.0 / 2.25s)";
+      } else if (key === "prefer_vcache_or_pcores") {
+        btn.textContent = {auto: "自动", force: "强制优选", all: "全部核心", off: "关闭"}[choice];
       } else {
         btn.textContent = String(choice);
       }
@@ -689,6 +725,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     num.step = String(isInt ? 1 : step);
     num.value = String(targetObj[key]);
     num.disabled = disabled;
+    num.setAttribute("aria-label", label);
 
     const applyNum = (raw) => {
       const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
@@ -707,8 +744,16 @@ function createParamControl(targetObj, key, spec, disabled) {
     };
 
     slider.addEventListener("input", () => applyNum(slider.value));
+    if (key === "respawn_cooldown_s") num.addEventListener("input", () => {
+      if (num.value !== "" && num.validity.valid) {
+        targetObj[key] = num.valueAsNumber;
+        hintEl.textContent = fmtValueHint(key, targetObj[key], spec);
+        schedulePreview();
+      }
+    });
     num.addEventListener("change", () => applyNum(num.value));
-    wrap.append(slider, num);
+    if (key !== "respawn_cooldown_s") wrap.appendChild(slider);
+    wrap.appendChild(num);
     row.appendChild(wrap);
   }
 
@@ -822,6 +867,19 @@ function renderSpotAndModTab() {
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);
+
+  const eliteCard = document.getElementById("eliteCard");
+  eliteCard.innerHTML = '<div class="card-head"><div><h3>AI 精英兵部署</h3><p class="muted">重启离线游戏后，AI 在出生时尝试装备所选精英职业。地图缺少装备或服务器拒绝发放时，AI 改用普通步兵。</p></div></div>';
+  const eliteList = document.createElement("div");
+  eliteList.className = "param-list";
+  for (const [key, spec] of Object.entries(app.schema.elite_kits)) {
+    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "启用精英兵部署"} : spec, false));
+  }
+  eliteCard.appendChild(eliteList);
+
+  const performance = document.getElementById("performanceSettings");
+  performance.replaceChildren(createParamControl(app.config.performance, "prefer_vcache_or_pcores",
+    app.schema.performance.prefer_vcache_or_pcores, false));
 
   // 3. Mod config card
   const modCard = document.getElementById("modConfigCard");
@@ -1098,9 +1156,16 @@ function renderCaveAndDiff() {
       ...d.removed.map((r) => `<span class="rva-chip chip-removed">关 ${escapeHtml(r)}</span>`),
       ...d.added.map((r) => `<span class="rva-chip chip-added">增 ${escapeHtml(r)}</span>`),
     ];
+    const eliteChanges = Object.entries(p.config.elite_kits).filter(([k, v]) => v !== app.schema.default_config.elite_kits[k]);
     diffDetail.innerHTML = chips.length
       ? chips.join("")
       : `<span class="muted">当前补丁表与 ${escapeHtml(app.schema.version)} ${app.schema.baseline_rows} 条标准基线逐字节一致。</span>`;
+    for (const [key, value] of eliteChanges) {
+      const chip = document.createElement("span");
+      chip.className = "rva-chip";
+      chip.textContent = `精英兵 · ${PARAM_LABELS[key] || "总开关"}：${typeof value === "boolean" ? (value ? "开" : "关") : (value === "" ? "无" : value)}`;
+      diffDetail.appendChild(chip);
+    }
   }
 }
 

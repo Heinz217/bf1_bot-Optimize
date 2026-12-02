@@ -157,6 +157,19 @@ RULE_PARAMETERS = {
     "banned_weapons": field("weapon_ids", "", "输入主、副武器的型号目录名或变体资源名，用英文逗号分隔。例如 RemingtonM10, ColtM1911。最多 16 项。"),
     "soldier_damage_percent": integer(100, 50, 200, "玩家和 AI 士兵受到的正伤害，100% 为原版，200% 为双倍。原生防护和友伤规则继续生效。"),
 }
+ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
+ELITE_PARAMETERS = {
+    "enabled": boolean(False, "部署配置并重启离线游戏后，允许 AI 选择当前阵营已加载的精英兵装备。"),
+    "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
+    "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
+    "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
+}
+PERFORMANCE_PARAMETERS = {
+    "prefer_vcache_or_pcores": field("enum", "auto",
+        "自动优先大缓存或性能核，并保留现有亲和度限制。强制优选在现有限制内筛选。"
+        "全部核心在单处理器组申请全部逻辑 CPU。关闭时沿用进程现有设置。",
+        choices=("auto", "force", "all", "off")),
+}
 INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
 
 SPOT_PARAMETERS = {
@@ -465,6 +478,8 @@ def default_config():
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
         "spot": defaults(SPOT_PARAMETERS),
         "rules": defaults(RULE_PARAMETERS),
+        "elite_kits": defaults(ELITE_PARAMETERS),
+        "performance": defaults(PERFORMANCE_PARAMETERS),
         "mod_config": {"bots": None, "mode": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "weapon_extensions": {},
         "mortar_enabled": True,
@@ -482,6 +497,13 @@ def _object(value, allowed, path):
 
 def _check_field(value, spec, path):
     kind = spec["type"]
+    if kind == "elite_classes":
+        if not isinstance(value, str):
+            raise ConfigError("精英兵职业名单须为字符串。")
+        selected = set(re.findall(r"[^, \t]+", value.lower()))
+        if selected - {key.lower() for key in ELITE_CLASSES}:
+            raise ConfigError("精英兵职业名单包含不支持的职业。")
+        return ",".join(key for key in ELITE_CLASSES if key.lower() in selected)
     if kind == "weapon_ids":
         if value == "":
             return ""
@@ -559,7 +581,8 @@ def normalize_config(config, extensions=None):
     if all(rules[key] for key in INFANTRY_BANS):
         raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
-                rules=rules,
+                rules=rules, elite_kits=_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits"),
+                performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
                 mod_config=_normalize_mod(config.get("mod_config", {})), weapon_extensions=chosen)
 
 
@@ -781,13 +804,17 @@ def _unquote(value):
     return value
 
 
-def _win32_int(value):
+def _win32_uint(value, default=0):
     match = WINDOWS_INT.match(_unquote(value).lstrip())
     if not match:
-        return False
+        return default
     token = match[1]
     base = 16 if token.lstrip("+-").lower().startswith("0x") else 10
-    return len(token) <= 32 and int(token, base) % 2**32 == 1
+    return int(token, base) % 2**32 if len(token) <= 32 else default
+
+
+def _win32_int(value):
+    return _win32_uint(value) == 1
 
 
 def parse_spot_ini(text):
@@ -904,7 +931,17 @@ def update_tweaks(text, config):
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
     rules = {key: (key, str(int(value)) if isinstance(value, bool) else str(value)) for key, value in config["rules"].items()
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
-    return _update_ini_section(text, {}, "rules", rules)
+    text = _update_ini_section(text, {}, "rules", rules)
+    key = "prefer_vcache_or_pcores"
+    mode = config["performance"][key]
+    if mode != "auto" or any(section == "performance" and match and match[2].lower() == key
+                             for section, match, _ in _ini_lines(text)):
+        text = _update_ini_section(text, {}, "performance", {key: (key, mode)})
+    elite = config["elite_kits"]
+    return _update_ini_section(text, {}, "elite_kits", {
+        key: (key, str(int(value)) if isinstance(value, bool) else str(value))
+        for key, value in elite.items()
+    })
 
 
 def _read_ini(path):
@@ -932,9 +969,32 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     tweaks = patches_txt_path.with_name(TWEAK_FILE)
     mortar_enabled = True
     rules = defaults(RULE_PARAMETERS)
+    elite = defaults(ELITE_PARAMETERS)
+    seen_elite = set()
+    performance = {}
     seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "performance" and match and not performance and match[2].lower() == "prefer_vcache_or_pcores":
+                value = _unquote(match[3]).strip().lower()
+                # The native reader accepts legacy boolean forms of off.
+                if value in ("force", "all"):
+                    mode = value
+                elif not value or value == "off" or value.startswith(("0", "f", "n")):
+                    mode = "off"
+                else:
+                    mode = "auto"
+                performance["prefer_vcache_or_pcores"] = mode
+            if section == "elite_kits" and match:
+                key, value = match[2].lower(), _unquote(match[3])
+                if key in ELITE_PARAMETERS and key not in seen_elite:
+                    if key == "classes":
+                        tokens = set(re.findall(r"[^, \t]+", value[:127].lower()))
+                        elite[key] = ",".join(k for k in ELITE_CLASSES if k.lower() in tokens)
+                    else:
+                        number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
+                        elite[key] = bool(number) if key == "enabled" else min(number, ELITE_PARAMETERS[key]["max"])
+                    seen_elite.add(key)
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
                 if key not in seen_rules:
@@ -955,7 +1015,8 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
-    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance,
+                                   modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
     return config, len(rows)
 
 
@@ -992,6 +1053,8 @@ def get_schema():
         },
         "spot": SPOT_PARAMETERS,
         "rules": RULE_PARAMETERS,
+        "elite_kits": ELITE_PARAMETERS,
+        "performance": PERFORMANCE_PARAMETERS,
         "mod_config": {
             "bots": integer(None, 0, 255, "人机数量。null 保留文件现有值。"),
             "mode": dict(type="string", default=None, choices=list(GAME_MODES),

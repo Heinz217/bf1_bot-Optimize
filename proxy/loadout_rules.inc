@@ -60,7 +60,10 @@ static bool weapon_is_banned(const char *path) {
 static unsigned bot_infantry_class(Addr player,unsigned bot,Addr kits,unsigned preferred) {
   typedef unsigned (*PlanClass)(Addr,unsigned,Addr,unsigned);
   unsigned planned=((PlanClass)(repair_mod+0x7c710))(player,bot,kits,preferred);
-  if (planned>=4 || bot>=256) return planned;
+  if (planned>=4 || bot>=256) {
+    if (elite_attempt && elite_attempt->fallback) elite_attempt->passthrough=true;
+    return planned;
+  }
   unsigned skip=banned_classes;
   if (weapon_count) {
     KitRetry *s=kit_retries+bot;
@@ -71,14 +74,14 @@ static unsigned bot_infantry_class(Addr player,unsigned bot,Addr kits,unsigned p
     if (s->retry) return UINT32_MAX;
     skip|=s->failed;
   }
-  if (!(skip & (1u<<planned))) return planned;
+  if (!(skip & (1u<<planned))) return elite_choose(player,bot,kits,planned,skip);
   Addr rows=spot_ptr(kits+0x28);
   unsigned count=rows ? spot_int(rows-4) : 0;
   /* Use only classes present for this faction. The native builder treats an
      out-of-range class as an unavailable loadout before indexing its table. */
   for (unsigned i=0;i<4 && count<=32;i++) {
     unsigned cls=((bot>>1)+i)&3;
-    if (!(skip & (1u<<cls)) && cls<count && spot_ptr(rows+8*cls)) return cls;
+    if (!(skip & (1u<<cls)) && cls<count && spot_ptr(rows+8*cls)) return elite_choose(player,bot,kits,cls,skip);
   }
   if (weapon_count) kit_retries[bot].retry=*(const uint64_t *)(repair_mod+MOD_TICK)+150;
   return UINT32_MAX;

@@ -106,7 +106,7 @@
             </span>
             <span class="nav-label">
               <strong>对局设置与自动标记</strong>
-              <small>弹药箱 · 人机名 · 模组开关</small>
+              <small>精英兵 · 处理器 · 对局规则</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
           </button>
@@ -236,7 +236,7 @@
           <div class="panel-header">
             <div>
               <h1>离线对局设置与自动标记</h1>
-              <p>设置支援兵弹药箱、人机名和 ActiveSpot 距离与冷却，或更新原模组的 <code>config.txt</code>。</p>
+              <p>设置精英兵名额、处理器调度、自动标记和对局规则，或更新原模组的 <code>config.txt</code>。</p>
             </div>
           </div>
 
@@ -245,6 +245,11 @@
             <div class="stack-col">
               <div class="card" id="proxyStatusCard"></div>
               <div class="card" id="rulesCard"></div>
+              <div class="card" id="eliteCard"></div>
+              <div class="card">
+                <div class="card-head"><h3>处理器调度</h3></div>
+                <div class="param-list" id="performanceSettings"></div>
+              </div>
               <form class="card" id="conquestForm">
                 <div class="card-head"><h3>征服胜利条件</h3></div>
                 <label for="conquestTarget">基础目标分数</label>

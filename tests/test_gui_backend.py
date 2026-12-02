@@ -71,6 +71,56 @@ ms=61000 thread=1 sparta_level_unload_cleanup
 
 
 class CompilerTests(unittest.TestCase):
+    def test_elite_config_round_trip_and_legacy_ini(self):
+        elite = dict(enabled=True, max_per_team=2, respawn_cooldown_s=0, classes="runner, SENTRY")
+        built = self.round_trip({"elite_kits": elite})
+        self.assertEqual(built["row_count"], 113)
+        self.assertIn("classes=Sentry,Runner", built["files"][engine.TWEAK_FILE])
+        for values in ({"max_per_team": 257}, {"respawn_cooldown_s": -1}, {"classes": "Unknown"}):
+            self.assertFalse(engine.preview_config({"elite_kits": values})["valid"])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in (engine.PATCH_FILE, engine.SPOT_FILE):
+                write_text(root / name, built["files"][name])
+            legacy = "[custom]\r\nkeep=yes\r\n"
+            tweaks = root / engine.TWEAK_FILE
+            write_text(tweaks, legacy)
+            config = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+            self.assertEqual(config["elite_kits"], engine.default_config()["elite_kits"])
+            saved = engine.update_tweaks(legacy, config)
+            self.assertTrue(saved.startswith(legacy))
+            self.assertIn("[elite_kits]\r\nenabled=0", saved)
+            write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
+            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+            self.assertEqual(parsed["elite_kits"], dict(enabled=True, max_per_team=256,
+                                                       respawn_cooldown_s=120, classes="Sentry"))
+
+    def test_cpu_and_elite_settings_deploy_and_rollback(self):
+        key = "prefer_vcache_or_pcores"
+        self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])
+        for mode in ("auto", "force", "all", "off"):
+            with self.subTest(mode=mode):
+                self.round_trip({"performance": {key: mode}})
+        self.assertFalse(engine.preview_config({"performance": {key: "high"}})["valid"])
+        config = engine.normalize_config({
+            "elite_kits": {"enabled": True, "max_per_team": 2, "respawn_cooldown_s": 37, "classes": "AntiTank,Runner"},
+            "performance": {key: "all"},
+        })
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            initial = b"[performance]\r\nPrefer_VCache_Or_PCores = FALSE ; keep\r\nboost_priority=1\r\n[third_party]\r\nkey=123\r\n"
+            path = root / engine.TWEAK_FILE
+            path.write_bytes(initial)
+            (root / engine.PATCH_FILE).write_text(engine.format_patch_text(engine.compile_patches(config)), encoding="utf-8")
+            self.assertEqual(engine.load_game_config(root)["config"]["performance"][key], "off")
+            result = engine.deploy_to_game_dir(config, root)
+            self.assertEqual(engine.load_game_config(root)["config"], config)
+            self.assertIn(initial.replace(b"FALSE", b"all"), path.read_bytes())
+            reset = engine.update_tweaks(path.read_text(), engine.default_config())
+            self.assertIn("Prefer_VCache_Or_PCores = auto ; keep", reset)
+            engine.rollback_backup(root, result["backup_id"])
+            self.assertEqual(path.read_bytes(), initial)
+
     def test_infantry_restrictions_round_trip(self):
         rules = {"ban_scout": True, "banned_weapons": "RemingtonM10, U_M1911", "soldier_damage_percent": 200}
         built = self.round_trip({"rules": rules})
@@ -291,10 +341,12 @@ class CompilerTests(unittest.TestCase):
             config["mortar_enabled"] = False
             config["modules"]["mortar_nerf"]["team_limit"] = 4
             engine.save_repo(config)
-            self.assertEqual(path.read_bytes(), src.replace("= 1 ;", "= 0 ;").replace("=128", "=127").encode("utf-16"))
+            elite_default = "[elite_kits]\nenabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
+            expected = src.replace("= 1 ;", "= 0 ;").replace("=128", "=127") + elite_default.replace("\n", "\r\n")
+            self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)
             result = engine.deploy_to_game_dir(config, game)
-            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n")
+            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n" + elite_default.encode("ascii"))
             self.assertEqual(engine.load_game_config(game)["config"], config)
             engine.rollback_backup(game, result["backup_id"])
             self.assertEqual(game_path.read_bytes(), before)

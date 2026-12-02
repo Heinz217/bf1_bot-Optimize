@@ -2197,6 +2197,7 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 }
 
 #include "player_priority.inc"
+#include "elite_kits.inc"
 #include "loadout_rules.inc"
 
 static float soldier_damage_scale = 1.0f;
@@ -2340,7 +2341,8 @@ static GameplayHook soldier_damage_hook = {
   {0x8a0680,0x6aa51},{0}
 };
 static GameplayHook loadout_hooks[] = {
- {0xf64d4,5,3,"\xe8\x37\x62\xf8\xff",R2_VENEER(p1_call),(Addr)bot_infantry_class,{0xf64d9},{0}},
+ {0x136014,5,4,"\xe8\xa7\x03\xfc\xff",R2_VENEER(p1_call),(Addr)elite_build,{0x136019},{0}},
+ {0xf64d4,5,7,"\xe8\x37\x62\xf8\xff",R2_VENEER(p1_call),(Addr)bot_infantry_class,{0xf64d9},{0}},
  {0xf6ac8,10,2,"\x41\x83\xfc\x02\x0f\x85\x95\x00\x00\x00",R2_VENEER(weapon_filter),(Addr)weapon_is_banned,{0xf6ad2,0xf6b67,0xf6d64},{0}},
  {0xf7162,5,2,"\x41\xb6\x01\xeb\x03",R2_VENEER(weapon_verify),(Addr)verify_infantry_weapons,{0xf716a},{0}}
 };
@@ -2869,7 +2871,7 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
-  unsigned loadout=loadout_rules_config();
+  unsigned loadout=loadout_rules_config() | elite_config();
   unsigned damage_percent=soldier_damage_percent(g_tweakpath);
   if (damage_percent!=100) {
     soldier_damage_scale=(float)damage_percent/100.0f;

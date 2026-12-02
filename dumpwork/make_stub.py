@@ -9,6 +9,7 @@ GCC = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
 # (rva, bytes) the proxy must find at install time; mirror proxy.c EXPECT tables.
 FIXED = [
     (0x6AA47, "48 8B 05 32 5C 83 00 4D 8B C4"),
+    (0x136014, "E8 A7 03 FC FF"),
     (0xF64D4, "E8 37 62 F8 FF"),
     (0xF6AC8, "41 83 FC 02 0F 85 95 00 00 00"),
     (0xF7162, "41 B6 01 EB 03"),
