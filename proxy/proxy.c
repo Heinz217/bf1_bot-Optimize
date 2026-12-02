@@ -2317,8 +2317,13 @@ static void gameplay_watchdog(GameplayHook *hooks, unsigned count, unsigned mask
               ok==n ? "" : " REVERTED detected; live code left untouched");
 }
 
+typedef struct { ULONGLONG at_ms, cpu_100ns; } CpuSample;
+static void process_cpu_usage(CpuSample *previous);
+
 static DWORD WINAPI watchdog(LPVOID param) {
   HMODULE m = (HMODULE)param;
+  CpuSample cpu={0};
+  process_cpu_usage(&cpu);
   for (int round = 0; round < 30; round++) {
     Sleep(500);
     for (int i = 0; i < g_npatch; i++) {
@@ -2354,6 +2359,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
     Sleep(15000);
     for (;;) {
+      process_cpu_usage(&cpu);
       spot_flush();
       if (repair_mask && spot_ptr(repair_mod+0xbadbe8)) repair_summary();
       Sleep(30000);
@@ -2366,9 +2372,10 @@ static DWORD WINAPI watchdog(LPVOID param) {
 #define TOPO_MAX_L3 8
 #define TOPO_MAX_CORES 128
 
+enum { TOPO_AUTO, TOPO_OFF, TOPO_FORCE, TOPO_ALL };
 typedef struct {
   ULONGLONG sys_mask, proc_mask;
-  bool force;
+  int mode;
   unsigned group_count;
   unsigned l3_count;
   struct { unsigned size_kb; ULONGLONG mask; } l3[TOPO_MAX_L3];
@@ -2391,6 +2398,26 @@ static unsigned topo_popcount(ULONGLONG v) {
   return n;
 }
 
+/* Process user+kernel time includes every game thread. One CPU second per
+   elapsed second means one fully occupied logical CPU over the window. */
+static void process_cpu_usage(CpuSample *previous) {
+  FILETIME created,exited,kernel,user;
+  if (!GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user)) return;
+  ULARGE_INTEGER k={.LowPart=kernel.dwLowDateTime,.HighPart=kernel.dwHighDateTime};
+  ULARGE_INTEGER u={.LowPart=user.dwLowDateTime,.HighPart=user.dwHighDateTime};
+  CpuSample now={GetTickCount64(),k.QuadPart+u.QuadPart};
+  if (previous->at_ms && now.at_ms>previous->at_ms && now.cpu_100ns>=previous->cpu_100ns) {
+    ULONGLONG wall=now.at_ms-previous->at_ms;
+    double cpu_ms=(now.cpu_100ns-previous->cpu_100ns)/10000.0;
+    DWORD_PTR allowed=0,system=0;
+    char capacity[64]="";
+    if (GetActiveProcessorGroupCount()==1 && GetProcessAffinityMask(GetCurrentProcess(),&allowed,&system))
+      snprintf(capacity,sizeof(capacity)," allowed_lps=%u system_lps=%u",topo_popcount(allowed),topo_popcount(system));
+    plog("perf_cpu window_ms=%llu cpu_ms=%.1f avg_cores=%.3f%s",wall,cpu_ms,cpu_ms/wall,capacity);
+  }
+  *previous=now;
+}
+
 /* Pure decision function (no Win32 calls) so the offline unit test can drive it. */
 static TopoDecision topo_decide(const TopoInput *in) {
   TopoDecision d;
@@ -2398,8 +2425,18 @@ static TopoDecision topo_decide(const TopoInput *in) {
   d.mode = "none";
   d.reason = "";
   if (in->group_count > 1) { d.reason = "multigroup"; return d; }
-  if (!in->sys_mask) { d.reason = "no_mask"; return d; }
-  if (!in->force && in->proc_mask != in->sys_mask) { d.reason = "already_restricted"; return d; }
+  if (!in->sys_mask || !in->proc_mask) { d.reason = "no_mask"; return d; }
+  if (in->mode==TOPO_ALL) {
+    d.mode="all";
+    d.mask=in->sys_mask;
+    d.lps=topo_popcount(d.mask);
+    for (unsigned i=0;i<in->core_count && i<TOPO_MAX_CORES;++i)
+      if (in->cores[i].mask & d.mask) ++d.phys;
+    d.applied=d.mask!=in->proc_mask;
+    if (!d.applied) d.reason="no_change";
+    return d;
+  }
+  if (in->mode!=TOPO_FORCE && in->proc_mask != in->sys_mask) { d.reason = "already_restricted"; return d; }
 
   unsigned best = 0, second = 0;
   int best_i = -1;
@@ -2467,9 +2504,10 @@ static bool topo_collect(TopoInput *in) {
     BYTE *buf = (BYTE *)malloc(len);
     if (buf) {
       if (GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
-        for (DWORD off = 0; off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len; ) {
+        const DWORD minimum=offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,Cache.GroupMask)+sizeof(GROUP_AFFINITY);
+        for (DWORD off = 0; len-off >= minimum; ) {
           SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
-          if (!e->Size) break;
+          if (e->Size<minimum || e->Size>len-off) break;
           if (e->Relationship == RelationCache && e->Cache.Level == 3 &&
               e->Cache.Type == CacheUnified && e->Cache.CacheSize) {
             ULONGLONG m = (ULONGLONG)e->Cache.GroupMask.Mask;
@@ -2492,9 +2530,11 @@ static bool topo_collect(TopoInput *in) {
     BYTE *buf = (BYTE *)malloc(len);
     if (buf) {
       if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
-        for (DWORD off = 0; off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len; ) {
+        /* Core records can be shorter than the largest union member. */
+        const DWORD minimum=offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,Processor.GroupMask)+sizeof(GROUP_AFFINITY);
+        for (DWORD off = 0; len-off >= minimum; ) {
           SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
-          if (!e->Size) break;
+          if (e->Size<minimum || e->Size>len-off) break;
           if (e->Relationship == RelationProcessorCore && in->core_count < TOPO_MAX_CORES) {
             in->cores[in->core_count].eff = e->Processor.EfficiencyClass;
             in->cores[in->core_count].mask = (ULONGLONG)e->Processor.GroupMask[0].Mask;
@@ -2526,10 +2566,13 @@ static void topo_disable_throttling(void) {
     plog("perf_throttle disabled=0 win32=%lu", GetLastError());
 }
 
-enum { TOPO_OFF, TOPO_AUTO, TOPO_FORCE };
 static int topology_mode(const WCHAR *pref) {
-  if (!_wcsicmp(pref,L"force")) return TOPO_FORCE;
-  if (!_wcsicmp(pref,L"off") || wcschr(L"0fFnN",pref[0])) return TOPO_OFF;
+  pref+=wcsspn(pref,L" \t");
+  size_t len=wcscspn(pref,L";#");
+  while (len && (pref[len-1]==L' ' || pref[len-1]==L'\t')) --len;
+  if (len==3 && !_wcsnicmp(pref,L"all",len)) return TOPO_ALL;
+  if (len==5 && !_wcsnicmp(pref,L"force",len)) return TOPO_FORCE;
+  if ((len==3 && !_wcsnicmp(pref,L"off",len)) || (len && wcschr(L"0fFnN",pref[0]))) return TOPO_OFF;
   return TOPO_AUTO;
 }
 
@@ -2561,7 +2604,7 @@ static void apply_topology(void) {
     d.mode = "none";
     d.reason = "query";
   } else {
-    in.force = mode==TOPO_FORCE;
+    in.mode = mode;
     d = topo_decide(&in);
   }
 
@@ -2569,13 +2612,20 @@ static void apply_topology(void) {
   if (d.applied) {
     applied = SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)d.mask) ? 1 : 0;
     if (!applied) d.reason = "set_failed";
+    else {
+      DWORD_PTR actual=0,system=0;
+      if (!GetProcessAffinityMask(GetCurrentProcess(),&actual,&system) || actual!=(DWORD_PTR)d.mask) {
+        applied=0;
+        d.reason="readback_mismatch";
+      }
+    }
   }
   char extra[80] = "";
   if (!applied && d.reason && d.reason[0]) snprintf(extra, sizeof(extra), " reason=%s", d.reason);
   char masks[80]="";
   if (in.sys_mask) snprintf(masks,sizeof(masks)," proc_mask=0x%llX sys_mask=0x%llX",in.proc_mask,in.sys_mask);
   plog("perf_topology requested=%s mode=%s l3=%uMB/%uMB eff_tiers=%u pick=0x%llX phys=%u lps=%u applied=%d%s%s",
-       mode==TOPO_FORCE ? "force" : mode==TOPO_AUTO ? "auto" : "off", d.mode, d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
+       mode==TOPO_ALL ? "all" : mode==TOPO_FORCE ? "force" : mode==TOPO_AUTO ? "auto" : "off", d.mode, d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
        (unsigned long long)d.mask, d.phys, d.lps, applied, extra, masks);
 }
 

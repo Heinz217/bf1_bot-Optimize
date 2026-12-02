@@ -1,4 +1,4 @@
-/* Host-only unit test: pure CPU-topology decision, no Win32 calls. */
+/* Standalone Win64 tests for topology decisions and native core enumeration. */
 #include "../proxy/proxy.c"
 #include <assert.h>
 #include <stdio.h>
@@ -25,7 +25,7 @@ static void case_x3d(void) {
          d.applied, d.mode, (unsigned long long)d.mask, d.phys, d.lps, d.reason);
   assert(d.applied == 1 && !strcmp(d.mode, "l3"));
   assert(d.mask == 0xFFull && d.phys == 8 && d.lps == 8);
-  printf("PASS 1/5 x3d mode=%s pick=0x%llX phys=%u lps=%u\n", d.mode, (unsigned long long)d.mask, d.phys, d.lps);
+  printf("PASS 1/6 x3d mode=%s pick=0x%llX phys=%u lps=%u\n", d.mode, (unsigned long long)d.mask, d.phys, d.lps);
 }
 
 /* 2) symmetric dual CCD (32+32 MB, uniform cores) -> do not touch. */
@@ -38,7 +38,7 @@ static void case_symmetric(void) {
   for (unsigned i = 0; i < 16; ++i) { in.cores[i].eff = 0; in.cores[i].mask = 1ull << i; }
   TopoDecision d = topo_decide(&in);
   assert(d.applied == 0 && !strcmp(d.reason, "symmetric_l3"));
-  printf("PASS 2/5 symmetric reason=%s applied=%d\n", d.reason, d.applied);
+  printf("PASS 2/6 symmetric reason=%s applied=%d\n", d.reason, d.applied);
 }
 
 /* 3) Intel 8P+16E, 24 LP, no HT: pick the 8 P-cores (max EfficiencyClass), 50%% guard removed. */
@@ -52,7 +52,7 @@ static void case_intel_hybrid(void) {
   TopoDecision d = topo_decide(&in);
   assert(d.applied == 1 && !strcmp(d.mode, "eff"));
   assert(d.mask == 0xFFull && d.phys == 8 && d.lps == 8 && d.eff_tiers == 2);
-  printf("PASS 3/5 hybrid mode=%s pick=0x%llX phys=%u lps=%u tiers=%u\n",
+  printf("PASS 3/6 hybrid mode=%s pick=0x%llX phys=%u lps=%u tiers=%u\n",
          d.mode, (unsigned long long)d.mask, d.phys, d.lps, d.eff_tiers);
 }
 
@@ -66,7 +66,7 @@ static void case_too_few(void) {
   for (unsigned i = 0; i < 8; ++i) { in.cores[2+i].eff = 0; in.cores[2+i].mask = 1ull << (2 + i); }
   TopoDecision d = topo_decide(&in);
   assert(d.applied == 0 && !strcmp(d.reason, "too_few_cores"));
-  printf("PASS 4/5 thin-laptop reason=%s phys=%u lps=%u applied=%d\n", d.reason, d.phys, d.lps, d.applied);
+  printf("PASS 4/6 thin-laptop reason=%s phys=%u lps=%u applied=%d\n", d.reason, d.phys, d.lps, d.applied);
 }
 
 /* 5) affinity already restricted by the player/tool -> never override. */
@@ -82,14 +82,38 @@ static void case_restricted(void) {
   assert(d.applied == 0 && !strcmp(d.reason, "already_restricted"));
   assert(topology_mode(L"FoRcE")==TOPO_FORCE && topology_mode(L"false")==TOPO_OFF &&
          topology_mode(L"off")==TOPO_OFF && topology_mode(L"auto")==TOPO_AUTO);
-  in.force=true;
+  in.mode=TOPO_FORCE;
   in.proc_mask=0x100ff;
   d=topo_decide(&in); assert(d.applied && d.mask==0xff);
   in.proc_mask=0x10000;
   d=topo_decide(&in); assert(!d.applied && !strcmp(d.reason,"empty_mask"));
   in.proc_mask=0x10007;
   d=topo_decide(&in); assert(!d.applied && !strcmp(d.reason,"too_few_cores"));
-  printf("PASS 5/5 restricted reason=%s applied=%d\n", d.reason, d.applied);
+  printf("PASS 5/6 restricted reason=%s applied=%d\n", d.reason, d.applied);
+}
+
+static void case_all(void) {
+  TopoInput in;
+  base(&in,0xffffff);
+  in.proc_mask=0x403c03;
+  in.mode=topology_mode(L"ALL");
+  assert(in.mode==TOPO_ALL);
+  TopoDecision d=topo_decide(&in);
+  assert(d.applied && d.mask==0xffffff && d.lps==24 && !strcmp(d.mode,"all"));
+  in.proc_mask=in.sys_mask;
+  d=topo_decide(&in);
+  assert(!d.applied && !strcmp(d.reason,"no_change"));
+  in.group_count=2;
+  d=topo_decide(&in);
+  assert(!d.applied && !strcmp(d.reason,"multigroup"));
+  TopoInput live;
+  if (topo_collect(&live) && live.group_count==1 && live.core_count) {
+    ULONGLONG covered=0;
+    for (unsigned i=0;i<live.core_count;++i) covered|=live.cores[i].mask;
+    assert((covered & live.sys_mask)==live.sys_mask);
+    printf("PASS Windows core records cover all %u active logical CPUs\n",topo_popcount(live.sys_mask));
+  }
+  puts("PASS 6/6 all mode: restricted 7/24 to 24/24, already full, and multiple groups");
 }
 
 static void case_mortar(void) {
@@ -118,6 +142,9 @@ static void case_mortar(void) {
 }
 
 int main(void) {
+  assert(topology_mode(L" All ; player choice")==TOPO_ALL);
+  assert(topology_mode(L"force # prior preference")==TOPO_FORCE);
+  assert(topology_mode(L"alligator")==TOPO_AUTO);
   case_mortar();
   setvbuf(stdout, NULL, _IONBF, 0);
   case_x3d();
@@ -125,6 +152,7 @@ int main(void) {
   case_intel_hybrid();
   case_too_few();
   case_restricted();
-  puts("TOPOLOGY UNIT OK (5/5)");
+  case_all();
+  puts("TOPOLOGY UNIT OK (6/6)");
   return 0;
 }
