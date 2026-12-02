@@ -1619,6 +1619,24 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 
 #include "player_priority.inc"
 
+static unsigned name_offset, name_step;
+static bool names_active;
+
+static int bot_display_name(char *out, size_t size, const char *format, unsigned number) {
+  static const char *const prefix[] = {
+    "Amber","Arctic","Ash","Birch","Blue","Copper","Dusk","Flint",
+    "Frost","Gold","Grey","Iron","Jade","Red","Silver","Slate"
+  };
+  static const char *const suffix[] = {
+    "Badger","Bear","Crane","Crow","Falcon","Finch","Fox","Hare",
+    "Hawk","Heron","Lark","Lynx","Otter","Owl","Raven","Wolf"
+  };
+  if (number == 0 || number > 255) return snprintf(out,size,format,number);
+  /* An odd step permutes all 256 combinations without repeating a callsign. */
+  unsigned slot = (name_offset + name_step * (number - 1)) & 255u;
+  return snprintf(out,size,"%s%s",prefix[slot >> 4],suffix[slot & 15]);
+}
+
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(takeover);
 R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
@@ -1643,6 +1661,10 @@ static GameplayHook repair_hooks[] = {
 };
 #define R2_NHOOK (sizeof(repair_hooks)/sizeof(*repair_hooks))
 static unsigned repair_mask;
+
+static GameplayHook name_hook = {
+  0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}
+};
 
 static GameplayHook player_hooks[] = {
  {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
@@ -1746,6 +1768,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (names_active) gameplay_watchdog(&name_hook,1,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
@@ -2095,6 +2118,15 @@ static bool apply_patches_and_spot(HMODULE m, DWORD image_size) {
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
+  if (GetPrivateProfileIntW(L"rules",L"random_bot_names",0,g_tweakpath)==1) {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    unsigned seed = counter.LowPart ^ GetCurrentProcessId();
+    name_offset = seed & 255u;
+    name_step = ((seed >> 8) & 255u) | 1u;
+    names_active = gameplay_install((Addr)m,1,&name_hook,1,"bot_names");
+    if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
+  }
   p1_mod=(Addr)m;
   deploy_grace_ms=GetPrivateProfileIntW(L"operations",L"vehicle_spawn_grace_ms",5000,g_tweakpath);
   if (deploy_grace_ms>30000) deploy_grace_ms=5000;

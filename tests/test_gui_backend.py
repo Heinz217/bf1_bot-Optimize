@@ -253,6 +253,16 @@ class CompilerTests(unittest.TestCase):
         self.assertIn("dormant parameters", result["files"][engine.PATCH_FILE])
         self.assertEqual(result["row_count"], 93)
 
+    def test_random_bot_names_round_trip_and_old_presets(self):
+        config = engine.default_config()
+        del config["rules"]
+        self.assertFalse(self.round_trip(config)["config"]["rules"]["random_bot_names"])
+        config["rules"] = {"random_bot_names": True}
+        self.assertIn("random_bot_names=1", self.round_trip(config)["files"][engine.TWEAK_FILE])
+        existing = "[Rules]\r\nRandom_Bot_Names = 1 ; keep\r\nother=9\r\n"
+        disabled = engine.update_tweaks(existing, engine.default_config())
+        self.assertIn(existing.replace("= 1", "= 0"), disabled)
+
     def test_mortar_repo_deploy_rollback_preserve_bytes(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
             root = Path(temp)

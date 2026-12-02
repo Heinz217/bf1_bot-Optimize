@@ -56,6 +56,7 @@ const MODULE_META = {
 };
 
 const PARAM_LABELS = {
+  random_bot_names: "随机人机名",
   max_distance_m: "距离上限",
   contact_mode: "接触时长模式",
   min_targets: "最少敌方目标数",
@@ -770,6 +771,15 @@ function renderSpotAndModTab() {
 
   // 2. Proxy status card
   renderProxyStatusCard();
+
+  const rulesCard = document.getElementById("rulesCard");
+  rulesCard.innerHTML = `<div class="card-head"><div><h3>离线对局设置</h3><p class="muted">部署到游戏目录后，重启离线游戏生效。随机人机名需要配套的代理 DLL。</p></div></div>`;
+  const rulesList = document.createElement("div");
+  rulesList.className = "param-list";
+  for (const [key, spec] of Object.entries(app.schema.rules)) {
+    rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
+  }
+  rulesCard.appendChild(rulesList);
 
   // 3. Mod config card
   const modCard = document.getElementById("modConfigCard");

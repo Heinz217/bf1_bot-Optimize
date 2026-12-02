@@ -148,6 +148,10 @@ PARAMETERS = {
         "probe_retry_ticks": integer(8, 4, 30, "探测重试冷却基数（tick，实际带 +0..5 抖动）"),
     },
 }
+RULE_PARAMETERS = {
+    "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
+}
+
 SPOT_PARAMETERS = {
     "enable_auto_spot": boolean(True, "启用主动标记。文件缺少此键时代理默认关闭。"),
     "spot_infantry_range_m": integer(175, 30, 350, "步兵标记距离（米）"),
@@ -453,6 +457,7 @@ def default_config():
     return {
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
         "spot": defaults(SPOT_PARAMETERS),
+        "rules": defaults(RULE_PARAMETERS),
         "mod_config": {"bots": None, "mode": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "weapon_extensions": {},
         "mortar_enabled": True,
@@ -537,6 +542,7 @@ def normalize_config(config, extensions=None):
                 raise ConfigError(f"weapon_extensions.{key} requires {', '.join(missing)}")
             chosen[key] = True
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
+                rules=_normalize_fields(config.get("rules", {}), RULE_PARAMETERS, "rules"),
                 mod_config=_normalize_mod(config.get("mod_config", {})), weapon_extensions=chosen)
 
 
@@ -874,10 +880,14 @@ def _update_ini_section(text, root, target_section, bots):
     return bom + "".join(lines)
 
 
-def update_mortar(text, config):
+def update_tweaks(text, config):
     values = {"enabled": int(config["mortar_enabled"]),
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
-    return _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
+    text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
+    existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
+    rules = {key: (key, str(int(value))) for key, value in config["rules"].items()
+             if value != RULE_PARAMETERS[key]["default"] or key in existing}
+    return _update_ini_section(text, {}, "rules", rules)
 
 
 def _read_ini(path):
@@ -904,8 +914,15 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     mod = parse_mod_config(_read_ini(Path(mod_config_path))) if mod_config_path and Path(mod_config_path).is_file() else {}
     tweaks = patches_txt_path.with_name(TWEAK_FILE)
     mortar_enabled = True
+    rules = defaults(RULE_PARAMETERS)
+    seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "rules" and match and match[2].lower() == "random_bot_names":
+                key = match[2].lower()
+                if key not in seen_rules:
+                    rules[key] = _win32_int(_unquote(match[3]))
+                    seen_rules.add(key)
             if section != "mortar" or not match:
                 continue
             key, value = match[2].lower(), _unquote(match[3])
@@ -913,7 +930,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
-    config = normalize_config(dict(mortar_enabled=mortar_enabled, modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
     return config, len(rows)
 
 
@@ -949,6 +966,7 @@ def get_schema():
             for name, fields in PARAMETERS.items()
         },
         "spot": SPOT_PARAMETERS,
+        "rules": RULE_PARAMETERS,
         "mod_config": {
             "bots": integer(None, 0, 255, "人机数量。null 保留文件现有值。"),
             "mode": dict(type="string", default=None, choices=list(GAME_MODES),
@@ -1004,7 +1022,7 @@ def _preview_config(config, op):
             "\n", _line_ending(PATCHES / "all.json")
         ),
         SPOT_FILE: format_spot_ini(config["spot"]),
-        TWEAK_FILE: update_mortar("", config),
+        TWEAK_FILE: update_tweaks("", config),
         MOD_FILE: update_mod_config("", config["mod_config"]),
     }
     return dict(checked, config=config, files=files, diff=diff)
@@ -1115,7 +1133,7 @@ def save_repo(config):
             before = _snapshot(PATCHES, names)
             op.stage = "commit"
             desired = {name: preview["files"][name].encode("utf-8") for name in names if name != TWEAK_FILE}
-            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_mortar)
+            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_tweaks)
             changed = _commit(PATCHES, desired, before, op)
         op.emit("Repository configuration saved", saved=list(names), written=changed)
         return dict(saved=list(names), row_count=preview["row_count"])
@@ -1169,7 +1187,7 @@ def deploy_to_game_dir(config, game_dir, options=None):
             files = DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE)
             before = _snapshot(game_dir, files)
             desired = {name: preview["files"][name].encode("utf-8") for name in (PATCH_FILE, SPOT_FILE)}
-            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_mortar)
+            desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_tweaks)
             if write_config:
                 op.stage = "parse"
                 desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"]["mod_config"], update_mod_config)
