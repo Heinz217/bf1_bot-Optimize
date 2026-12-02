@@ -67,12 +67,12 @@ static void test_continued_legs(BYTE *record,uint64_t *now) {
     *(uint64_t *)(record+0xc54)=0;
     *(uint64_t *)(record+0xc68)=*now;
     SpotVec scratch;
-    assert(local_route_target(driver,&hull,&position,&objective,&scratch)==&objective);
+    assert(local_route_target(driver,&hull,&position,&objective,&scratch,NULL)==&objective);
     position=end;
-    assert(local_route_target(driver,&hull,&position,&objective,&scratch)==&objective); /* discarded, not completed */
+    assert(local_route_target(driver,&hull,&position,&objective,&scratch,NULL)==&objective); /* discarded, not completed */
     record[0xd4f]=0;
     ++record[0xc50];
-    assert(local_route_target(driver,&hull,&position,&objective,&scratch)==&objective);
+    assert(local_route_target(driver,&hull,&position,&objective,&scratch,NULL)==&objective);
     --record[0xc50];
   }
   assert(fabsf(initial-sqrtf(distance_xz2(position,objective))-88.0f)<0.004f);

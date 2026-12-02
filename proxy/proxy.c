@@ -1248,7 +1248,7 @@ static void vehicle_watchdog(void) {
 
 enum { R2_TAKEOVER, R2_PROMOTE, R2_UNSTUCK, R2_SPAWN, R2_REPUSH,
        R2_UNSTUCK_OK, R2_WAIT_CREW, R2_ABORT, R2_SHORT, R2_CREW_HOLD, R2_DRIVER_HOLD, R2_BOARD_CREW,
-       R2_REJOIN_REJECT, R2_CORNER_LEG, R2_ESCAPE_NO_PROGRESS, R2_NSTATS };
+       R2_REJOIN_REJECT, R2_CORNER_LEG, R2_ESCAPE_NO_PROGRESS, R2_SIDE_LEG, R2_NSTATS };
 static bool repair_unstuck, repair_ops;
 static unsigned repair_delay_ms;
 /* Unstuck tuning (bf1bot_tweaks.ini [vehicles]); defaults match the shipped INI. */
@@ -1285,10 +1285,10 @@ static void repair_summary(void) {
   for (unsigned i=0; i<R2_NSTATS; ++i) count[i] = InterlockedExchange(repair_counts+i, 0);
   plog("v35_stats takeover=%ld seat_promote=%ld veh_unstuck=%ld unstuck_ok=%ld wait_crew=%ld "
        "ops_spawn_override=%ld ops_repush=%ld unstuck_abort=%ld unstuck_short=%ld crew_route_grace=%ld driver_route_grace=%ld board_crew=%ld "
-       "rejoin_turn_reject=%ld corner_detour_leg=%ld escape_no_progress=%ld",
+       "rejoin_turn_reject=%ld corner_detour_leg=%ld escape_no_progress=%ld side_detour_leg=%ld",
        count[R2_TAKEOVER],count[R2_PROMOTE],count[R2_UNSTUCK],count[R2_UNSTUCK_OK],
        count[R2_WAIT_CREW],count[R2_SPAWN],count[R2_REPUSH],count[R2_ABORT],count[R2_SHORT],count[R2_CREW_HOLD],count[R2_DRIVER_HOLD],count[R2_BOARD_CREW],
-       count[R2_REJOIN_REJECT],count[R2_CORNER_LEG],count[R2_ESCAPE_NO_PROGRESS]);
+       count[R2_REJOIN_REJECT],count[R2_CORNER_LEG],count[R2_ESCAPE_NO_PROGRESS],count[R2_SIDE_LEG]);
 }
 
 static float distance_xz2(SpotVec a, SpotVec b) {
@@ -1478,6 +1478,13 @@ typedef struct {
   int goal, result;
   bool short_leg;
   SpotVec short_end;
+  SpotVec failed_from,failed_goal;
+  uint64_t failed_direct;
+  int first_side;
+  uint64_t wall_tick;
+  SpotVec wall_pos;
+  int wall_goal;
+  unsigned wall_retries;
   uint64_t reply_tick, progress_tick, first_hold[2];
 } RouteReply;
 static RouteReply route_reply[256];
@@ -1549,6 +1556,7 @@ static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick
   r->reply_tick=tick;
   r->result=result;
   r->short_leg=short_leg;
+  r->failed_direct=0;
   __atomic_store_n(corner_pending+bot,0,__ATOMIC_RELEASE);
   if (short_leg) memcpy(&r->short_end,record+0x3c,sizeof(r->short_end));
   ReleaseSRWLockExclusive(&route_reply_lock);
@@ -1556,6 +1564,37 @@ static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick
 
 static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
   remember_route_reply(record,bot,tick,result,false);
+}
+
+/* A physical-obstacle retry at 95d88..95ee8 releases the reservation, writes
+   a 1350-tick avoidance entry, clears both route indices and queues A* for
+   the next tick. Repeated retries at one location may still return full
+   routes. Let that next native planning pass check a side before resubmitting. */
+static void remember_wall_retry(BYTE *record,unsigned bot,const CrewSnapshot *hull,uint64_t tick) {
+  if ((Addr)record!=repair_mod+0x522d10+bot*0xf30 || !hull || hull->entity!=*(const Addr *)record ||
+      !isfinite(hull->pos.x) || !isfinite(hull->pos.z) ||
+      *(const uint64_t *)(record+0xc68)!=tick+1 || record[0xc95] || record[0xc97] || record[0xdc4] ||
+      record[0xea2] || record[0xea3] || record[0xf11] || record[0xd4d] || record[0xd4e]) return;
+  unsigned writes=*(const unsigned *)(record+0xd3c), kind=*(const unsigned *)(record+0xdf8);
+  if (!writes || (kind!=1 && kind!=4) ||
+      *(const uint64_t *)(record+0xd18+8*((writes-1)%3))!=tick+1350) return;
+  int goal=*(const int *)(record+0xc50);
+  unsigned generation=*(const unsigned *)(record+8),slot=*(const unsigned *)(record+0xdc0);
+  if (goal<0 || generation!=*(const unsigned *)(repair_mod+MOD_GENERATION)) return;
+  AcquireSRWLockExclusive(&route_reply_lock);
+  RouteReply *r=route_reply+bot;
+  if (r->entity==hull->entity && r->generation==generation && r->slot_key==slot &&
+      r->result>0 && r->goal==goal && tick>r->wall_tick) {
+    bool repeated=r->wall_tick && tick-r->wall_tick<=900 && r->wall_goal==goal &&
+                  distance_xz2(r->wall_pos,hull->pos)<4.0f;
+    r->wall_retries=repeated ? r->wall_retries+1 : 1;
+    r->wall_tick=tick;
+    r->wall_goal=goal;
+    r->wall_pos=hull->pos;
+    if (repeated && *(uint64_t *)(record+0xe88)>tick+1)
+      *(uint64_t *)(record+0xe88)=tick+1;
+  }
+  ReleaseSRWLockExclusive(&route_reply_lock);
 }
 
 /* Return an effective timestamp for this exit decision only. A repeated route
@@ -1603,11 +1642,15 @@ static uint64_t route_exit_stamp_calc(const BYTE *record, uint64_t progress, uin
   return stamp;
 }
 
+typedef struct { uint64_t tick,reply; unsigned generation,slot; int side; } LocalRetry;
+typedef BYTE (*LocalLeg)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
+typedef BYTE (*RouteTurn)(const SpotVec *,float,float,float,float,float,Addr);
+
 /* The stock driver asks for a local leg at most once per 30 ticks, while no
    waypoint remains. Its probe accepts targets up to 120 m away and validates
    at most the first 22 m against the grid, combat area and full hull. */
 static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull, const SpotVec *from,
-                                         const SpotVec *goal, SpotVec *intermediate) {
+                                         const SpotVec *goal, SpotVec *intermediate, LocalRetry *retry) {
   if (bot>=256) return goal;
   BYTE *record=(BYTE *)(repair_mod+0x522d10+bot*0xf30);
   uint64_t until,now;
@@ -1623,7 +1666,7 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
        search due on the tick that the hull reaches the partial end. */
     uint64_t due;
     memcpy(&due,record+0xc68,sizeof(due));
-    if (record[0xd4f] || now<due || now-due>30) return goal;
+    if (now<due || now-due>30) return goal;
   }
   memcpy(&entity,record,sizeof(entity));
   memcpy(&generation,record+8,sizeof(generation));
@@ -1639,16 +1682,41 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
     return goal;
   if (until) {
     if (reply.result!=0 || until-reply.reply_tick!=180) return goal;
-  } else if (!reply.short_leg || reply.goal!=objective || !(distance_xz2(*from,reply.short_end)<36.0f)) {
-    return goal;
   }
   float dx=goal->x-from->x, dz=goal->z-from->z;
   float distance2=dx*dx+dz*dz;
   if (!isfinite(distance2) || !isfinite(from->y) || !isfinite(goal->y)) return goal;
+  if (!until) {
+    if (retry && reply.wall_retries>=2 && now==reply.wall_tick+1 && objective==reply.wall_goal &&
+        distance_xz2(*from,reply.wall_pos)<4.0f && distance2>=14.0f*14.0f &&
+        !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
+      unsigned slot=(*(const unsigned *)(record+0xd3c)-1)%3;
+      SpotVec obstruction;
+      memcpy(&obstruction,record+0xce0+slot*sizeof(SpotVec),sizeof(obstruction));
+      float cross=(obstruction.x-from->x)*dz-(obstruction.z-from->z)*dx;
+      int away=cross>0 ? -1 : 1;
+      retry->side=(reply.wall_retries&1) ? -away : away;
+      return goal;
+    }
+    if (record[0xd4f] || !reply.short_leg || reply.goal!=objective || !(distance_xz2(*from,reply.short_end)<36.0f))
+      return goal;
+  }
   /* A failed search suppresses even a different objective while the hull
      stays within 12 m. Leave one native poll interval between retries. */
   if (until && objective!=reply.goal && now-reply.reply_tick>=30)
     memset(record+0xdd0,0,sizeof(until));
+  if (retry && until && objective==reply.goal && distance2>=14.0f*14.0f &&
+      !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
+    retry->tick=now;
+    retry->reply=reply.reply_tick;
+    retry->generation=generation;
+    retry->slot=slot_key;
+    if (reply.failed_direct && now>=reply.failed_direct && distance_xz2(*goal,reply.failed_goal)<1.0f &&
+        fabsf(goal->y-reply.failed_goal.y)<1.0f && distance_xz2(*from,reply.failed_from)<4.0f) {
+      uint64_t age=now-reply.failed_direct;
+      if (age>=30 && age<90) retry->side=age<60 ? reply.first_side : -reply.first_side;
+    }
+  }
   if (distance2<=120.0f*120.0f) return goal;
   /* Two native leg lengths keep the waypoint marked as partial. Interpolate
      height from the hull bottom, the same origin used in the native probe. */
@@ -1659,8 +1727,34 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   return isfinite(intermediate->y) ? intermediate : goal;
 }
 
-typedef BYTE (*LocalLeg)(unsigned,const CrewSnapshot *,const SpotVec *,const SpotVec *);
-typedef BYTE (*RouteTurn)(const SpotVec *,float,float,float,float,float,Addr);
+/* Only try a side after this hull failed to reach this goal along the direct
+   line. The existing local leg builder checks the grid, team combat area,
+   both edges of the hull and the driver's temporary obstacle list. */
+static BYTE side_route_leg(unsigned bot,const CrewSnapshot *hull,const SpotVec *from,const SpotVec *goal,
+                           int side, LocalLeg native) {
+  SpotVec low,high,facing;
+  memcpy(&low,(const BYTE *)hull+0x60,sizeof(low));
+  memcpy(&high,(const BYTE *)hull+0x70,sizeof(high));
+  memcpy(&facing,(const BYTE *)hull+0x40,sizeof(facing));
+  float width=fmaxf(fabsf(low.x),fabsf(high.x)),length=fmaxf(fabsf(low.z),fabsf(high.z));
+  if (!(width>=0.5f && width<=8 && length>=0.5f && length<=12 &&
+        high.y>low.y && isfinite(high.y) && isfinite(low.y) &&
+        isfinite(facing.x) && isfinite(facing.z) && hypotf(facing.x,facing.z)>0.1f)) return 0;
+  float dx=goal->x-from->x, dz=goal->z-from->z, distance=hypotf(dx,dz);
+  /* An 18 m diagonal stays inside the native 22 m limit. Shorten the
+     segment near the objective so its endpoint still makes progress. */
+  float scale=fminf(0.5f,12.7f/distance);
+  SpotVec pivot={from->x,from->y+low.y,from->z};
+  SpotVec end={from->x+scale*(dx+side*dz),pivot.y+scale*(goal->y-pivot.y),
+               from->z+scale*(dz-side*dx)};
+  RouteTurn turn=(RouteTurn)(repair_mod+0x3de10);
+  if (!turn(&pivot,width+0.15f,length+0.15f,high.y,-atan2f(facing.x,facing.z),
+            -atan2f(end.x-from->x,end.z-from->z),repair_mod+0xb61a0)) return 0;
+  if (!native(bot,hull,from,&end)) return 0;
+  ((BYTE *)(repair_mod+0x522d10+bot*0xf30))[0xd4f]=1;
+  repair_metric(R2_SIDE_LEG);
+  return 1;
+}
 
 static bool try_corner_leg(unsigned bot,const CrewSnapshot *hull,const SpotVec *from,LocalLeg native) {
   if (bot>=256 || !__atomic_load_n(corner_pending+bot,__ATOMIC_ACQUIRE)) return false;
@@ -1715,11 +1809,28 @@ static BYTE repair_local_route(unsigned bot, const CrewSnapshot *hull,
                                const SpotVec *from, const SpotVec *goal) {
   LocalLeg native=(LocalLeg)(repair_mod+0x13e340);
   SpotVec intermediate;
+  LocalRetry retry={0};
   bool detour=try_corner_leg(bot,hull,from,native);
   BYTE accepted=detour;
   if (!detour) {
-    goal=local_route_target(bot,hull,from,goal,&intermediate);
-    accepted=native(bot,hull,from,goal);
+    const SpotVec *direct=local_route_target(bot,hull,from,goal,&intermediate,&retry);
+    accepted=retry.side ? side_route_leg(bot,hull,from,goal,retry.side,native) : native(bot,hull,from,direct);
+    if (!accepted && !retry.side && retry.tick) {
+      AcquireSRWLockExclusive(&route_reply_lock);
+      RouteReply *r=route_reply+bot;
+      if (r->entity==hull->entity && r->generation==retry.generation && r->slot_key==retry.slot &&
+          r->reply_tick==retry.reply && r->result==0) {
+        SpotVec facing;
+        memcpy(&facing,(const BYTE *)hull+0x40,sizeof(facing));
+        float cross=facing.x*(goal->z-from->z)-facing.z*(goal->x-from->x);
+        r->failed_direct=retry.tick;
+        r->first_side=cross<0 ? -1 : 1;
+        r->failed_goal=*goal;
+        r->failed_from=*from;
+      }
+      ReleaseSRWLockExclusive(&route_reply_lock);
+    }
+    detour=retry.side || direct==&intermediate;
   }
   /* 13e7fd installs one actual waypoint on success. The A* reply hook never
      sees this path, so expose the delivered leg to the existing exit checks. */
@@ -1729,7 +1840,7 @@ static BYTE repair_local_route(unsigned bot, const CrewSnapshot *hull,
     uint64_t tick;
     memcpy(&owner,record,sizeof(owner));
     memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
-    if (owner==hull->entity) remember_route_reply(record,bot,tick,1,(detour || goal==&intermediate) && record[0xd4f]);
+    if (owner==hull->entity) remember_route_reply(record,bot,tick,1,detour && record[0xd4f]);
   }
   return accepted;
 }
@@ -1900,6 +2011,8 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   memcpy(&waypoint,r+0xc58,sizeof(waypoint));
   uint64_t tick, native_escape_until;
   memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
+  if (!routes && !waypoint && *(const uint64_t *)(r+0xc68)==tick+1)
+    remember_wall_retry(r,bot,hull,tick);
   memcpy(&native_escape_until,r+0xc80,sizeof(native_escape_until));
   if ((native_escape_until>tick || s->escapes.until || s->escapes.remember_until) &&
       hull && hull->entity==vehicle && isfinite(hull->pos.x) && isfinite(hull->pos.z))
