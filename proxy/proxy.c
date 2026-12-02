@@ -855,7 +855,7 @@ static SpotHook spot_hooks[] = {
 };
 #define SPOT_NHOOK (sizeof(spot_hooks) / sizeof(*spot_hooks))
 
-static unsigned char *spot_relay(Addr base) {
+static unsigned char *spot_relay(Addr base, size_t bytes) {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
   const Addr gran = si.dwAllocationGranularity;
@@ -863,8 +863,8 @@ static unsigned char *spot_relay(Addr base) {
   Addr end = (base <= UINTPTR_MAX - (Addr)0x70000000u) ? (base + (Addr)0x70000000u) : UINTPTR_MAX;
   MEMORY_BASIC_INFORMATION b;
   while (scan < end && VirtualQuery((void *)scan, &b, sizeof(b))) {
-    if (b.State == MEM_FREE && (Addr)b.BaseAddress + b.RegionSize - scan >= si.dwPageSize) {
-      unsigned char *p = VirtualAlloc((void *)scan, si.dwPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (b.State == MEM_FREE && (Addr)b.BaseAddress + b.RegionSize - scan >= bytes) {
+      unsigned char *p = VirtualAlloc((void *)scan, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
       if (p) return p;
     }
     Addr next = ((Addr)b.BaseAddress + b.RegionSize + gran - 1) & ~(gran - 1);
@@ -879,7 +879,7 @@ static bool spot_install_hooks(Addr mod) {
   GetSystemInfo(&si);
   for (unsigned i = 0; i < SPOT_NHOOK; i++)
     if (!spot_bytes(mod + spot_hooks[i].rva, spot_hooks[i].expect, 5)) return false;
-  unsigned char *relay = spot_relay(mod);
+  unsigned char *relay = spot_relay(mod,si.dwPageSize);
   if (!relay) return false;
   Addr pages[SPOT_NHOOK];
   DWORD prot[SPOT_NHOOK], old;
@@ -1175,7 +1175,7 @@ static bool vehicle_install_hooks(Addr mod) {
 
   SYSTEM_INFO si;
   GetSystemInfo(&si);
-  BYTE *relay = spot_relay(mod);
+  BYTE *relay = spot_relay(mod,si.dwPageSize);
   if (!relay) return false;
   /* Scan keeps the original CALL frame. Follow replaces CALL/test/jnz, so its entry RSP is pre-CALL. */
   static const BYTE scan[] =
@@ -1923,7 +1923,8 @@ static bool gameplay_install(Addr mod, unsigned mask, GameplayHook *hooks, unsig
     }
   SYSTEM_INFO si;
   GetSystemInfo(&si);
-  BYTE *relay=spot_relay(mod);
+  size_t relay_bytes=(size_t)count*256;
+  BYTE *relay=spot_relay(mod,relay_bytes);
   if (!relay) return false;
   unsigned pages=0;
   unsigned n=0;
@@ -1932,7 +1933,7 @@ static bool gameplay_install(Addr mod, unsigned mask, GameplayHook *hooks, unsig
     BYTE *dst=relay+256*i;
     size_t size=hooks[i].end-code;
     size_t index=hooks[i].slots-code;
-    if (256*i+size>si.dwPageSize || size>256 || index>size || (size-index)%8 || size-index>32) goto failed;
+    if (size>256 || index>size || (size-index)%8 || size-index>32) goto failed;
     memcpy(dst,code,size);
     Addr slots[4]={hooks[i].fn};
     for (unsigned j=1;j<(size-index)/8;++j)
@@ -1951,8 +1952,8 @@ static bool gameplay_install(Addr mod, unsigned mask, GameplayHook *hooks, unsig
     ++n;
   }
   DWORD old;
-  if (!VirtualProtect(relay,si.dwPageSize,PAGE_EXECUTE_READ,&old) ||
-      !FlushInstructionCache(GetCurrentProcess(),relay,si.dwPageSize)) goto failed;
+  if (!VirtualProtect(relay,relay_bytes,PAGE_EXECUTE_READ,&old) ||
+      !FlushInstructionCache(GetCurrentProcess(),relay,relay_bytes)) goto failed;
   repair_mod=mod;
   for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask) {
     BYTE *at=(BYTE *)mod+hooks[i].rva;

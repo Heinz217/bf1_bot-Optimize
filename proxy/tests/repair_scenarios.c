@@ -29,6 +29,20 @@ static void expect_pair(uint64_t raw, float throttle,float steer) {
   assert(p[0]==throttle && p[1]==steer);
 }
 
+static void test_second_relay_page(Addr mod) {
+  GameplayHook hooks[17]={0};
+  GameplayHook *last=hooks+16;
+  *last=repair_hooks[0];
+  memcpy((void *)(mod+last->rva),last->expect,last->len);
+  assert(gameplay_install(mod,last->feature,hooks,17,"test second relay page"));
+  int32_t offset;
+  memcpy(&offset,(void *)(mod+last->rva+1),sizeof(offset));
+  Addr target=mod+last->rva+5+offset;
+  MEMORY_BASIC_INFORMATION region;
+  assert(VirtualQuery((void *)target,&region,sizeof(region)) && region.Protect==PAGE_EXECUTE_READ);
+  assert(!memcmp((void *)target,last->code,(size_t)(last->slots-last->code)));
+}
+
 /* PID 45032, A7V driver 31: 0/0 route, then 22 points about 0.2 s after
    the search was queued, with last_advance still 17550. Use synthetic ticks
    beyond both native exit thresholds to exercise both decisions. */
@@ -69,6 +83,7 @@ int main(void) {
   *(uint64_t *)(mod+MOD_TICK)=1000;
   repair_delay_ms=2500;
   repair_mod=mod;
+  test_second_relay_page(mod);
   absjmp(mod+0x730c0,(Addr)not_boss);
   absjmp(mod+0x7d6a0,(Addr)ground);
   absjmp(mod+0x110a80,(Addr)discard);
