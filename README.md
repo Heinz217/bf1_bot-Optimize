@@ -191,6 +191,7 @@ bf1_bot-Optimize/
 - [变更记录（CHANGELOG）](docs/CHANGELOG.md)
 - [部署与打包说明](docs/部署说明.md)
 - [安装与回退说明](release/安装与回退说明.txt)
+- [人机卡住与重新部署-方案](docs/人机卡住与重新部署-方案.md)
 - [发布约定（Pre-release / 命名 / 正文要求）](docs/发布约定.md)
 - [本版说明与声明（发布页）](../../releases/latest)
 - [逆向与验证记录（v3.3）](docs/逆向与验证-v3.3.md)
