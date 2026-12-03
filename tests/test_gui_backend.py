@@ -521,11 +521,14 @@ class CompilerTests(unittest.TestCase):
             config["modules"]["mortar_nerf"]["team_limit"] = 4
             engine.save_repo(config)
             elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
-            expected = src.replace("= 1 ;", "= 0 ;").replace("=128", "=127") + elite_default.replace("\n", "\r\n")
+            aircraft_default = "[aircraft]\nfixed_aa_pause_ticks=24\n"
+            expected = (src.replace("= 1 ;", "= 0 ;").replace("=128", "=127")
+                        + aircraft_default.replace("\n", "\r\n") + elite_default.replace("\n", "\r\n"))
             self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)
             result = engine.deploy_to_game_dir(config, game)
-            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n" + elite_default.encode("ascii"))
+            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n"
+                             + aircraft_default.encode("ascii") + elite_default.encode("ascii"))
             self.assertEqual(engine.load_game_config(game)["config"], config)
             engine.rollback_backup(game, result["backup_id"])
             self.assertEqual(game_path.read_bytes(), before)

@@ -2,7 +2,19 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
-## v3.5-r9 — 2026-12-04（新增规则包：载具目标防抖）
+## v3.5-r10 - 2026-12-04（防空炮大幅削弱，代理上限放开到 31）
+
+- **需求**：人机操作的定点防空炮对空火力太强，需要大幅调低。
+- **机制**：代理侧 `fixed_aa_pause_ticks`（`[aircraft]` 段）控制"每 32 个模拟 tick 停火 N 个"，各炮位按人机编号错开；原代理把上限定死在 **16**（最多 50% 停火），超过 16 会被重置回 6。
+- **改动**：
+  - `proxy/proxy.c`：`if (aa_pause_ticks>16) aa_pause_ticks=6;` 改为 `>31`，上限放开到 **31/32**；
+  - 控制台新增 `aircraft.fixed_aa_pause_ticks` 参数（`0-31`，**默认 24**），部署时写入 `bf1bot_tweaks.ini` 的 `[aircraft]` 段；
+  - GUI「对局设置」页新增「防空炮强度」折叠区；`patches/bf1bot_tweaks.ini` 参考默认值同步为 24；
+  - `dinput8.dll` 重新编译（173,312 B，依赖仅 KERNEL32 + ucrtbase）。
+- **效果**：默认从 6/32（约 19% 停火）提升到 **24/32（75% 停火）**，持续火力约降到原版四分之一。
+- **验证**：仓库测试 53/53（同步更新 `test_mortar_repo_deploy_rollback_preserve_bytes` 期望内容）；引擎生成的 tweaks 含 `[aircraft] fixed_aa_pause_ticks=24`。**DLL 与游戏内效果尚未实机验证**。
+
+## v3.5-r9 - 2026-12-04（新增规则包：载具目标防抖） — 2026-12-04（新增规则包：载具目标防抖）
 
 ### 问题（苏瓦松行动，`runtime_8884`，MP_Fields/Breakthrough0，补丁基线 ok=113）
 

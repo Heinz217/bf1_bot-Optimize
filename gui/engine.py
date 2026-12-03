@@ -197,6 +197,11 @@ PERFORMANCE_PARAMETERS = {
         choices=("auto", "force", "all", "off")),
     "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片。"),
 }
+AIRCRAFT_PARAMETERS = {
+    "fixed_aa_pause_ticks": integer(24, 0, 31,
+        "定点防空炮对空射击时，每 32 个模拟 tick 里停火的 tick 数（各炮位按人机编号错开）。"
+        "0 为原版节奏，数值越大防空炮越弱；24 相当于削减约 75% 的持续火力。"),
+}
 INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
 def operations_ticket(minimum, description):
     """A ticket override: -1 keeps the stock value, otherwise the native 16-bit range."""
@@ -526,6 +531,7 @@ def default_config():
         # _pin_elite() because the feature is withdrawn from the console.
         "elite_kits": defaults(ELITE_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
+        "aircraft": defaults(AIRCRAFT_PARAMETERS),
         "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "map_list": {"mode": None},
         "operations": defaults(OPERATIONS_PARAMETERS),
@@ -657,6 +663,7 @@ def normalize_config(config, extensions=None):
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
                 rules=rules, elite_kits=_pin_elite(_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits")),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
+                aircraft=_normalize_fields(config.get("aircraft", {}), AIRCRAFT_PARAMETERS, "aircraft"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
                 mod_config=_normalize_mod(config.get("mod_config", {})),
                 map_list=_normalize_map_list(config.get("map_list", {})), weapon_extensions=chosen)
@@ -1092,6 +1099,8 @@ def update_tweaks(text, config):
     values = {"enabled": int(config["mortar_enabled"]),
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
     text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
+    aircraft = {key: (key, str(value)) for key, value in config["aircraft"].items()}
+    text = _update_ini_section(text, {}, "aircraft", aircraft)
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
     rules = {key: (key, str(int(value)) if isinstance(value, bool) else str(value)) for key, value in config["rules"].items()
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
@@ -1143,9 +1152,14 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     elite = defaults(ELITE_PARAMETERS)
     seen_elite = set()
     performance = {}
+    aircraft = {}
     seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "aircraft" and match:
+                key, value = match[2].lower(), _unquote(match[3])
+                if key in AIRCRAFT_PARAMETERS and INTEGER_TEXT.fullmatch(value):
+                    aircraft[key] = min(AIRCRAFT_PARAMETERS[key]["max"], max(AIRCRAFT_PARAMETERS[key]["min"], int(value)))
             if section == "performance" and match and match[2].lower() not in performance:
                 key = match[2].lower()
                 if key == "spread_infantry_path_work":
@@ -1192,7 +1206,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
-    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance,
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance, aircraft=aircraft,
                                    operations=operations, modules=modules, spot=spot, mod_config=mod,
                                    map_list=map_list, weapon_extensions=selected), extensions)
     return config, len(rows)
@@ -1301,6 +1315,7 @@ def get_schema():
         "spot": SPOT_PARAMETERS,
         "rules": RULE_PARAMETERS,
         "performance": PERFORMANCE_PARAMETERS,
+        "aircraft": AIRCRAFT_PARAMETERS,
         "operations": OPERATIONS_PARAMETERS,
         "mod_config": {
             "bots": integer(None, 0, 255, "写入 [Bots] Count 的初始人机数量。null 保留文件现有值。"),

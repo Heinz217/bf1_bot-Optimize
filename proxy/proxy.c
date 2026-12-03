@@ -3035,7 +3035,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
   } else plog("bot_names enabled=0");
   aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
-  if (aa_pause_ticks>16) aa_pause_ticks=6;
+  if (aa_pause_ticks>31) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
   if (GetPrivateProfileIntW(L"vehicles",L"enable_bl9_howitzer",1,g_tweakpath)==1) {
     bl9_active=gameplay_install((Addr)m,1,bl9_hooks,BL9_NHOOK,"bl9_howitzer");
