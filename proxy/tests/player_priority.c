@@ -13,6 +13,8 @@ static Addr seat_slots[3], seat_objects[3], vehicle=0x777700;
 static unsigned nseats, exits, entries, team_calls, team_capacity=1;
 static bool deny_team, deny_seat;
 static bool deny_assignment, deny_squad_leave, require_no_squad;
+static unsigned refuse_assign_left;   /* reject the next transfers to refuse_assign_bot */
+static Addr refuse_assign_bot;
 static unsigned assignment_calls,squad_changes;
 static Addr server_slots[255];
 static bool simulate_teams, reenter_engine;
@@ -48,7 +50,10 @@ static void issue_exit(unsigned i,unsigned action) {
   ++exits;
 }
 static BYTE enabled_byte(Addr a) { return *(BYTE *)a; }
-static void assign(Addr p,unsigned team) { *(unsigned *)(p+0x1c34)=team; }
+static void assign(Addr p,unsigned team) {
+  if (refuse_assign_left && (!refuse_assign_bot || p==refuse_assign_bot)) { --refuse_assign_left; return; }
+  *(unsigned *)(p+0x1c34)=team;
+}
 static void reconcile_assignment(Addr p,unsigned team) {
   if (p==human) {
     ++assignment_calls;
@@ -602,6 +607,38 @@ static void test_full_teams(void) {
   assert(census[1]==32 && census[2]==32 && spot_int(human+0x1c34)==1);
   assert(BOT_TEAMS[62]==1 && !accepted_replies && failed_replies==1);
   assert(player_bot_limit(wanted_count,254,255,census)==63);
+
+  /* A restore the setter refuses must be retried instead of being dropped with
+     the request: the tail returns to its own team and the per-bot index with it. */
+  setup_lobby(1,false); hold_removal=true;
+  Addr stalled=BOT_TABLE[62];
+  assert(select_team(2)==2);
+  for (unsigned i=0;i<400 && !team_pending.shrinking;i++) team_frame();
+  assert(team_pending.shrinking && spot_int(stalled+0x1c34)==2 && BOT_TEAMS[62]==2);
+  refuse_assign_bot=stalled; refuse_assign_left=1;
+  for (unsigned i=0;i<400 && team_pending.player;i++) team_frame();
+  refuse_assign_bot=0;
+  assert(!team_pending.player && failed_replies==1);
+  frames(90);
+  assert(!team_unwind.active && spot_int(stalled+0x1c34)==1 && BOT_TEAMS[62]==1);
+  assert_roster(census);
+  assert(census[1]==32 && census[2]==32 && spot_int(human+0x1c34)==1);
+  assert(player_bot_limit(wanted_count,254,255,census)==63);
+
+  /* A setter that keeps refusing lets the record expire, but the per-bot index
+     is synchronised with the team the bot is actually on. */
+  setup_lobby(1,false); hold_removal=true;
+  stalled=BOT_TABLE[62];
+  assert(select_team(2)==2);
+  for (unsigned i=0;i<400 && !team_pending.shrinking;i++) team_frame();
+  assert(team_pending.shrinking && spot_int(stalled+0x1c34)==2);
+  BOT_TEAMS[62]=1;                          /* stale bookkeeping, as a lost restore leaves it */
+  refuse_assign_bot=stalled; refuse_assign_left=1000;
+  for (unsigned i=0;i<400 && team_pending.player;i++) team_frame();
+  for (unsigned i=0;i<1500 && team_unwind.active;i++) team_frame();
+  refuse_assign_bot=0; refuse_assign_left=0;
+  assert(!team_unwind.active && spot_int(stalled+0x1c34)==2 && BOT_TEAMS[62]==2);
+  hold_removal=false;
 
   setup_lobby(1,false);
   assert(select_team(2)==2 && select_team(1)==1);
