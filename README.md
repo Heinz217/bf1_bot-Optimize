@@ -62,17 +62,19 @@
 1. 完全退出游戏（含 `BF1OFFLINE.exe` 及其控制台窗口）。
 2. 前往 [Releases](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases) 下载最新压缩包并**完整解压**。
 3. 双击 `一键安装.bat`：脚本会自动定位游戏目录、将原版 `dinput8.dll` 重命名为 `bf1bot.dll`、备份旧文件并校验复制结果（升级时保留已有 INI 配置）。
-4. 启动 `BF1OFFLINE.exe`。
+4. 双击解压目录里的 `启动离线游戏.bat`。它会读取游戏中已部署的设置，开启精英兵时会带上对应的 Frosty 方案。
 
 ### 方式二：使用本地 Web 配置台
-需要 **Python 3.10 或更高版本**（3.10 起即可，不需要 `pip` 任何第三方包）。双击 `gui/launch_gui.bat`，或运行：
+完整解压 Windows x64 发布包，双击顶层的 `参数控制台.bat` 即可。发布包自带 Python 运行时。若浏览器未自动打开，可复制控制台显示的本机地址。
+
+使用源码时需要 Python 3.10 或更高版本。也可以在仓库根目录运行以下命令。
 
 ```powershell
-python gui/server.py --port 18765
+.\gui\launch_gui.bat --port 18765
 ```
 
 
-> 解释器低于 3.10 时，配置台会直接打印一行中文提示（含当前版本与解释器路径）后退出，不再抛出 ImportError 堆栈。发布包自带 Python 运行时，双击「参数控制台.bat」即可，无需自备 Python。
+源码启动时若提示 Python 版本过低，可按窗口中显示的解释器路径检查本机环境。
 
 如需部署仓库外部编译好的 `dinput8.dll`，可传入路径：
 
@@ -84,16 +86,21 @@ python gui/server.py --port 18765
 
 #### 分别控制人机与玩家的精英兵部署
 
-在控制台「对局设置 → 精英兵」分别勾选人机和玩家权限，部署配置后，点击控制台的「启动游戏」。两项都关闭时沿用原启动方式。职业、每队名额和冷却只限制人机，不限制玩家。
+在配置台「对局设置 → 精英兵」勾选人机或玩家，再将配置部署到游戏目录。开启玩家选项后，在部署地图底部的职业栏选择「战壕奇兵」等精英职业，下方会显示该职业的整套装备。每队名额、职业名单和冷却仅对人机生效。
 
-**首次准备**：在 Frosty Mod Manager 中复制平时使用的方案，保留原模组与顺序，另建并分别应用以下两个方案。完整补丁包的资源位于 `Frosty/Mods/`。
+首次使用时，从发布包的 `Frosty/Mods` 取用精英兵资源。若包中只有导出工具，双击 `准备精英兵资源.bat`，选择 Frosty Editor 1.0.6.3 和完整游戏目录，即可生成两个资源包。也可在 Frosty Editor 的 Tools 菜单使用 `BF1EliteDeploy.dll` 导出。
 
-- `BF1Bot-Elite-AI`：追加 `BF1-Bot-Elite-Deploy.fbmod`。
-- `BF1Bot-Elite-Player`：追加人机包和 `BF1-Player-Elite-Menu.fbmod`。是否允许人机部署仍由人机开关决定。
+在 Frosty Mod Manager 中复制平时使用的方案，保留原模组及顺序，按照下表加入资源并应用。玩家职业栏需要 **1.2.0 或更高版本**。两项全开时两个包须同版。仅启用人机的既有 1.1.0 方案仍可使用。
 
-从源码生成资源时，将 `BF1EliteDeploy.dll` 放入 Frosty Editor 1.0.6.3 的 Plugins 目录，用本机 BF1 数据打开空白工程，选择 **Tools → Export BF1 bot elite deployment...**。一次导出两个包。
+| 配置台勾选项 | Frosty 方案名 | 追加的资源包 |
+| --- | --- | --- |
+| 仅人机 | `BF1Bot-Elite-AI` | `BF1-Bot-Elite-Deploy.fbmod` |
+| 仅玩家 | `BF1Bot-Elite-Player` | `BF1-Player-Elite-Menu.fbmod` |
+| 人机和玩家 | `BF1Bot-Elite-Both` | 上述两个包 |
 
-实机判断：玩家从部署界面选精英兵并重生后应持有对应装备；人机以当局补丁日志的同一条 `stage=spawned`、`primary_verified=1` 为准。仅出现 `stage=blueprint_selected` 不算成功。
+从 12.3 优化版升级时，请在 Frosty 中替换旧的 1.0 资源包并重新应用方案。双击发布包的 `启动离线游戏.bat` 或在配置台点击「启动游戏」，均会加载该方案。自定义方案名也可识别。有多个匹配时可使用表中的名称指定要启动的那一份。
+
+人机名额设为 0 或职业全未勾选时，按关闭人机处理。两项都关闭时，配置台直接启动 `BF1OFFLINE.exe`。需要暂时跳过精英兵资源方案时，可在部署页点击「按原方式启动本次游戏」。
 
 「随机人机名」在同一页的离线规则中开启。部署并重启游戏后，新建 AI 会显示本局的呼号。同一名册位置的呼号在本次游戏进程中固定。
 
@@ -141,10 +148,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
 
 构建脚本会静态链接生成仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll` 的代理 DLL，并自动通过 `objdump` 校验导入表及 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准导出符号。
 
-征服分数插件单独编译，使用 Frosty Editor 1.0.6.3 目录内的 SDK。以下命令生成 `BF1ConquestScore.dll`：
+两个 Frosty 插件使用 Frosty Editor 1.0.6.3 随附的 SDK。精英兵插件还会读取编辑器自带的 MeshSetPlugin 和 AtlasTexturePlugin，用于解析装备依赖。以下命令分别生成 `BF1ConquestScore.dll` 和 `BF1EliteDeploy.dll`。
 
 ```powershell
 .\tools\conquest\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
+.\tools\elite_deploy\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
 ```
 
 ---

@@ -24,7 +24,7 @@
         </div>
         <div class="brand-text">
           <div class="brand-title">BF1BOT AI 战术配置台</div>
-          <div class="brand-sub" id="brandSub">BF1BOT v0.3 · v3.5（113 条热补丁 + 原生标记）</div>
+          <div class="brand-sub" id="brandSub">正在读取配置台版本…</div>
         </div>
       </div>
 
@@ -32,13 +32,13 @@
         <label class="sr-only" for="quickPresetSelect">快速预设</label>
         <select id="quickPresetSelect" class="select-compact" title="选择预设配置"></select>
         <button id="btnApplyPreset" class="btn btn-ghost btn-sm" type="button">套用预设</button>
-        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="恢复 v3.5 默认 113 条与标准标记参数">恢复默认</button>
+        <button id="btnResetDefault" class="btn btn-ghost btn-sm" type="button" title="载入当前版本的默认配置">恢复默认</button>
       </div>
 
       <div class="topbar-actions">
         <span id="targetHint" class="target-hint">正在识别游戏目录…</span><div class="status-cluster">
           <span class="pill pill-neutral" id="pillValidation">校验中…</span>
-          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 113 条</span>
+          <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- 条</span>
           <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
         </div>
         <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到补丁包</button>
@@ -167,7 +167,7 @@
             </div>
           </div>
           <div class="sidebar-meta">
-            <span id="configSourceBadge">来源: 读取中</span>
+            <span id="configSourceBadge">正在读取配置</span>
             <span id="dirtyIndicator" class="dirty-dot hidden">未保存修改</span>
           </div>
         </div>
@@ -202,7 +202,7 @@
             <div class="section-title-row">
               <div>
                 <h2>单兵枪械与投掷物扩展槽位</h2>
-                <p>从 <code>patches/extensions/</code> 读取附加规则包。</p>
+                <p>从 <code id="extensionsPath">extensions/</code> 读取附加规则包。</p>
               </div>
             </div>
             <div class="ext-grid" id="weaponExtensionsGrid"></div>
@@ -358,6 +358,7 @@
               <button id="btnInspectDir" class="btn btn-secondary" type="button">扫描目录</button>
               <button id="btnLoadFromGame" class="btn btn-ghost" type="button">从游戏读取配置</button>
             </div>
+            <div id="configReadWarning" class="module-callout callout-warn hidden" role="status"></div>
 
 <details class="fold" ><summary>部署选项</summary>
 <div class="deploy-options">
@@ -374,8 +375,10 @@
 </details>
             <div class="deploy-actions">
               <button id="btnDeployGame" class="btn btn-primary" type="button">一键部署</button>
+              <button id="btnLaunchOriginal" class="btn btn-secondary" type="button" title="本次直接启动 BF1OFFLINE.exe，保留已部署的精英兵设置">按原方式启动本次游戏</button>
               <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
+            <div id="eliteProfileStatus" class="module-callout hidden" role="status"></div>
           </div>
 
 

@@ -173,12 +173,14 @@ const CAVE_COLORS = {
 const app = {
   schema: null,
   config: null,
+  configDir: "",
   savedSignature: "",
   presets: [],
   preview: null,
   proxyStatus: null,
   gameDir: "",
   inspectData: null,
+  inspectRequest: 0,
   appLogs: null,
   activeTab: "weapons",
   activePreviewFile: "bf1bot_patches.txt",
@@ -317,6 +319,19 @@ function showGlobalBanner(messages) {
 function updateDirtyIndicator() {
   const dirty = JSON.stringify(app.config) !== app.savedSignature;
   document.getElementById("dirtyIndicator").classList.toggle("hidden", !dirty);
+}
+
+function setConfigSource(source, gameDir = "") {
+  const badge = document.getElementById("configSourceBadge");
+  const label = source === "game" ? "游戏目录" : source === "baseline" ? "内置基线" : app.configDir + "/";
+  badge.textContent = "配置来源 · " + label;
+  badge.title = source === "game" ? gameDir : label;
+}
+
+function showReadWarning(message = "") {
+  const warning = document.getElementById("configReadWarning");
+  warning.textContent = message;
+  warning.classList.toggle("hidden", !message);
 }
 
 function switchTab(tabId) {
@@ -1031,12 +1046,13 @@ function renderSpotAndModTab() {
 
   const eliteCard = document.getElementById("eliteCard");
   eliteCard.innerHTML = `
-    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">分别选择谁可以直接部署。修改后点「一键部署」，再从控制台启动游戏。</p></div></div>
-    <details class="fold"><summary>首次准备：Frosty 资源方案</summary>
-      <p>如果本机还没有方案，在 Frosty Mod Manager 中复制平时使用的模组组合，保留原有模组和顺序。使用补丁包 Frosty/Mods 下的两个文件：</p>
-      <ul><li><code>BF1Bot-Elite-AI</code>：只追加 BF1-Bot-Elite-Deploy.fbmod。</li>
-      <li><code>BF1Bot-Elite-Player</code>：追加上述人机包和 BF1-Player-Elite-Menu.fbmod。</li></ul>
-      <p>按上述名称分别应用方案，生成 ModData 后即可在这里切换。两项都关闭时沿用原启动方式。</p>
+    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">玩家在游戏部署界面的职业栏中选择精英兵，与突击兵、医疗兵等常规职业同一排。修改开关后点「一键部署」。</p></div></div>
+    <details class="fold"><summary>首次准备 Frosty 资源方案</summary>
+      <p>双击补丁包顶层的「准备精英兵资源.bat」查看准备步骤。使用配套的 1.2.0 资源，在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组和顺序。</p>
+      <ul><li>只开人机时，给 <code>BF1Bot-Elite-AI</code> 追加 <code>BF1-Bot-Elite-Deploy.fbmod</code>。</li>
+      <li>只开玩家时，给 <code>BF1Bot-Elite-Player</code> 追加 <code>BF1-Player-Elite-Menu.fbmod</code>。</li>
+      <li>同时开启时，给 <code>BF1Bot-Elite-Both</code> 追加两个包。</li></ul>
+      <p>人机名额设为 0 或职业全未勾选时，按关闭人机处理。在 Frosty 中应用方案后即可从配置台启动。两项都关闭时沿用原启动方式。需要暂时跳过方案时，可在部署页点「按原方式启动本次游戏」。</p>
     </details>`;
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
@@ -1457,6 +1473,27 @@ function renderCodePreview() {
 }
 
 /* ---------- Rendering: Game Directory Inspection & Backups ---------- */
+function renderEliteProfile(profile) {
+  const status = document.getElementById("eliteProfileStatus");
+  status.className = "module-callout";
+  if (!profile) {
+    status.textContent = "";
+    status.classList.add("hidden");
+  } else if (profile.enabled == null) {
+    status.classList.add("callout-warn");
+    status.textContent = "无法检查游戏中的精英兵设置。" + (profile.error || "");
+  } else if (!profile.enabled) {
+    status.textContent = "当前部署无需精英兵资源，启动游戏将使用原资源。";
+  } else if (profile.ready) {
+    status.classList.add("callout-ok");
+    status.textContent = profile.profile ? "精英兵资源已就绪。启动游戏将使用 " + profile.profile + "。" : "精英兵资源已就绪。";
+  } else {
+    status.classList.add("callout-warn");
+    status.textContent = "精英兵开关已保存，资源尚未就绪。" +
+      (profile.error || "请运行补丁包中的「准备精英兵资源.bat」准备方案。") + " 完成后请重新扫描。";
+  }
+}
+
 function renderGameInspection() {
   const d = app.inspectData;
   const grid = document.getElementById("gameFilesGrid");
@@ -1466,7 +1503,17 @@ function renderGameInspection() {
   const backupPill = document.getElementById("backupCountPill");
   const logSel = document.getElementById("runtimeLogSelect");
 
-  if (!d) return;
+  renderEliteProfile(d?.elite_profile);
+  if (!d) {
+    statusPill.textContent = "未扫描";
+    statusPill.className = "pill pill-neutral";
+    grid.textContent = "请扫描当前游戏目录。";
+    backupsEl.textContent = "扫描后显示当前目录的备份。";
+    backupPill.textContent = "—";
+    logBox.classList.add("hidden");
+    logSel.replaceChildren();
+    return;
+  }
   const hasExe = d.files["BF1OFFLINE.exe"]?.exists;
   const hasBot = d.files["bf1bot.dll"]?.exists;
   statusPill.textContent = hasExe && hasBot ? "已识别游戏目录" : "部分核心文件缺失";
@@ -1491,17 +1538,35 @@ function renderGameInspection() {
       : "未启用";
     const sc = pl.spot_config
       ? `步${pl.spot_config.inf}m / 车${pl.spot_config.veh}m / AA${pl.spot_config.aa}m · 冷却 ${pl.spot_config.bot_cd}/${pl.spot_config.target_cd}ms`
-      : "默认 v3.3";
+      : "本次日志未记录";
     const ss = pl.spot_stats
       ? `总计 ${pl.spot_stats.total}（步 ${pl.spot_stats.infantry} / 车 ${pl.spot_stats.vehicle} / AA ${pl.spot_stats.aa}）`
       : "暂无采样";
+    const version = pl.revision ? "revision " + pl.revision : pl.version || "build " + (pl.build ?? "?");
     logBox.innerHTML = `
-      <div><strong>最新代理日志（PID ${escapeHtml(pl.pid ?? "?")} · ${escapeHtml(pl.version || "build " + (pl.build ?? "?"))}）</strong></div>
+      <div><strong>最新代理日志（PID ${escapeHtml(pl.pid ?? "?")} · ${escapeHtml(version)}）</strong></div>
       <div>Watchdog：<code>${escapeHtml(wd)}</code> · 还原告警：<code>${pl.reverted.length}</code></div>
       <div>标记钩子：<code>${escapeHtml(sh)}</code> · 引擎：<code>${escapeHtml(pl.spot_engine || "—")}</code></div>
       <div>生效参数：<code>${escapeHtml(sc)}</code></div>
       <div>最新标记统计：<code>${escapeHtml(ss)}</code></div>
     `;
+    const arg = pl.elite_startup?.data_path_arg;
+    if (arg != null) {
+      const line = document.createElement("div");
+      line.textContent = Number(arg) === 0
+        ? "本次游戏启动未传入 Frosty 资源目录（data_path_arg=0）。"
+        : `本次游戏启动已传入 Frosty 资源目录（data_path_arg=${arg}）。`;
+      logBox.appendChild(line);
+    }
+    const missing = pl.elite_deployment?.companion_missing_mask;
+    if (missing != null) {
+      const line = document.createElement("div");
+      const classes = Object.values(app.schema.elite_kits.classes.choices)
+        .filter((_, i) => Number(missing) & (1 << i));
+      line.textContent = `精英兵部署记录的缺少资源掩码 companion_missing_mask=${missing}` +
+        (classes.length ? `（${classes.join("、")}）。` : "。");
+      logBox.appendChild(line);
+    }
   } else {
     logBox.classList.add("hidden");
   }
@@ -1528,7 +1593,14 @@ function renderGameInspection() {
             backup_id: bk.id,
           });
           toast(`已回滚至备份 ${res.backup_id}`);
-          await inspectGameDir(d.game_dir);
+          if (JSON.stringify(app.config) === app.savedSignature) {
+            const state = await api("GET", "/api/state");
+            if (state.game_dir === d.game_dir && JSON.stringify(app.config) === app.savedSignature) {
+              useLoadedConfig(state.config, state.config_source, d.game_dir);
+              showReadWarning(state.load_error);
+            }
+          }
+          await inspectGameDir(d.game_dir, { notify: false });
         } catch (err) {
           toast(err.message, "danger");
         }
@@ -1745,33 +1817,70 @@ function showTarget(dir) {
   hint.title = hint.textContent;
 }
 
-async function inspectGameDir(dir, announce = true) {
+function useLoadedConfig(config, source, dir) {
+  app.config = config;
+  app.savedSignature = JSON.stringify(config);
+  setConfigSource(source, dir);
+  showReadWarning();
+  renderAllControls();
+  schedulePreview();
+}
+
+async function readGameConfig(dir, keepEdits = false) {
+  const input = document.getElementById("gameDirInput");
+  const entered = input.value.trim();
+  const res = await api("POST", "/api/game-dir/load", { game_dir: dir });
+  if (input.value.trim() !== entered || (keepEdits && JSON.stringify(app.config) !== app.savedSignature)) return false;
+  app.gameDir = res.game_dir;
+  input.value = res.game_dir;
+  useLoadedConfig(res.config, "game", res.game_dir);
+  return true;
+}
+
+async function inspectGameDir(dir, { readExisting = false, notify = true } = {}) {
   if (!dir || !dir.trim()) {
     toast("请先输入游戏根目录路径", "warn");
     return;
   }
+  const input = document.getElementById("gameDirInput");
+  const entered = input.value.trim();
+  const request = ++app.inspectRequest;
   try {
     const data = await api("POST", "/api/game-dir/inspect", { game_dir: dir.trim() });
+    if (request !== app.inspectRequest || input.value.trim() !== entered) return;
+    const changedDir = app.gameDir !== data.game_dir;
     app.gameDir = data.game_dir;
-    document.getElementById("gameDirInput").value = data.game_dir;
+    input.value = data.game_dir;
     showTarget(data.game_dir);
     app.inspectData = data;
     const proxy = document.getElementById("chkCopyProxyDll");
     if (!proxy.dataset.userChoice && !proxy.disabled) proxy.checked = data.proxy_update_available;
     renderGameInspection();
-    if (announce) toast("游戏目录扫描完成");
+    if (readExisting && changedDir && data.files["bf1bot_patches.txt"]?.exists) {
+      if (JSON.stringify(app.config) === app.savedSignature && await readGameConfig(data.game_dir, true)) {
+        toast("已扫描游戏目录并载入已部署的配置");
+      } else if (request === app.inspectRequest && input.value.trim() === data.game_dir) {
+        toast("已扫描目录。页面保留了正在编辑的设置，可点「从游戏读取配置」载入已部署的版本。", "warn");
+      }
+    } else if (notify) {
+      toast("游戏目录扫描完成");
+    }
   } catch (err) {
+    if (request !== app.inspectRequest) return;
+    showReadWarning(err.message);
     toast(err.message, "danger");
   }
 }
 
 async function saveToRepo() {
+  const signature = JSON.stringify(app.config);
   try {
     const res = await api("POST", "/api/save-repo", { config: app.config });
-    app.savedSignature = JSON.stringify(app.config);
+    app.savedSignature = signature;
     updateDirtyIndicator();
-    document.getElementById("configSourceBadge").textContent = "来源: 补丁包";
-    toast(`已保存到补丁包（共 ${res.row_count} 条补丁 + 标记及 tweaks 配置）`);
+    setConfigSource("repo");
+    showReadWarning();
+    toast(`已保存到 ${app.configDir}/（共 ${res.row_count} 条补丁及配置）`);
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1785,6 +1894,7 @@ async function deployToGame() {
     toast("请先填写目标游戏根目录后再部署", "warn");
     return;
   }
+  const signature = JSON.stringify(app.config);
   try {
     const proxy = document.getElementById("chkCopyProxyDll");
     const res = await api("POST", "/api/game-dir/deploy", {
@@ -1793,8 +1903,19 @@ async function deployToGame() {
       write_mod_config: document.getElementById("chkWriteModConfig").checked,
       copy_proxy_dll: proxy.dataset.userChoice ? proxy.checked : undefined,
     });
-    toast(`部署成功！已写入 ${res.written.join(", ")}（备份 ID: ${res.backup_id}）`);
-    await inspectGameDir(res.game_dir, false);
+    app.savedSignature = signature;
+    updateDirtyIndicator();
+    setConfigSource("game", res.game_dir);
+    showReadWarning();
+    app.gameDir = res.game_dir;
+    document.getElementById("gameDirInput").value = res.game_dir;
+    renderEliteProfile(res.elite_profile);
+    if (res.elite_profile && !res.elite_profile.ready) {
+      toast("配置已部署，精英兵资源尚未就绪。请查看部署按钮下方的检查结果。", "warn");
+    } else {
+      toast(`配置已部署（备份 ${res.backup_id}）。`);
+    }
+    await inspectGameDir(res.game_dir, { notify: false });
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1842,23 +1963,28 @@ function bindEvents() {
   document.getElementById("btnQuickDeploy").addEventListener("click", deployToGame);
 
   const launch = document.getElementById("btnLaunchGame");
-  launch.addEventListener("click", async () => {
+  const launchOriginal = document.getElementById("btnLaunchOriginal");
+  async function launchGame(originalResources) {
     if (!app.gameDir || document.getElementById("gameDirInput").value.trim() !== app.gameDir) {
       switchTab("deploy");
       document.getElementById("gameDirInput").focus();
       toast("请先扫描要启动的游戏目录", "warn");
       return;
     }
-    launch.disabled = true;
+    launch.disabled = launchOriginal.disabled = true;
     try {
-      await api("POST", "/api/game/launch", {});
-      toast("已请求启动离线游戏");
+      const {profile} = await api("POST", "/api/game/launch", {
+        game_dir: app.gameDir, original_resources: originalResources,
+      });
+      toast(profile ? `已请求使用 ${profile} 启动离线游戏` : "已请求按原方式启动离线游戏");
     } catch (err) {
       toast(err.message, "danger");
     } finally {
-      launch.disabled = false;
+      launch.disabled = launchOriginal.disabled = false;
     }
-  });
+  }
+  launch.addEventListener("click", () => launchGame(false));
+  launchOriginal.addEventListener("click", () => launchGame(true));
 
   // Quick weapon toolbar buttons
   document.getElementById("btnToggleBanMortar").addEventListener("click", () => {
@@ -1926,8 +2052,16 @@ function bindEvents() {
   });
 
   // Game dir actions
+  document.getElementById("gameDirInput").addEventListener("input", (event) => {
+    app.inspectRequest++;
+    if (app.inspectData && event.target.value.trim() !== app.inspectData.game_dir) {
+      app.inspectData = null;
+      showReadWarning();
+      renderGameInspection();
+    }
+  });
   document.getElementById("btnInspectDir").addEventListener("click", () => {
-    inspectGameDir(document.getElementById("gameDirInput").value);
+    inspectGameDir(document.getElementById("gameDirInput").value, { readExisting: true });
   });
   document.getElementById("btnLoadFromGame").addEventListener("click", async () => {
     const dir = document.getElementById("gameDirInput").value.trim();
@@ -1936,12 +2070,12 @@ function bindEvents() {
       return;
     }
     try {
-      const res = await api("POST", "/api/game-dir/load", { game_dir: dir });
-      app.config = res.config;
-      renderAllControls();
-      schedulePreview();
-      toast("已从游戏目录载入当前生效配置");
+      if (await readGameConfig(dir)) {
+        toast("已从游戏目录载入当前配置");
+        await inspectGameDir(app.gameDir, { notify: false });
+      }
     } catch (err) {
+      showReadWarning(err.message);
       toast(err.message, "danger");
     }
   });
@@ -2041,18 +2175,24 @@ async function init() {
       api("POST", "/api/proxy/status"),
     ]);
     app.schema = schema;
+    app.configDir = state.config_dir;
     app.config = state.config;
     app.savedSignature = JSON.stringify(state.config);
     app.presets = presetsData.presets || [];
     app.proxyStatus = proxyStatus;
 
+    document.title = `BF1BOT AI 配置台 · ${schema.release}`;
     document.getElementById("brandSub").textContent =
-      `离线对局 · ${schema.version}`;
-    document.getElementById("configSourceBadge").textContent =
-      state.config_source === "repo" ? "来源: 补丁包" : "来源: 内置基线";
+      `配置台 ${schema.release} · ${schema.baseline_rows} 条热补丁 · 适配 BF1BOT v0.3`;
+    const destination = app.configDir === "files" ? "补丁包" : "仓库";
+    document.getElementById("btnSaveRepo").textContent = "保存到" + destination;
+    document.getElementById("btnSaveRepoSecondary").textContent = `仅保存到${destination} ${app.configDir}/`;
+    document.getElementById("extensionsPath").textContent = app.configDir + "/extensions/";
+    setConfigSource(state.config_source, state.game_dir);
 
     if (state.load_error) {
-      toast(`读取仓库配置异常，已回退基线：${state.load_error}`, "warn");
+      showReadWarning(state.load_error);
+      toast(state.load_error, "warn");
     }
     if (state.game_dir) {
       app.gameDir = state.game_dir;
@@ -2066,7 +2206,7 @@ async function init() {
     refreshAppLogs().catch(() => {});
 
     if (state.game_dir) {
-      inspectGameDir(state.game_dir, false).catch(() => {});
+      inspectGameDir(state.game_dir, { notify: false });
     }
   } catch (err) {
     showGlobalBanner([`初始化失败：${err.message}`]);

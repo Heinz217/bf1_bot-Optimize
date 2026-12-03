@@ -61,10 +61,11 @@ class LocalServer(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR can bind another socket to an occupied port.
     allow_reuse_address = False
 
-    def __init__(self, port, *, static_root, state_path, game_dir, log):
+    def __init__(self, port, *, static_root, state_path, game_dir, config_source, log):
         self.static_root = Path(static_root).resolve()
         self.state_path = Path(state_path)
         self.game_dir = game_dir
+        self.config_source = config_source
         self.diagnostics = log
         self._started = False
         super().__init__((HOST, port), Handler)
@@ -73,20 +74,36 @@ class LocalServer(ThreadingHTTPServer):
     def authority(self):
         return f"{HOST}:{self.server_address[1]}"
 
-    def remember(self, game_dir):
+    def remember(self, game_dir, config_source=None):
         with engine.WRITE_LOCK:
-            if self.game_dir != game_dir or not self.state_path.is_file():
-                engine._atomic_write(self.state_path, engine.json_text({"game_dir": game_dir}).encode("utf-8"))
-                self.game_dir = game_dir
+            if self.game_dir == game_dir and config_source is None:
+                config_source = self.config_source
+            if self.game_dir == game_dir and self.config_source == config_source and self.state_path.is_file():
+                return
+            state = {"game_dir": game_dir}
+            if config_source:
+                state["config_source"] = config_source
+            engine._atomic_write(self.state_path, engine.json_text(state).encode("utf-8"))
+            self.game_dir, self.config_source = game_dir, config_source
 
     def state(self):
         with engine.WRITE_LOCK:
+            result = dict(game_dir=self.game_dir, config_dir=engine.PATCHES.name, load_error=None)
+            # Older configurators remembered only the directory. Prefer its installed
+            # configuration when present, unless the user explicitly saved a package copy.
+            if self.game_dir and (self.config_source == "game" or
+                                  (self.config_source is None and (Path(self.game_dir) / engine.PATCH_FILE).is_file())):
+                try:
+                    config = engine.load_game_config(self.game_dir)["config"]
+                    return result | dict(config=config, config_source="game")
+                except (ValueError, OSError) as exc:
+                    result["load_error"] = "游戏目录配置读取失败。" + self.diagnostics.sanitizer.text(str(exc))
             try:
                 config = engine.load_repo_config()
             except (ValueError, OSError) as exc:
-                return dict(game_dir=self.game_dir, config=engine.default_config(), config_source="baseline",
-                            load_error=self.diagnostics.sanitizer.text(str(exc)))
-            return dict(game_dir=self.game_dir, config=config, config_source="repo", load_error=None)
+                result["load_error"] = (result["load_error"] or "") + "补丁配置读取失败。" + self.diagnostics.sanitizer.text(str(exc))
+                return result | dict(config=engine.default_config(), config_source="baseline")
+            return result | dict(config=config, config_source="repo")
 
     def server_close(self):
         try:
@@ -99,17 +116,20 @@ class LocalServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         # ThreadingMixIn otherwise prints unsanitized tracebacks to stderr.
-        exc = sys.exception()
+        exc = sys.exc_info()[1]
         self.diagnostics.emit("server", "server_error", "Request thread failed", level="ERROR",
                               **self.diagnostics.problem(exc, stage="request_thread", duration_ms=0))
 
 
-def _stored_game_dir(state_path):
+def _stored_state(state_path):
     try:
         data = engine.read_json(Path(state_path))
     except (ValueError, OSError):
-        return None
-    return data.get("game_dir") if isinstance(data, dict) and isinstance(data.get("game_dir"), str) else None
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return dict(game_dir=data.get("game_dir") if isinstance(data.get("game_dir"), str) else None,
+                config_source=data.get("config_source") if data.get("config_source") in ("repo", "game") else None)
 
 
 def _detect_script():
@@ -146,7 +166,7 @@ def discover_game_dir(saved):
 def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STATE_PATH, game_dir=None, log_dir=None):
     log = diagnostics.DiagnosticLog(log_dir, repo=engine.REPO)
     started_at = perf_counter()
-    opts = dict(static_root=static_root, state_path=state_path, game_dir=_stored_game_dir(state_path), log=log)
+    opts = dict(static_root=static_root, state_path=state_path, **_stored_state(state_path), log=log)
     try:
         server = LocalServer(port, **opts)
     except OSError as exc:
@@ -180,7 +200,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
         except Exception:
             proxy = dict(exists=None, needs_recompile=None)
         log.emit("server", "server_start", "Loopback server ready", stage="startup",
-                 duration_ms=diagnostics.elapsed_ms(started_at), app_version="v3.5", baseline_rows=len(engine.baseline_rows()),
+                 duration_ms=diagnostics.elapsed_ms(started_at), app_version=engine.RELEASE_VERSION, baseline_rows=len(engine.baseline_rows()),
                  python_version=platform.python_version(), os_platform=sys.platform, machine=platform.machine(),
                  port=server.server_address[1], config_source=config_source, proxy=proxy)
         server._started = True
@@ -188,7 +208,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BF1BOT-GUI/3.4"
+    server_version = "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v")
 
     def handle_one_request(self):
         self.request_id = "req_" + uuid.uuid4().hex[:12]
@@ -458,13 +478,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path, body):
         if path == "/api/game/launch":
-            if not self.server.game_dir:
-                raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
-            exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
-            if not exe.is_file():
-                raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
-            os.startfile(str(exe), arguments=engine.elite_launch_args(exe.parent), cwd=str(exe.parent))
-            return 200, {"launched": True}
+            regular = body.get("original_resources", False)
+            if not isinstance(regular, bool):
+                raise HTTPError(400, "original_resources 需要布尔值。")
+            with engine.WRITE_LOCK:
+                if not self.server.game_dir:
+                    raise HTTPError(400, "请先在部署页扫描游戏目录。")
+                if body.get("game_dir", self.server.game_dir) != self.server.game_dir:
+                    raise HTTPError(409, "配置台当前选择的游戏目录已改变，请重新扫描后再启动。")
+                try:
+                    profile = launch_offline_game(self.server.game_dir, original_resources=regular)
+                except FileNotFoundError as exc:
+                    raise HTTPError(404, str(exc)) from exc
+                self.server.diagnostics.emit("server", "game_launch", "Offline launcher started", stage="launch",
+                                             profile=profile, original_resources=regular)
+            return 200, {"launched": True, "profile": profile}
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
@@ -476,7 +504,11 @@ class Handler(BaseHTTPRequestHandler):
                               error_category="validation_error")
             return 200, result
         if path in ("/api/save-repo", "/api/save"):
-            return 200, engine.save_repo(_required(body, "config"))
+            with engine.WRITE_LOCK:
+                result = engine.save_repo(_required(body, "config"))
+                if self.server.game_dir:
+                    self.server.remember(self.server.game_dir, "repo")
+                return 200, result
         if path == "/api/presets":
             return 201, engine.save_preset(_required(body, "name"), body.get("description", ""), _required(body, "config"))
         if path == "/api/proxy/status":
@@ -506,7 +538,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise HTTPError(404, "API route not found")
             self._stage = "state"
-            self.server.remember(result["game_dir"])
+            source = None
+            if path.endswith(("/deploy", "/load")):
+                source = "game"
+            elif path.endswith("/rollback"):
+                source = "game" if (Path(result["game_dir"]) / engine.PATCH_FILE).is_file() else "repo"
+            self.server.remember(result["game_dir"], source)
             return result
 
 
@@ -520,26 +557,73 @@ def _required(body, key):
     return body[key]
 
 
+def launch_offline_game(game_dir, *, original_resources=False):
+    game = Path(game_dir).resolve()
+    exe = game / "BF1OFFLINE.exe"
+    if not exe.is_file():
+        raise FileNotFoundError("未找到 BF1OFFLINE.exe，请检查游戏目录。")
+    profile = None if original_resources else engine.elite_launch_profile(game)
+    args = f'-dataPath "{profile}"' if profile else ""
+    os.startfile(str(exe), arguments=args, cwd=str(game))
+    return profile.name if profile else None
+
+
+def launch_from_package(game_dir):
+    if not game_dir:
+        game_dir = _stored_state(STATE_PATH)["game_dir"]
+        if game_dir and not (Path(game_dir) / "BF1OFFLINE.exe").is_file():
+            game_dir = None
+    if not game_dir:
+        for directory in (engine.REPO, engine.REPO.parent):
+            if (directory / "BF1OFFLINE.exe").is_file():
+                game_dir = directory
+                break
+    if not game_dir:
+        game_dir = discover_game_dir(None)
+    if not game_dir:
+        raise engine.ConfigError("请先运行发布包内的「一键安装.bat」，或从配置台扫描游戏目录。也可传入 --game-dir 指定目录。")
+    return launch_offline_game(game_dir)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--game-dir")
+    parser.add_argument("--launch-game", action="store_true", help="使用已部署的设置启动离线游戏")
     parser.add_argument("--proxy-dll", type=Path, help="compiled dinput8.dll to deploy")
     args = parser.parse_args(argv)
+    if args.launch_game:
+        try:
+            profile = launch_from_package(args.game_dir)
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return 1
+        print(f"已启动离线游戏，资源方案为 {profile or '原游戏资源'}。", flush=True)
+        return 0
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in 0..65535")
     if args.proxy_dll and (args.proxy_dll.name.lower() != engine.PROXY_FILE or not args.proxy_dll.is_file()):
         parser.error("--proxy-dll must point to an existing dinput8.dll")
     engine.PROXY_OVERRIDE = args.proxy_dll.resolve() if args.proxy_dll else None
     # Auto-detect the game directory so "一键部署 / 启动游戏" work without a manual scan.
-    detected = args.game_dir or discover_game_dir(_stored_game_dir(STATE_PATH))
+    detected = args.game_dir or discover_game_dir(_stored_state(STATE_PATH)["game_dir"])
     with create_server(args.port, game_dir=detected) as server:
-        server.game_dir = detected
+        if detected is None:
+            server.game_dir = None
+            server.config_source = None
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
+        print(f"BF1BOT 配置台 {engine.RELEASE_VERSION}", flush=True)
+        if args.port and args.port != server.server_address[1]:
+            print(f"端口 {args.port} 已被占用。请使用上方网址打开本次配置台，已有的浏览器标签仍指向原端口。", flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            try:
+                opened = webbrowser.open(url)
+            except Exception:
+                opened = False
+            if not opened:
+                print(f"请在浏览器中手动打开 {url}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -547,4 +631,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

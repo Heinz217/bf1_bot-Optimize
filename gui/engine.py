@@ -20,9 +20,11 @@ import threading
 import uuid
 
 from gui import logging_sys as diagnostics
+from gui.frosty_layout import patch_head
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
+RELEASE_VERSION = (GUI / "VERSION").read_text("ascii").strip()
 REPO = GUI.parent
 PACKAGED = not (REPO / "patches").is_dir() and (REPO / "files" / "bf1bot_patches.txt").is_file()
 PATCHES = REPO / ("files" if PACKAGED else "patches")
@@ -176,7 +178,7 @@ MAX_BANNED_GADGETS = 64
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
     "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
-    "player_enabled": boolean(False, "在玩家的部署界面显示精英兵。人机名额和冷却不影响玩家。"),
+    "player_enabled": boolean(False, "在部署地图底部的职业栏选择精英兵，例如「战壕奇兵」，并使用该职业的整套装备。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
@@ -868,6 +870,14 @@ def _win32_int(value):
     return _win32_uint(value) == 1
 
 
+def _elite_classes(value):
+    # The native reader rejects a full 159-character buffer and separates kit names with commas.
+    if len(value) >= 159:
+        return ""
+    names = {token.strip().casefold() for token in value.split(",")}
+    return ",".join(name for name in ELITE_CLASSES if name.casefold() in names)
+
+
 def parse_spot_ini(text):
     spot = defaults(SPOT_PARAMETERS) | {"enable_auto_spot": False}
     seen = set()
@@ -1141,11 +1151,12 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 key, value = match[2].lower(), _unquote(match[3])
                 if key in ELITE_PARAMETERS and key not in seen_elite:
                     if key == "classes":
-                        tokens = set(re.findall(r"[^, \t]+", value[:127].lower()))
-                        elite[key] = ",".join(k for k in ELITE_CLASSES if k.lower() in tokens)
+                        elite[key] = _elite_classes(value)
+                    elif ELITE_PARAMETERS[key]["type"] == "bool":
+                        elite[key] = _win32_int(value)
                     else:
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
-                        elite[key] = bool(number) if ELITE_PARAMETERS[key]["type"] == "bool" else min(number, ELITE_PARAMETERS[key]["max"])
+                        elite[key] = min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
@@ -1185,23 +1196,143 @@ def load_repo_config():
         return config
 
 
-def elite_launch_args(game):
+ELITE_AI_MOD = "BF1 Bot Elite Deployment"
+ELITE_PLAYER_MOD = "BF1 Player Elite Menu"
+
+
+def _elite_profile_mods(profile):
+    try:
+        mods = read_json(profile / "Patch" / "mods.json")
+        if not isinstance(mods, list) or not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in mods):
+            raise ValueError("invalid Frosty mod list")
+        return [m for m in mods if m["name"] in (ELITE_AI_MOD, ELITE_PLAYER_MOD)]
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ConfigError(f"{profile.name} 的 Patch/mods.json 缺失或无法读取。请在 Frosty Mod Manager 中重新应用方案。") from exc
+
+
+def _check_elite_profile(game, profile, expected, selected):
+    patch = profile / "Patch"
+    if sorted(m["name"] for m in selected) != sorted(expected):
+        raise ConfigError(f"{profile.name} 的资源组合与已部署的开关不符。此组合需要 {'、'.join(expected)}。")
+    versions = set()
+    for mod in selected:
+        # Frosty 1.0.6.3 includes the mod version when it decides to reuse ModData.
+        value = str(mod.get("version", "")).strip()
+        parts = tuple(map(int, value.split("."))) if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}", value) else ()
+        minimum = (1, 2) if mod["name"] == ELITE_PLAYER_MOD else (1, 1)
+        if parts < minimum:
+            raise ConfigError(f"{profile.name} 的 {mod['name']} 需要 {minimum[0]}.{minimum[1]}.0 或更高版本。请用随包工具重新生成资源，并在 Frosty 中重新应用。")
+        versions.add(parts + (0,) * (4 - len(parts)))
+    if len(versions) > 1:
+        raise ConfigError(f"{profile.name} 的人机包和玩家包版本不一致。请在 Frosty 中重新应用同一版插件导出的两个包。")
+    if not (profile / "Data").is_dir() or ((game / "Update").is_dir() and not (profile / "Update").is_dir()):
+        raise ConfigError(f"{profile.name} 的 Data 或 Update 目录未连接到游戏资源。请从当前游戏目录重新应用此方案。")
+    # Frosty links the base Data folder and copies Patch/initfs_win32 when present.
+    # A detached link can leave both mods.json and the patched layout on disk.
+    files = [Path("Patch/layout.toc")]
+    for relative in ("Data/layout.toc", "Patch/initfs_win32"):
+        if (game / relative).is_file():
+            files.append(Path(relative))
+    for relative in files:
+        target = profile / relative
+        try:
+            with target.open("rb") as stream:
+                if stream.read(1):
+                    continue
+        except OSError:
+            pass
+        raise ConfigError(f"{profile.name} 的 {relative.as_posix()} 缺失、为空或无法读取。请在 Frosty 中重新应用此方案。")
+    source_head = patch_head(game / "Patch" / "layout.toc")
+    if source_head is not None:
+        profile_head = patch_head(patch / "layout.toc")
+        if profile_head is not None and source_head != profile_head:
+            raise ConfigError(f"{profile.name} 的游戏补丁版本与当前安装不同。请用当前游戏目录在 Frosty 中重新应用方案。")
+
+
+def _required_elite_mods(game):
     tweaks = game / TWEAK_FILE
-    switches = {}
+    values = {}
     if tweaks.is_file():
         for section, m, _ in _ini_lines(_read_ini(tweaks)):
-            if section == "elite_kits" and m and m[2].lower() in ("enabled", "player_enabled"):
-                switches.setdefault(m[2].lower(), _win32_int(m[3]))
-    player = switches.get("player_enabled", False)
-    if not player and not switches.get("enabled"):
-        return ""
-    profile = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
-    patch = game / "ModData" / profile / "Patch"
-    if (patch / "mods.json").is_file() and (patch / "layout.toc").is_file():
-        names = {item["name"] for item in read_json(patch / "mods.json")}
-        if "BF1 Bot Elite Deployment" in names and ("BF1 Player Elite Menu" in names) == player:
-            return f'-dataPath "ModData/{profile}"'
-    raise ConfigError(f"缺少已应用的精英兵资源方案 {profile}。请按「对局设置 → 精英兵」的首次准备说明生成后再启动。")
+            if section == "elite_kits" and m:
+                values.setdefault(m[2].lower(), _unquote(m[3]))
+    expected = []
+    capacity = _win32_uint(values.get("max_per_team", ""), 1)
+    classes = _elite_classes(values.get("classes", ELITE_PARAMETERS["classes"]["default"]))
+    if _win32_int(values.get("enabled", "")) and 0 < capacity <= 256 and classes:
+        expected.append(ELITE_AI_MOD)
+    if _win32_int(values.get("player_enabled", "")):
+        expected.append(ELITE_PLAYER_MOD)
+    return expected
+
+
+def _find_elite_profile(game, expected):
+    if not expected:
+        return None
+    if len(expected) == 2:
+        # Releases before 1.1 used this second name for the combined pack.
+        names = ("BF1Bot-Elite-Both", "BF1Bot-Elite-Player")
+    else:
+        names = ("BF1Bot-Elite-Player",) if ELITE_PLAYER_MOD in expected else ("BF1Bot-Elite-AI",)
+    root = game / "ModData"
+    first_error = None
+    for name in names:
+        profile = root / name
+        if profile.is_dir():
+            try:
+                _check_elite_profile(game, profile, expected, _elite_profile_mods(profile))
+            except ConfigError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            return profile.absolute()
+    matches = []
+    if root.is_dir():
+        canonical = {name.casefold() for name in names}
+        for profile in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
+            if profile.name.casefold() in canonical or not (profile / "Patch" / "mods.json").is_file():
+                continue
+            try:
+                selected = _elite_profile_mods(profile)
+            except ConfigError:
+                continue
+            if {m["name"] for m in selected} != set(expected):
+                continue
+            try:
+                _check_elite_profile(game, profile, expected, selected)
+            except ConfigError as exc:
+                if first_error is None:
+                    first_error = exc
+            else:
+                matches.append(profile)
+    if len(matches) == 1:
+        return matches[0].absolute()
+    if matches:
+        raise ConfigError(f"有多个可用的自定义方案（{'、'.join(p.name for p in matches)}）。请在 Frosty 中将要使用的方案另存并应用为 {names[0]}。")
+    if first_error is not None:
+        raise first_error
+    raise ConfigError(f"未找到已应用的 {names[0]}。请使用发布包里的精英兵资源，或运行「准备精英兵资源.bat」生成资源，然后在 Frosty Mod Manager 中应用对应的包。")
+
+
+def elite_launch_profile(game):
+    return _find_elite_profile(game, _required_elite_mods(game))
+
+
+def elite_profile_status(game):
+    try:
+        expected = _required_elite_mods(game)
+    except (ValueError, OSError) as exc:
+        return dict(enabled=None, ready=False, profile=None, error=str(exc))
+    try:
+        profile = _find_elite_profile(game, expected)
+    except (ValueError, OSError) as exc:
+        return dict(enabled=bool(expected), ready=False, profile=None, error=str(exc))
+    return dict(enabled=bool(expected), ready=True, profile=profile.name if profile else None, error=None)
+
+
+def elite_launch_args(game):
+    profile = elite_launch_profile(game)
+    return f'-dataPath "{profile}"' if profile else ""
 
 
 def load_game_config(game_dir):
@@ -1218,6 +1349,7 @@ def get_schema():
     extensions = _load_extensions()
     return {
         "version": _baseline()["version"],
+        "release": RELEASE_VERSION,
         "baseline_rows": len(_baseline()["patches"]),
         "modules": {
             name: dict(title=MODULE_LABELS[name], default_enabled=True, patch_count=_baseline()["modules"][name],
@@ -1531,8 +1663,10 @@ def deploy_to_game_dir(config, game_dir, options=None):
             except ConfigError as exc:
                 op.fields["rollback_hint"] = f"Restore backup {backup_id} from the game directory panel"
                 raise ConfigError(*exc.errors, f"backup available: {backup_id}") from exc
+            elite_profile = elite_profile_status(game_dir)
         op.emit("Deployment committed", written=changed)
-        return dict(game_dir=str(game_dir), backup_id=backup_id, written=changed, row_count=preview["row_count"])
+        return dict(game_dir=str(game_dir), backup_id=backup_id, written=changed, row_count=preview["row_count"],
+                    elite_profile=elite_profile)
 
 
 def _backup_contents(path):
@@ -1608,22 +1742,33 @@ def read_patch_log(path, pid=None):
         return None
     sessions = {}
     latest = attached = None
-    with path.open(encoding="utf-8", errors="replace") as handle:
+    with path.open(encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             match = PATCH_HEAD.match(line)
             if not match or (pid is not None and int(match["pid"]) != pid):
                 continue
             body, current_pid = match["body"], int(match["pid"])
-            build = ATTACH.search(body)
-            if build or current_pid not in sessions:
+            attach = body.startswith("=== dinput8 proxy attach")
+            if attach or current_pid not in sessions:
+                build = ATTACH.search(body) if attach else None
+                revision = re.search(r"\brevision=([\w.-]+)", body) if attach else None
                 sessions[current_pid] = dict(
                     pid=current_pid, build=int(build[1]) if build else None,
                     version=build[2] if build else None, patch_summary=None, watchdog=None, reverted=[],
+                    revision=revision[1] if revision else None, elite_startup=None, elite_deployment=None,
                     spot_engine=None, spot_hooks=None, spot_config=None, spot_stats=None, spot_stats_samples=[],
                 )
             latest = sessions[current_pid]
-            if build:
+            if attach:
                 attached = latest
+            elif body.startswith("elite_startup "):
+                latest["elite_startup"] = _numbers(body, "ai_enabled", "player_enabled", "data_path_arg")
+            elif body.startswith("elite_deployment ") and ("companion_missing_mask=" in body or "companion_ready_mask=" in body):
+                status = _numbers(body, "companion_missing_mask", "companion_ready_mask", "ready_mask", "team",
+                                  "carrier_match", "port_mask", "linked_mask", "blueprint_mask", "primary_mask", "rule_blocked_mask")
+                if "companion_ready_mask" in status:
+                    status["companion_missing_mask"] = 0
+                latest["elite_deployment"] = status
             elif body.startswith("patch summary:"):
                 latest["patch_summary"] = _numbers(body, "ok", "fail", "skipped")
             elif body.startswith("watchdog end:"):
@@ -1668,6 +1813,7 @@ def inspect_game_dir(game_dir):
                 game_dir=str(game_dir),
                 files={name: _file_info(game_dir / name) for name in GAME_FILES},
                 proxy_update_available=_proxy_update_available(game_dir),
+                elite_profile=elite_profile_status(game_dir),
                 patch_log=read_patch_log(game_dir / LOG_FILE),
                 runtime_logs=[dict(name=path.name, path=str(path), pid=int(RUNTIME_NAME.fullmatch(path.name)[1]),
                                    **_file_info(path)) for path in _runtime_logs(game_dir)[:20]],
@@ -1677,7 +1823,7 @@ def inspect_game_dir(game_dir):
         summary = None
         if patch:
             hooks = patch["spot_hooks"]
-            summary = dict(pid=patch["pid"], build=patch["build"], watchdog=patch["watchdog"],
+            summary = dict(pid=patch["pid"], build=patch["build"], revision=patch["revision"], watchdog=patch["watchdog"],
                            reverted_count=len(patch["reverted"]),
                            spot_hooks=dict(installed=hooks["installed"], watchdog=hooks["watchdog"],
                                            status="installed" if hooks["installed"] else "reported") if hooks else None)

@@ -401,11 +401,12 @@ if (-not ($okBot -and $okProxy -and $okPatches -and $okSpotIni -and $okTweaks)) 
 
 Write-Host ""
 Write-Ok "======================================================"
-Write-Ok "  [安装成功] BF1BOT AI 补丁 v3.5-r3 已部署完成！"
+$version = (Get-Content -LiteralPath (Join-Path $PackageRoot 'gui\VERSION') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -First 1)
+Write-Ok "  [安装成功] BF1BOT AI 补丁 $version 已部署完成！"
 Write-Ok "======================================================"
 Write-Host "游戏目录：$targetDir"
 Write-Host "  - bf1bot.dll         (原版模组本体，已就绪)"
-Write-Host "  - dinput8.dll        (v3.5-r3 热补丁代理，SHA-256 校验通过)"
+Write-Host "  - dinput8.dll        (热补丁代理，SHA-256 校验通过)"
 Write-Host "  - bf1bot_patches.txt (113 条 AI 补丁表，SHA-256 校验通过)"
 Write-Host "  - bf1bot_spot.ini    (自动标记开关)"
 Write-Host "  - bf1bot_tweaks.ini  (投掷与载具接近设置)"
@@ -413,7 +414,23 @@ if ($backupUsed) {
     Write-Host "  - 旧版备份目录：$backupUsed"
 }
 Write-Host ""
-Write-Host "使用方法：直接运行游戏目录下的 BF1OFFLINE.exe（进局后在聊天栏输入 !setbot 数量）。"
+$stateFile = Join-Path $PackageRoot 'gui\.gui_state.json'
+$tempState = "$stateFile.$([Guid]::NewGuid().ToString('N')).tmp"
+try {
+    $settings = @{game_dir = (Get-Item -LiteralPath $targetDir).FullName; config_source = 'game'}
+    [IO.File]::WriteAllText($tempState, (ConvertTo-Json $settings -Compress))
+    if ([IO.File]::Exists($stateFile)) {
+        [IO.File]::Replace($tempState, $stateFile, [NullString]::Value)
+    } else {
+        [IO.File]::Move($tempState, $stateFile)
+    }
+} catch {
+    Write-Warn "无法在发布包中记住游戏目录。请在配置台的部署页扫描该目录后启动。"
+} finally {
+    if ([IO.File]::Exists($tempState)) { [IO.File]::Delete($tempState) }
+}
+Write-Host "双击本包的「启动离线游戏.bat」开始游戏。开启精英兵时，它会自动使用已应用的 Frosty 方案。"
+Write-Host "进局后可在聊天栏输入 !setbot 数量。"
 Write-Host "验证生效：启动后可查看游戏目录 bf1bot_patch.log，正常应包含："
 Write-Host "          patch summary: ok=113 fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"

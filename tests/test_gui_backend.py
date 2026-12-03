@@ -23,6 +23,17 @@ def rows_at(rows):
     return {int(row["rva"], 16): row for row in rows}
 
 
+def frosty_profile(game, name, *titles):
+    profile = game / "ModData" / name
+    (profile / "Data").mkdir(parents=True, exist_ok=True)
+    patch_dir = profile / "Patch"
+    patch_dir.mkdir(exist_ok=True)
+    (patch_dir / "layout.toc").write_bytes(b"\x82\x0b\x08head\0" + struct.pack("<i", 32) + b"\0")
+    mods = [{"name": title, "version": "1.2.0"} for title in titles]
+    write_text(patch_dir / "mods.json", json.dumps([{"name": "Other mod", "version": "1.0"}] + mods))
+    return profile
+
+
 def fixture_logs(directory):
     reports = directory / "reports"
     reports.mkdir()
@@ -90,30 +101,138 @@ class CompilerTests(unittest.TestCase):
             saved = engine.update_tweaks(legacy, config)
             self.assertTrue(saved.startswith(legacy))
             self.assertIn("[elite_kits]\r\nenabled=0", saved)
-            write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
+            write_text(tweaks, "[elite_kits]\nenabled=2\nplayer_enabled=-1\nmax_per_team=500\nclasses=unknown,sentry\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(parsed["elite_kits"], dict(enabled=True, player_enabled=False, max_per_team=256,
+            self.assertEqual(parsed["elite_kits"], dict(enabled=False, player_enabled=False, max_per_team=256,
                                                        respawn_cooldown_s=120, classes="Sentry"))
+            self.assertIsNone(engine.elite_launch_profile(root))
 
     def test_elite_launch_profiles(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             self.assertEqual(engine.elite_launch_args(game), "")
-            for bots, player in ((True, False), (False, True), (True, True)):
+            ai = frosty_profile(game, "BF1Bot-Elite-AI", engine.ELITE_AI_MOD)
+            human = frosty_profile(game, "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD)
+            both = frosty_profile(game, "BF1Bot-Elite-Both", engine.ELITE_AI_MOD, engine.ELITE_PLAYER_MOD)
+            for bots, player, profile in ((True, False, ai), (False, True, human), (True, True, both), (False, False, None)):
                 cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
                 write_text(game / engine.TWEAK_FILE, engine.update_tweaks("", cfg))
-                name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
-                patch = game / "ModData" / name / "Patch"
-                patch.mkdir(parents=True, exist_ok=True)
-                (patch / "layout.toc").touch()
-                write_text(patch / "mods.json", "[]")
-                with self.assertRaises(engine.ConfigError):
-                    engine.elite_launch_args(game)
-                mods = [{"name": "BF1 Bot Elite Deployment"}]
-                if player:
-                    mods.append({"name": "BF1 Player Elite Menu"})
-                write_text(patch / "mods.json", json.dumps(mods))
-                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "ModData/{name}"')
+                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "{profile}"' if profile else "")
+
+            for setting in ("max_per_team=0", "max_per_team=257", "classes=", "classes=Sentry Medic"):
+                with self.subTest(setting=setting):
+                    write_text(game / engine.TWEAK_FILE, f"[elite_kits]\nenabled=1\nplayer_enabled=1\n{setting}\n")
+                    self.assertEqual(engine.elite_launch_profile(game), human)
+                    write_text(game / engine.TWEAK_FILE, f"[elite_kits]\nenabled=1\n{setting}\n")
+                    self.assertIsNone(engine.elite_launch_profile(game))
+
+            # Earlier releases used the Player profile for both mods. It remains usable for this combination only.
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+            manifest = both / "Patch/mods.json"
+            entries = engine.read_json(manifest)
+            entries[-1]["version"] = "1.3.0"
+            write_text(manifest, json.dumps(entries))
+            with self.assertRaisesRegex(engine.ConfigError, "版本不一致"):
+                engine.elite_launch_profile(game)
+            entries[-1]["version"] = "1.2"
+            write_text(manifest, json.dumps(entries))
+            self.assertEqual(engine.elite_launch_profile(game), both)
+            (both / "Patch/layout.toc").write_bytes(b"")
+            frosty_profile(game, human.name, engine.ELITE_PLAYER_MOD, engine.ELITE_AI_MOD)
+            self.assertEqual(engine.elite_launch_profile(game), human)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nplayer_enabled=1\n")
+            with self.assertRaisesRegex(engine.ConfigError, "资源组合"):
+                engine.elite_launch_profile(game)
+
+    def test_elite_launch_rejects_stale_or_incomplete_frosty_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nplayer_enabled=1\n")
+            name, title = "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD
+            profile = frosty_profile(game, name, title)
+            manifest = profile / "Patch/mods.json"
+            for data in ("{", "{}", "[{}]", "[]", json.dumps([{"name": title}]),
+                         json.dumps([{"name": title, "version": "1.0"}]),
+                         json.dumps([{"name": title, "version": "1.1.0"}] * 2)):
+                with self.subTest(data=data), self.assertRaises(engine.ConfigError):
+                    write_text(manifest, data)
+                    engine.elite_launch_profile(game)
+            for relative in ("Data", "Patch/layout.toc", "Patch/mods.json"):
+                with self.subTest(relative=relative), self.assertRaises(engine.ConfigError):
+                    frosty_profile(game, name, title)
+                    path = profile / relative
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    engine.elite_launch_profile(game)
+            frosty_profile(game, name, title)
+            (game / "Patch").mkdir()
+            layout = (profile / "Patch/layout.toc").read_bytes()
+            (game / "Patch/layout.toc").write_bytes(layout[:-5] + struct.pack("<i", 33) + b"\0")
+            with self.assertRaisesRegex(engine.ConfigError, "补丁版本"):
+                engine.elite_launch_profile(game)
+            (game / "Patch/layout.toc").write_bytes(layout)
+            self.assertEqual(engine.elite_launch_profile(game), profile)
+            (game / "Update").mkdir()
+            with self.assertRaisesRegex(engine.ConfigError, "Update"):
+                engine.elite_launch_profile(game)
+            (profile / "Update").mkdir()
+            (game / "Patch/initfs_win32").write_bytes(b"initfs")
+            with self.assertRaisesRegex(engine.ConfigError, "initfs"):
+                engine.elite_launch_profile(game)
+
+    def test_custom_elite_profiles_and_deployed_readiness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            cfg = {"elite_kits": {"player_enabled": True}}
+            result = engine.deploy_to_game_dir(cfg, game)
+            self.assertTrue(result["elite_profile"]["enabled"])
+            self.assertFalse(result["elite_profile"]["ready"])
+            self.assertEqual(engine.inspect_game_dir(game)["elite_profile"], result["elite_profile"])
+            custom = frosty_profile(game, "我的离线方案", engine.ELITE_PLAYER_MOD)
+            manifest = custom / "Patch/mods.json"
+            entries = engine.read_json(manifest)
+            entries[-1]["version"] = "1.1.0"
+            write_text(manifest, json.dumps(entries))
+            self.assertIn("1.2.0", engine.elite_profile_status(game)["error"])
+            frosty_profile(game, custom.name, engine.ELITE_PLAYER_MOD)
+            self.assertEqual(engine.elite_profile_status(game), dict(enabled=True, ready=True, profile=custom.name, error=None))
+            frosty_profile(game, "另一套", engine.ELITE_PLAYER_MOD)
+            with self.assertRaisesRegex(engine.ConfigError, "多个"):
+                engine.elite_launch_profile(game)
+            chosen = frosty_profile(game, "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD)
+            self.assertEqual(engine.elite_launch_profile(game), chosen)
+            legacy_ai = frosty_profile(game, "旧人机", engine.ELITE_AI_MOD)
+            manifest = legacy_ai / "Patch/mods.json"
+            entries = engine.read_json(manifest)
+            entries[-1]["version"] = "1.1.0"
+            write_text(manifest, json.dumps(entries))
+            result = engine.deploy_to_game_dir({"elite_kits": {"enabled": True}}, game)
+            self.assertEqual(result["elite_profile"]["profile"], legacy_ai.name)
+
+    def test_standalone_launcher_uses_same_profile_without_opening_gui(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            game = root / "离线 游戏"
+            game.mkdir()
+            exe = game / "BF1OFFLINE.exe"
+            exe.touch()
+            state = root / "state.json"
+            write_text(state, json.dumps({"game_dir": str(game)}))
+            with (patch.object(server, "STATE_PATH", state), patch.object(server.os, "startfile", create=True) as start,
+                  patch.object(server, "create_server", side_effect=AssertionError("opened the GUI"))):
+                self.assertEqual(server.main(["--launch-game"]), 0)
+                start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+                start.reset_mock()
+                write_text(game / engine.TWEAK_FILE, "[elite_kits]\nplayer_enabled=1\n")
+                self.assertEqual(server.main(["--launch-game"]), 1)
+                self.assertEqual(server.main(["--launch-game", "--game-dir", str(root / "missing")]), 1)
+                start.assert_not_called()
+                profile = frosty_profile(game, "默认方案", engine.ELITE_PLAYER_MOD)
+                state.unlink()
+                self.assertEqual(server.main(["--launch-game", "--game-dir", str(game)]), 0)
+                start.assert_called_once_with(str(exe), arguments=f'-dataPath "{profile}"', cwd=str(game))
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -532,7 +651,7 @@ class CompilerTests(unittest.TestCase):
                     result = self.round_trip(preset["config"])
                     self.assertTrue(result["config"]["modules"]["vault_optimization"]["enabled"])
         default = next(preset for preset in presets if preset["id"] == "v34_default")
-        self.assertEqual(default["name"], "v3.4 推荐全开（默认）")
+        self.assertEqual(default["name"], "推荐全开（默认）")
         self.assertEqual(default["config"], engine.default_config())
         self.assertTrue(default["config"]["spot"]["enable_auto_spot"])
 
@@ -668,6 +787,33 @@ class GameDirectoryTests(unittest.TestCase):
             self.assertEqual(set(rolled["removed"]), {engine.PATCH_FILE, engine.SPOT_FILE, engine.MOD_FILE, engine.TWEAK_FILE})
             self.assertFalse((root / engine.MOD_FILE).exists())
 
+    def test_mixed_revision_logs_select_last_attachment_and_reset_reused_pid(self):
+        events = (
+            (55696, "=== dinput8 proxy attach (build 3 / v3.3) ==="),
+            (55696, "patch summary: ok=107 fail=0 skipped=0"),
+            (18528, "=== dinput8 proxy attach revision=previous ==="),
+            (18528, "spot_stats total=99 infantry=99 vehicle=0 aa=0"),
+            (18528, "=== dinput8 proxy attach revision=443aea654fb6 ==="),
+            (18528, "elite_startup ai_enabled=1 player_enabled=1 data_path_arg=0"),
+            (18528, "patch summary: ok=113 fail=0 skipped=0"),
+            (18528, "elite_deployment companion_missing_mask=31 ordinary_deployment=1"),
+            (55696, "watchdog end: applied=107 failed=0 total=107"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / engine.LOG_FILE
+            rows = [f"[12:00:{i:02d}.000 pid={pid}] {msg}\n" for i, (pid, msg) in enumerate(events)]
+            path.write_text("".join(rows), encoding="utf-8-sig")
+            current = engine.read_patch_log(path)
+            self.assertEqual(current, engine.read_patch_log(path, 18528))
+            self.assertEqual((current["pid"], current["revision"], current["patch_summary"]["ok"]), (18528, "443aea654fb6", 113))
+            self.assertEqual(current["elite_startup"]["data_path_arg"], 0)
+            self.assertEqual(current["elite_deployment"]["companion_missing_mask"], 31)
+            self.assertEqual(current["spot_stats_samples"], [])
+            self.assertEqual(engine.read_patch_log(path, 55696)["build"], 3)
+            with path.open("a", encoding="utf-8") as f:
+                f.write("[12:00:10.000 pid=18528] elite_deployment companion_ready_mask=31 team=1\n")
+            self.assertEqual(engine.read_patch_log(path)["elite_deployment"]["companion_missing_mask"], 0)
+
     def test_partial_patch_log_without_attach(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / engine.LOG_FILE
@@ -758,6 +904,36 @@ class HTTPTests(unittest.TestCase):
             self.assertRegex(self.last_request_id or "", r"^req_[0-9a-f]{12}$")
             return json.loads(content) if content and response.getheader("Content-Type").startswith("application/json") else content
 
+    def test_game_launch_uses_deployed_profile_and_one_time_original(self):
+        game = self.game_dir / "离线 游戏"
+        game.mkdir()
+        body = {"game_dir": str(game)}
+        self.request("POST", "/api/game-dir/inspect", body)
+        route = "/api/game/launch"
+        with patch.object(server.os, "startfile", create=True) as start:
+            self.request("POST", route, body, status=404)
+            exe = game / "BF1OFFLINE.exe"
+            exe.touch()
+            self.request("POST", route, {"game_dir": str(self.game_dir)}, status=409)
+            self.request("POST", route, body | {"original_resources": "1"}, status=400)
+            ini = game / engine.TWEAK_FILE
+            write_text(ini, "[elite_kits]\nplayer_enabled=1\n")
+            saved = ini.read_bytes()
+            self.request("POST", route, body, status=400)
+            start.assert_not_called()
+            self.assertIsNone(self.request("POST", route, body | {"original_resources": True})["profile"])
+            start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+            self.assertEqual(ini.read_bytes(), saved)
+            start.reset_mock()
+            profile = frosty_profile(game, "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD)
+            self.assertEqual(self.request("POST", route, body)["profile"], profile.name)
+            start.assert_called_once_with(str(exe), arguments=f'-dataPath "{profile}"', cwd=str(game))
+            self.assertEqual(ini.read_bytes(), saved)
+            start.reset_mock()
+            write_text(ini, "[elite_kits]\nenabled=0\nplayer_enabled=0\n")
+            self.assertIsNone(self.request("POST", route, body)["profile"])
+            start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+
     def test_conquest_export_preference(self):
         path = self.state_path.parent / "BF1BotPatch" / "conquest-target.txt"
         with patch.dict(engine.os.environ, LOCALAPPDATA=str(self.state_path.parent)):
@@ -777,7 +953,8 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
         self.assertEqual(self.request("GET", "/"), b"Smoke test fixture")
         schema = self.request("GET", "/api/schema")
-        self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/3.4")
+        self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v"))
+        self.assertEqual(schema["release"], engine.RELEASE_VERSION)
         self.assertEqual(schema["version"], "v3.5")
         self.assertEqual(schema["baseline_rows"], 113)
         self.assertEqual(schema["default_config"], engine.default_config())
@@ -837,7 +1014,7 @@ class HTTPTests(unittest.TestCase):
         events = self.request("GET", "/api/app-logs")["events"]
         start = next(event for event in events if event["event"] == "server_start")
         self.assertIsNone(start["request_id"])
-        self.assertEqual(start["app_version"], "v3.5")
+        self.assertEqual(start["app_version"], engine.RELEASE_VERSION)
         self.assertEqual(start["baseline_rows"], 113)
         self.assertEqual(start["config_source"], "repo")
         self.assertEqual(start["port"], self.httpd.server_address[1])
