@@ -61,7 +61,6 @@ const PARAM_LABELS = {
   ban_medic: "禁用 AI 医疗兵",
   ban_support: "禁用 AI 支援兵",
   ban_scout: "禁用 AI 侦察兵",
-  max_per_team: "每队精英兵上限",
   respawn_cooldown_s: "名额冷却（秒）",
   classes: "可部署职业",
   prefer_vcache_or_pcores: "CPU 亲和度模式",
@@ -394,7 +393,6 @@ function renderTopStatus() {
     const base = app.schema.default_config;
     const config = p.config;
     const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
-      || Object.keys(base.elite_kits).some(k => config.elite_kits[k] !== base.elite_kits[k])
       || Object.keys(base.performance).some(k => config.performance[k] !== base.performance[k])
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || (config.map_list || {}).mode !== (base.map_list || {}).mode
@@ -463,14 +461,52 @@ let weaponGroup = "突击兵";
 // Kept in sync with engine.MAX_BANNED_WEAPONS and LOADOUT_MAX_WEAPONS in the proxy.
 const MAX_BANNED_WEAPONS = 256;
 
+/* Full Chinese equipment catalog shipped as gui/data/class_equipment.json and read
+   through /api/equipment. It widens the curated lists below with every variant the
+   game actually ships; the configuration keeps storing the same comma-separated
+   resource ids, so nothing changes for the proxy. */
+const EQUIPMENT_CLASS_LABELS = { assault: "突击兵", medic: "医疗兵", support: "支援兵", scout: "侦察兵" };
+
+function equipmentItems(catalog, field, sharedField) {
+  const out = [];
+  const classes = (catalog && catalog.classes) || {};
+  for (const [key, label] of Object.entries(EQUIPMENT_CLASS_LABELS)) {
+    const cls = classes[key] || {};
+    for (const item of Array.isArray(cls[field]) ? cls[field] : []) {
+      if (item && item.id) out.push([label, item]);
+    }
+  }
+  const shared = (catalog && catalog.shared) || {};
+  if (sharedField && Array.isArray(shared[sharedField])) {
+    for (const item of shared[sharedField]) if (item && item.id) out.push([sharedField === "sidearms" ? "通用手枪" : "手雷", item]);
+  }
+  return out;
+}
+
+function equipmentName(item, prefix) {
+  return prefix + " " + (item.name_cn || item.short || item.id);
+}
+
+function weaponGroupPalette() {
+  const palette = Object.assign({}, weaponGroups);
+  const variants = {};
+  for (const [group, item] of equipmentItems(app.equipment, "primary", "sidearms")) {
+    variants[item.id] = equipmentName(item, group);
+  }
+  if (Object.keys(variants).length) palette["变体（精确）"] = variants;
+  return palette;
+}
+
 function renderWeaponChoices() {
   const ids = app.config.rules.banned_weapons.split(",").map(id => id.trim()).filter(Boolean);
   const selected = new Set(ids.map(id => id.toLowerCase()));
   document.getElementById("weaponCount").textContent =
     "已禁用 " + ids.length + " / " + MAX_BANNED_WEAPONS;
+  const palette = weaponGroupPalette();
+  if (!palette[weaponGroup]) weaponGroup = Object.keys(palette)[0];
   const groups = document.getElementById("weaponGroups");
   groups.replaceChildren();
-  for (const group of Object.keys(weaponGroups)) {
+  for (const group of Object.keys(palette)) {
     const btn = document.createElement("button");
     btn.className = "btn btn-ghost";
     btn.textContent = group;
@@ -480,7 +516,7 @@ function renderWeaponChoices() {
   }
   const list = document.getElementById("weaponChoices");
   list.replaceChildren();
-  for (const [id, name] of Object.entries(weaponGroups[weaponGroup])) {
+  for (const [id, name] of Object.entries(palette[weaponGroup] || {})) {
     const label = document.createElement("label");
     const box = document.createElement("input");
     box.type = "checkbox";
@@ -503,7 +539,7 @@ function renderWeaponChoices() {
    slot 2 keys off Syringe / AmmoBag / AmmoPouch / AmmoCrate / FlareGun and slot 5
    off Bandages / MedicBag / AmmoCrate / TripWire; the mortar asset path is
    Gameplay/Gadgets/Support/Mortar/U_Mortar_HE. Only verified names are listed. */
-const gadgetGroups = {
+const gadgetFolderGroups = {
   "医疗兵": {
     Syringe: "注射器 Syringe",
     MedicBag: "医疗箱 MedicBag",
@@ -521,8 +557,21 @@ const gadgetGroups = {
   },
 };
 
-let gadgetGroup = "医疗兵";
+let gadgetGroup = "常用（整类）";
 const MAX_BANNED_GADGETS = 64;
+
+/* Verified folder names stay in one tab because they ban a whole gadget family
+   at once; the catalog then adds every concrete variant and grenade by name. */
+function gadgetGroupPalette() {
+  const verified = {};
+  for (const group of Object.values(gadgetFolderGroups)) Object.assign(verified, group);
+  const palette = { "常用（整类）": verified };
+  for (const [label, item] of equipmentItems(app.equipment, "gadgets", "grenades")) {
+    const bucket = palette[label] || (palette[label] = {});
+    bucket[item.id] = item.name_cn || item.short || item.id;
+  }
+  return palette;
+}
 
 function renderGadgetChoices() {
   const holder = document.getElementById("gadgetChoices");
@@ -534,9 +583,11 @@ function renderGadgetChoices() {
     counter.textContent = "已禁用 " + ids.length + " / " + MAX_BANNED_GADGETS;
     counter.className = "pill pill-mono " + (ids.length ? "pill-warn" : "pill-neutral");
   }
+  const palette = gadgetGroupPalette();
+  if (!palette[gadgetGroup]) gadgetGroup = Object.keys(palette)[0];
   const groups = document.getElementById("gadgetGroups");
   groups.replaceChildren();
-  for (const group of Object.keys(gadgetGroups)) {
+  for (const group of Object.keys(palette)) {
     const btn = document.createElement("button");
     btn.className = "btn btn-ghost";
     btn.type = "button";
@@ -546,7 +597,7 @@ function renderGadgetChoices() {
     groups.append(btn);
   }
   holder.replaceChildren();
-  for (const [id, name] of Object.entries(gadgetGroups[gadgetGroup])) {
+  for (const [id, name] of Object.entries(palette[gadgetGroup] || {})) {
     const label = document.createElement("label");
     const box = document.createElement("input");
     box.type = "checkbox";
@@ -751,34 +802,6 @@ function renderModuleCard(modId) {
 function createParamControl(targetObj, key, spec, disabled) {
   const row = document.createElement("div");
   const label = spec.label || PARAM_LABELS[key] || key;
-
-  if (spec.type === "elite_classes") {
-    row.className = "param-row";
-    const group = document.createElement("fieldset");
-    group.className = "elite-classes";
-    const title = document.createElement("legend");
-    title.textContent = label;
-    group.appendChild(title);
-    const controls = Object.entries(spec.choices).map(([id, name]) => {
-      const option = document.createElement("label");
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.value = id;
-      box.checked = targetObj[key].split(",").includes(id);
-      option.append(box, " " + name + " ");
-      group.appendChild(option);
-      return box;
-    });
-    group.addEventListener("change", () => {
-      targetObj[key] = controls.filter(box => box.checked).map(box => box.value).join(",");
-      schedulePreview();
-    });
-    const help = document.createElement("div");
-    help.className = "param-desc";
-    help.textContent = spec.description;
-    row.append(group, help);
-    return row;
-  }
 
   if (spec.type === "weapon_ids") {
     row.className = "param-row";
@@ -1029,21 +1052,7 @@ function renderSpotAndModTab() {
   }
   rulesCard.appendChild(rulesList);
 
-  const eliteCard = document.getElementById("eliteCard");
-  eliteCard.innerHTML = `
-    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">分别选择谁可以直接部署。修改后点「一键部署」，再从控制台启动游戏。</p></div></div>
-    <details class="fold"><summary>首次准备：Frosty 资源方案</summary>
-      <p>如果本机还没有方案，在 Frosty Mod Manager 中复制平时使用的模组组合，保留原有模组和顺序。使用补丁包 Frosty/Mods 下的两个文件：</p>
-      <ul><li><code>BF1Bot-Elite-AI</code>：只追加 BF1-Bot-Elite-Deploy.fbmod。</li>
-      <li><code>BF1Bot-Elite-Player</code>：追加上述人机包和 BF1-Player-Elite-Menu.fbmod。</li></ul>
-      <p>按上述名称分别应用方案，生成 ModData 后即可在这里切换。两项都关闭时沿用原启动方式。</p>
-    </details>`;
-  const eliteList = document.createElement("div");
-  eliteList.className = "param-list";
-  for (const [key, spec] of Object.entries(app.schema.elite_kits)) {
-    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "人机可部署精英兵"} : key === "player_enabled" ? {...spec, label: "玩家可从部署界面选择精英兵"} : spec, false));
-  }
-  eliteCard.appendChild(eliteList);
+  /* 精英兵部署已下线：资源会改写前端 NetworkRegistry，开启后部署界面失效，故界面不再提供入口。 */
 
   const performance = document.getElementById("performanceSettings");
   performance.replaceChildren(...Object.entries(app.schema.performance).map(([key, spec]) =>
@@ -1432,16 +1441,9 @@ function renderCaveAndDiff() {
       ...d.removed.map((r) => `<span class="rva-chip chip-removed">关 ${escapeHtml(r)}</span>`),
       ...d.added.map((r) => `<span class="rva-chip chip-added">增 ${escapeHtml(r)}</span>`),
     ];
-    const eliteChanges = Object.entries(p.config.elite_kits).filter(([k, v]) => v !== app.schema.default_config.elite_kits[k]);
     diffDetail.innerHTML = chips.length
       ? chips.join("")
       : `<span class="muted">当前补丁表与 ${escapeHtml(app.schema.version)} ${app.schema.baseline_rows} 条标准基线逐字节一致。</span>`;
-    for (const [key, value] of eliteChanges) {
-      const chip = document.createElement("span");
-      chip.className = "rva-chip";
-      chip.textContent = `精英兵 · ${PARAM_LABELS[key] || "总开关"}：${typeof value === "boolean" ? (value ? "开" : "关") : (value === "" ? "无" : value)}`;
-      diffDetail.appendChild(chip);
-    }
   }
 }
 
@@ -1777,6 +1779,43 @@ async function saveToRepo() {
   }
 }
 
+async function refreshVanillaStatus() {
+  const pill = document.getElementById("vanillaPill");
+  const dir = document.getElementById("gameDirInput").value.trim();
+  if (!dir) { if (pill) pill.textContent = "纯净备份：未扫描目录"; return; }
+  try {
+    const res = await api("GET", "/api/game-dir/vanilla?game_dir=" + encodeURIComponent(dir));
+    if (pill) {
+      const count = Object.keys(res.files || {}).length;
+      pill.textContent = res.present ? "纯净备份：已保存 " + count + " 个文件" : "纯净备份：首次部署时创建";
+    }
+  } catch (err) {
+    if (pill) pill.textContent = "纯净备份：未知";
+  }
+}
+
+async function importOfflineMod() {
+  const zip = document.getElementById("modZipInput").value.trim();
+  const dir = document.getElementById("gameDirInput").value.trim();
+  const status = document.getElementById("importModStatus");
+  if (!zip) { toast("请填写原版离线模组压缩包的完整路径", "warn"); return; }
+  if (!dir) { toast("请先填写或扫描游戏根目录", "warn"); return; }
+  if (status) status.textContent = "正在导入…";
+  try {
+    const res = await api("POST", "/api/game-dir/import-mod", { zip_path: zip, game_dir: dir });
+    if (status) {
+      status.textContent = "已导入 " + res.files.length + " 个文件" +
+        (res.renamed ? "，dinput8.dll 已改名为 bf1bot.dll" : "") + "；纯净备份：" + res.vanilla_backup;
+    }
+    toast("原版模组导入完成，可以点「一键部署」写入补丁");
+    await inspectGameDir(dir, false).catch(() => {});
+    refreshVanillaStatus().catch(() => {});
+  } catch (err) {
+    if (status) status.textContent = "导入失败：" + err.message;
+    toast(err.message, "danger");
+  }
+}
+
 async function deployToGame() {
   const dir = document.getElementById("gameDirInput").value.trim();
   if (!dir) {
@@ -1946,6 +1985,7 @@ function bindEvents() {
     }
   });
   document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
+  document.getElementById("btnImportMod").addEventListener("click", importOfflineMod);
   document.getElementById("chkCopyProxyDll").addEventListener("change", event => {
     event.target.dataset.userChoice = "1";
   });
@@ -2034,14 +2074,16 @@ function bindEvents() {
 async function init() {
   bindEvents();
   try {
-    const [schema, state, presetsData, proxyStatus] = await Promise.all([
+    const [schema, state, presetsData, proxyStatus, equipment] = await Promise.all([
       api("GET", "/api/schema"),
       api("GET", "/api/state"),
       api("GET", "/api/presets"),
       api("POST", "/api/proxy/status"),
+      api("GET", "/api/equipment").catch(() => null),
     ]);
     app.schema = schema;
     app.config = state.config;
+    if (equipment && typeof equipment === "object" && !equipment.error) app.equipment = equipment;
     app.savedSignature = JSON.stringify(state.config);
     app.presets = presetsData.presets || [];
     app.proxyStatus = proxyStatus;
@@ -2067,6 +2109,7 @@ async function init() {
 
     if (state.game_dir) {
       inspectGameDir(state.game_dir, false).catch(() => {});
+      refreshVanillaStatus().catch(() => {});
     }
   } catch (err) {
     showGlobalBanner([`初始化失败：${err.message}`]);

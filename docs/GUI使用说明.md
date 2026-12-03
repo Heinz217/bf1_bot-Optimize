@@ -20,7 +20,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 ```
 
-- 默认仅绑定本机回环地址 **`127.0.0.1:18765`**（端口被占用时自动回退可用端口），启动后会自动打开系统默认浏览器；传入 `--no-browser` 可禁止自动打开。
+- 默认仅绑定本机回环地址 **`127.0.0.1:18765`**（端口被占用时自动回退可用端口）。启动器默认带 `--app`，用 **Edge / Chrome 的 `--app` 模式**打开一个 1380×880 的独立桌面窗口；系统里没有这两个浏览器时自动回退到默认浏览器。想去掉窗口模式，把 `gui\launch_gui.bat`（或发布包的 `参数控制台.bat`）里的 `--app` 删掉即可；传 `--no-browser` 则完全不自动打开。
 - 后端强制校验 `Host`、`Origin`、`Sec-Fetch-Site` 及静态路径防穿越，不对外网暴露。
 
 ---
@@ -35,14 +35,14 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
   - **手雷投掷 (`grenades`)**：上限距离 `36 / 38 / 40 / 50 m`（保留原 14 m 下限防贴脸自雷）、接触反应模式（`0.8/0.4 s` 快速 vs `5.0/2.25 s` 原版）、目标数下限 `1–4`、冷却 `10–120 tick`。
   - **定点武器 (`fixed_weapons`)**：独立开关 **定点重机枪（Heavy MG）**（关闭时仍保留防空炮 AA 与野战炮），以及无目标接近半径、待机半径和高度差上限。
   - **飞机反 AA (`aircraft_anti_aa`)**：飞机非驾驶席对有人占用的防空炮的索敌距离（`400–2000 m`）与优先评分加成。
-- **禁用清单（武器页首屏）**　先选兵种分类（突击兵 / 医疗兵 / 支援兵 / 侦察兵 / 副武器），再逐把勾选不允许 AI 使用的主/副武器，计数上限 256 项。折叠区「兵种禁用与自定义武器 ID」里另有自定义名单与四个兵种开关（至少保留一个兵种）。
-- **禁用 AI 道具**　同一套交互：先选类别（医疗兵 / 支援兵 / 侦察兵），再逐项勾选不允许普通 AI 步兵携带的道具。清单里的名字均取自模组自身的槽位分类与资源路径：
+- **禁用清单（武器页首屏）**　先选兵种分类（突击兵 / 医疗兵 / 支援兵 / 侦察兵 / 副武器 / **变体（精确）**），再逐把勾选不允许 AI 使用的主/副武器，计数上限 256 项。折叠区「兵种禁用与自定义武器 ID」里另有自定义名单与四个兵种开关（至少保留一个兵种）。
+- **完整中文装备目录**　配置台随包读取 `gui/data/class_equipment.json`（`GET /api/equipment`）：**150 条主/副武器变体、38 种道具与手雷**，全部带中文名。「变体（精确）」分组可按具体型号变体精确禁用（如「突击兵 Model 10-A（霰弹块）」→ `U_RemingtonM10_Wep_Slug`）；目录只用于界面展示与选择，写入配置的仍是同样的资源 ID。
+- **禁用 AI 道具**　同一套交互：先选类别，再逐项勾选不允许普通 AI 步兵携带的道具。分两组：
 
-  | 类别 | 可勾选道具（型号目录名） |
+  | 分组 | 内容 |
   |---|---|
-  | 医疗兵 | 注射器 `Syringe`、医疗箱 `MedicBag`、绷带 `Bandages` |
-  | 支援兵 | 弹药包 `AmmoBag`、弹药袋 `AmmoPouch`、弹药箱 `AmmoCrate`、迫击炮 `Mortar` |
-  | 侦察兵 | 信号枪 `FlareGun`、绊索 `TripWire` |
+  | **常用（整类）** | 按模组自身的槽位分类与资源路径核实过的整类条目：`Syringe` / `MedicBag` / `Bandages`（医疗兵）、`AmmoBag` / `AmmoPouch` / `AmmoCrate` / `Mortar`（支援兵）、`FlareGun` / `TripWire`（侦察兵） |
+  | **突击兵 / 医疗兵 / 支援兵 / 侦察兵 / 手雷** | 取自装备目录的 38 个具体道具与 10 种手雷，中文名直接显示（如「炸药」「反坦克手榴弹」「破片手榴弹」）；勾选后写入对应的资源 ID |
 
   名单写入 `[rules] banned_gadgets`，与 `banned_weapons` 相互独立，最多 64 项；未列出的道具可在「自定义道具 ID」里直接填型号目录名或变体资源名。玩家与载具专用兵种不受影响，规则随配置部署，下一次 AI 配装时生效。
 - **附加规则包**　另行安装的枪械与投掷物扩展从 `patches/extensions/*.json` 读取。
@@ -81,6 +81,8 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 
 ### 2.6 游戏部署、自动备份与日志验收
 - **扫描目录**：检查游戏根目录核心文件，并解析最新同 PID 的 `bf1bot_patch.log`（补丁汇总、`watchdog`、`spot_hooks`、`spot_config`、`spot_stats`）。
+- **原版离线模组导入**：还没装原版模组时，填入 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 的完整路径后点「导入原版模组」。会校验包内必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥1 MB 的 `dinput8.dll`，拒绝 `..` 路径穿越与超大包；解压后把模组 `dinput8.dll` 改名为 `bf1bot.dll`，随后照常「一键部署」（`POST /api/game-dir/import-mod`）。
+- **首次纯净备份**：首次写入前把 `dinput8.dll`、`bf1bot.dll`、补丁表与各 ini 快照到 `<BF1_GAME_DIR>\bf1bot_vanilla_backup\`，**只创建一次、之后不覆盖**，刻意不含 `config.txt`（含账号密码）与 208 MB 的 `BF1OFFLINE.exe`。卡片右上角「纯净备份」标签显示状态（`GET /api/game-dir/vanilla`）。
 - **安全部署与回滚**：每次写入前自动备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\`，支持一键回滚；程序从不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
 - **对局遥测验收**：直接调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片 + 完整文本报告展示各项行为频次、前线切换耗时、卡死统计、v3.4 翻越接受/绕路比例与延迟，以及 `spot_stats`。
 
@@ -95,3 +97,22 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 - **严格隐私保护（不收集用户敏感信息）**：
   - 所有落盘日志、查询接口与导出报告统一经过集中脱敏器：仓库路径替换为 `<REPO_DIR>`、游戏路径替换为 `<GAME_DIR>`，用户目录与 UNC 主机名匿名化为 `C:\Users\<USER>` / `\\<HOST>`；
   - 自动擦除系统用户名、主机名、非回环 IP、Windows SID、邮箱、Bearer/API Token/密码/密钥字段，绝不记录 `Cookie` / `Authorization` 请求头、环境变量或完整用户私有文件内容。
+
+---
+
+## 3. 精英兵部署（已下线，请勿启用）
+
+控制台**已移除**精英兵部署的全部入口。原因如下（均经实机复现）：
+
+1. 精英兵资源包会改写前端 `levels/frontend/soldierpresentationsublevel_networkregistry_win32`，也就是部署界面「能选哪些兵种」的注册表；
+2. 开启后进入人机局会在过场动画阶段被踢回主界面：补丁日志 `bot_loadout installed=4 mask=12`，`sparta_battle_started` 之后 1.7–2.5 秒卸图，整局没有 `native_round_phase`；
+3. 只开人机侧也会让部署界面停在「足够玩家就绪后开始回合」——回合计时其实在跑，但普通兵种同样点不了、聊天发不出去、换边无响应。
+
+控制台现在的强制措施：
+
+- `GET /api/schema` 不再返回 `elite_kits`，前端也不再有卡片、导航副标题、`elite_classes` 控件与相关样式；
+- `engine._pin_elite()` 把 `enabled` / `player_enabled` 一律钉为 `False`，旧预设或历史 ini 都无法把它打开；
+- 部署时 `[elite_kits]` 被强制写成 `enabled=0` / `player_enabled=0`；
+- `engine.elite_launch_args()` 恒返回空串，启动游戏不再拼接 `-dataPath "ModData/BF1Bot-Elite-*"`。
+
+`Frosty/Mods/` 下的 `BF1-Bot-Elite-Deploy.fbmod` 与 `Frosty/Plugins/BF1EliteDeploy.dll` 仅作留存，**请勿在 Frosty Mod Manager 中手动启用**。若旧版本里开启过精英兵，升级后点一次「一键部署」即可把 ini 写回关闭状态。

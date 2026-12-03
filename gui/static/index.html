@@ -107,7 +107,7 @@
             </span>
             <span class="nav-label">
               <strong>对局设置</strong>
-              <small>精英兵 · 处理器 · 对局规则</small>
+              <small>人机数量 · 对局规则 · 处理器</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
           </button>
@@ -253,9 +253,6 @@
 <details class="fold" name="matchSection"><summary>自动标记</summary>
 <div class="card" id="spotConfigCard"></div>
 </details>
-<details class="fold" name="matchSection"><summary>精英兵</summary>
-<div class="card" id="eliteCard"></div>
-</details>
 <details class="fold" name="matchSection"><summary>征服目标分数</summary>
 <form class="card" id="conquestForm">
                 <div class="card-head"><h3>征服胜利条件</h3></div>
@@ -376,6 +373,22 @@
               <button id="btnDeployGame" class="btn btn-primary" type="button">一键部署</button>
               <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
+          </div>
+
+          <!-- Offline mod import -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>原版离线模组导入</h3>
+                <p class="muted">还没装原版模组时，选择 <code>BF1BOT_3779779_Pre-Alpha_v0.3.zip</code> 直接导入；包内 <code>dinput8.dll</code> 会自动改名为 <code>bf1bot.dll</code>。首次写入前会先保存一份纯净备份。</p>
+              </div>
+              <span class="pill pill-mono" id="vanillaPill">纯净备份：未知</span>
+            </div>
+            <div class="dir-bar">
+              <input id="modZipInput" type="text" placeholder="例如：D:DownloadsBF1BOT_3779779_Pre-Alpha_v0.3.zip">
+              <button id="btnImportMod" class="btn btn-secondary" type="button">导入原版模组</button>
+            </div>
+            <p class="muted" id="importModStatus"></p>
           </div>
 
 

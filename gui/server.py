@@ -41,6 +41,7 @@ CLIENT_MAX_JSON = 16 * 1024
 CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "action", "request_id")
 AUDIT_PATHS = frozenset({
     "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
+    "/api/equipment", "/api/game-dir/vanilla", "/api/game-dir/import-mod",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
     "/api/game/launch", "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
@@ -141,6 +142,29 @@ def discover_game_dir(saved):
     if not found or not Path(found).is_dir() or not (Path(found) / "BF1OFFLINE.exe").is_file():
         return None
     return found
+
+
+def _open_app_window(url):
+    """Open the console in a standalone native window via Edge/Chrome --app.
+
+    Falls back to the default browser when neither is installed, so the console
+    still opens on a bare Windows install.
+    """
+    candidates = (
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:Program Files")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
+    )
+    for exe in candidates:
+        if exe.is_file():
+            try:
+                subprocess.Popen([str(exe), f"--app={url}", "--window-size=1380,880"], close_fds=True)
+                return True
+            except OSError:
+                continue
+    webbrowser.open(url)
+    return False
 
 
 def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STATE_PATH, game_dir=None, log_dir=None):
@@ -394,6 +418,15 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, engine.get_schema()
             if path == "/api/state":
                 return 200, self.server.state()
+            if path == "/api/equipment":
+                return 200, engine.load_equipment_catalog()
+            if path == "/api/game-dir/vanilla":
+                query = parse_qs(self.requestline.split()[1].partition("?")[2], keep_blank_values=True)
+                wanted = (query.get("game_dir") or [""])[0]
+                target = wanted or self.server.game_dir
+                if not target:
+                    raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
+                return 200, engine.vanilla_status(target)
             if path == "/api/conquest-target":
                 return 200, engine.read_conquest_target()
             if path == "/api/presets":
@@ -465,6 +498,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
             os.startfile(str(exe), arguments=engine.elite_launch_args(exe.parent), cwd=str(exe.parent))
             return 200, {"launched": True}
+        if path == "/api/game-dir/import-mod":
+            result = engine.import_offline_mod(_required(body, "zip_path"), _required(body, "game_dir"))
+            self.server.remember(result["game_dir"])
+            return 200, result
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
@@ -524,6 +561,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--app", action="store_true",
+                        help="open the console in a standalone desktop window (Edge/Chrome --app)")
     parser.add_argument("--game-dir")
     parser.add_argument("--proxy-dll", type=Path, help="compiled dinput8.dll to deploy")
     args = parser.parse_args(argv)
@@ -539,7 +578,10 @@ def main(argv=None):
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            if args.app:
+                _open_app_window(url)
+            else:
+                webbrowser.open(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

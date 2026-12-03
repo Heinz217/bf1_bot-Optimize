@@ -6,9 +6,10 @@ param(
     [switch]$NoBrowser
 )
 
-$argsList = @((Join-Path $PSScriptRoot "server.py"), "--port", $Port)
+$argsList = @((Join-Path $PSScriptRoot "server.py"), "--port", $Port, "--app")
 if ($GameDir) { $argsList += @("--game-dir", $GameDir) }
 if ($ProxyDll) { $argsList += @("--proxy-dll", $ProxyDll) }
 if ($NoBrowser) { $argsList += "--no-browser" }
 
-python @argsList
+& (Join-Path $PSScriptRoot "runtime\python.exe") -B @argsList
+exit $LASTEXITCODE

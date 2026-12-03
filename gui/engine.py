@@ -7,7 +7,7 @@ from functools import cache
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import zipfile
 
 from gui import logging_sys as diagnostics
 from tools import verify_runtime_log as runtime
@@ -34,6 +35,14 @@ MAP_FILE = "MapList.txt"
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
 TWEAK_FILE = "bf1bot_tweaks.ini"
 DEPLOY_FILES = (TWEAK_FILE, PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE, PROXY_FILE)
+# Pristine snapshot taken once, before this console first writes anything. The
+# 208 MB game executable and the credential-bearing config.txt stay out of it.
+VANILLA_DIR = "bf1bot_vanilla_backup"
+VANILLA_FILES = (PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE, MAP_FILE)
+# Marker files a BF1BOT_3779779 offline mod archive must provide.
+OFFLINE_MOD_REQUIRED = ("BF1OFFLINE.exe", "2042LSX.dll", "dinput8.dll")
+OFFLINE_MOD_MIN_BYTES = 1_000_000
+OFFLINE_MOD_MAX_BYTES = 4 * 1024 ** 3
 GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE,
               TWEAK_FILE, LOG_FILE, "reports")
 BUILTINS = ("v34_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
@@ -513,6 +522,8 @@ def default_config():
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
         "spot": defaults(SPOT_PARAMETERS),
         "rules": defaults(RULE_PARAMETERS),
+        # Kept for configuration-shape stability; always pinned to disabled by
+        # _pin_elite() because the feature is withdrawn from the console.
         "elite_kits": defaults(ELITE_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
         "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
@@ -603,6 +614,20 @@ def _normalize_map_list(value):
     return {"mode": mode}
 
 
+def _pin_elite(elite):
+    """Elite deployment is withdrawn from the console.
+
+    The feature patches a frontend network registry; in testing, enabling it left
+    the deploy screen unusable (the round runs, but no class can be picked). The
+    schema entry is gone and every stored value is pinned to the disabled
+    defaults, so an old preset or ini can never turn it back on through the
+    console.
+    """
+    elite["enabled"] = False
+    elite["player_enabled"] = False
+    return elite
+
+
 def normalize_config(config, extensions=None):
     if extensions is None:
         extensions = _load_extensions()
@@ -630,7 +655,7 @@ def normalize_config(config, extensions=None):
     if all(rules[key] for key in INFANTRY_BANS):
         raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
-                rules=rules, elite_kits=_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits"),
+                rules=rules, elite_kits=_pin_elite(_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits")),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
                 mod_config=_normalize_mod(config.get("mod_config", {})),
@@ -1177,6 +1202,26 @@ def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=Non
     return _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path, map_list_path)[0]
 
 
+_EQUIPMENT_CATALOG = None
+
+
+def load_equipment_catalog():
+    """Chinese class/equipment catalog shipped as data next to the console.
+
+    Each entry is {"id": "U_Dynamite", "name_cn": "炸药", "short": "Dynamite"}.
+    The panel uses it to offer the full weapon/gadget list by Chinese name; the
+    configuration still stores the same comma-separated resource ids.
+    """
+    global _EQUIPMENT_CATALOG
+    if _EQUIPMENT_CATALOG is None:
+        path = GUI / "data" / "class_equipment.json"
+        try:
+            _EQUIPMENT_CATALOG = read_json(path) if path.is_file() else {}
+        except (OSError, ValueError):
+            _EQUIPMENT_CATALOG = {}
+    return _EQUIPMENT_CATALOG
+
+
 def load_repo_config():
     with diagnostics.Operation("config_load", "parse", category="config_parse_error",
                                source="repo", fallback_source="baseline", row_count=len(_baseline()["patches"])) as op:
@@ -1186,22 +1231,11 @@ def load_repo_config():
 
 
 def elite_launch_args(game):
-    tweaks = game / TWEAK_FILE
-    switches = {}
-    if tweaks.is_file():
-        for section, m, _ in _ini_lines(_read_ini(tweaks)):
-            if section == "elite_kits" and m and m[2].lower() in ("enabled", "player_enabled"):
-                switches.setdefault(m[2].lower(), _win32_int(m[3]))
-    player = switches.get("player_enabled", False)
-    if not player and not switches.get("enabled"):
-        return ""
-    profile = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
-    patch = game / "ModData" / profile / "Patch"
-    if (patch / "mods.json").is_file() and (patch / "layout.toc").is_file():
-        names = {item["name"] for item in read_json(patch / "mods.json")}
-        if "BF1 Bot Elite Deployment" in names and ("BF1 Player Elite Menu" in names) == player:
-            return f'-dataPath "ModData/{profile}"'
-    raise ConfigError(f"缺少已应用的精英兵资源方案 {profile}。请按「对局设置 → 精英兵」的首次准备说明生成后再启动。")
+    """Elite deployment is withdrawn; always launch with the stock data path.
+
+    Kept as a function because the launch endpoint still asks for the arguments.
+    """
+    return ""
 
 
 def load_game_config(game_dir):
@@ -1226,7 +1260,6 @@ def get_schema():
         },
         "spot": SPOT_PARAMETERS,
         "rules": RULE_PARAMETERS,
-        "elite_kits": ELITE_PARAMETERS,
         "performance": PERFORMANCE_PARAMETERS,
         "operations": OPERATIONS_PARAMETERS,
         "mod_config": {
@@ -1347,6 +1380,141 @@ def _snapshot(directory, names):
         path = directory / name
         result[name] = path.read_bytes() if _safe_entry(path) else None
     return result
+
+
+def _vanilla_dir(game_dir):
+    return game_dir / VANILLA_DIR
+
+
+def ensure_vanilla_backup(game_dir):
+    """Snapshot the untouched game files once, before this console first writes.
+
+    Kept apart from the per-deployment backups so one pristine copy always
+    survives, no matter how many times the player redeploys.
+    """
+    game_dir = _game_path(game_dir)
+    dest = _vanilla_dir(game_dir)
+    manifest = dest / "manifest.json"
+    if _safe_entry(manifest):
+        try:
+            files = read_json(manifest).get("files", {})
+        except (OSError, ValueError):
+            files = {}
+        return {"created": False, "path": str(dest), "files": files}
+    entries = {}
+    with WRITE_LOCK:
+        with diagnostics.Operation("vanilla_backup", "write", game_dir="<GAME_DIR>") as op:
+            dest.mkdir(parents=True, exist_ok=True)
+            for name in VANILLA_FILES:
+                path = game_dir / name
+                if not _safe_entry(path):
+                    continue
+                shutil.copy2(path, dest / name)
+                entries[name] = (dest / name).stat().st_size
+            payload = json_text({"created": datetime.now().isoformat(timespec="seconds"),
+                                 "files": entries}).encode("utf-8")
+            _atomic_write(manifest, payload)
+            op.emit("Pristine backup created", target_files=sorted(entries))
+    return {"created": True, "path": str(dest), "files": entries}
+
+
+def vanilla_status(game_dir):
+    game_dir = _game_path(game_dir)
+    dest = _vanilla_dir(game_dir)
+    manifest = dest / "manifest.json"
+    if not _safe_entry(manifest):
+        return {"present": False, "path": str(dest), "files": {}}
+    try:
+        payload = read_json(manifest)
+    except (OSError, ValueError):
+        payload = {}
+    return {"present": True, "path": str(dest), "created": payload.get("created"),
+            "files": payload.get("files", {})}
+
+
+def _safe_member(name):
+    parts = PurePosixPath(name.replace(chr(92), "/")).parts
+    return (bool(parts) and all(part not in ("", ".", "..") for part in parts)
+            and not re.match(r"[A-Za-z]:", parts[0]))
+
+
+def import_offline_mod(zip_path, game_dir):
+    """Install the upstream BF1BOT offline mod from its archive.
+
+    The archive ships the closed AI module as dinput8.dll; this copies it in,
+    renames it to bf1bot.dll and leaves the hot-patch proxy deployment to the
+    normal flow. The pristine game files are snapshotted first.
+    """
+    diagnostics.add_game_dir(game_dir)
+    with diagnostics.Operation("game_import_mod", "validate", game_dir="<GAME_DIR>") as op:
+        if not isinstance(zip_path, str) or not zip_path.strip():
+            raise ConfigError("请选择原版离线模组压缩包（BF1BOT_3779779_Pre-Alpha_v0.3.zip）")
+        source = Path(zip_path.strip().strip(chr(34))).expanduser()
+        try:
+            source = source.resolve()
+        except OSError as exc:
+            raise ConfigError(f"压缩包路径无效：{exc}") from exc
+        if not _safe_entry(source):
+            raise ConfigError("找不到所选压缩包，请确认文件仍在原位置", category="not_found")
+        if source.suffix.lower() != ".zip":
+            raise ConfigError("请选择 .zip 格式的原版离线模组压缩包")
+        if source.stat().st_size > OFFLINE_MOD_MAX_BYTES:
+            raise ConfigError("压缩包体积异常，已拒绝导入")
+        game_dir = _game_path(game_dir)
+        op.stage = "parse"
+        try:
+            archive = zipfile.ZipFile(source)
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise ConfigError(f"无法读取压缩包：{exc}") from exc
+        with archive:
+            members = [info for info in archive.infolist() if not info.is_dir()]
+            names = {info.filename.replace(chr(92), "/"): info for info in members}
+            located = {}
+            for marker in OFFLINE_MOD_REQUIRED:
+                candidates = sorted((name for name in names
+                                     if name == marker or name.endswith("/" + marker)),
+                                    key=lambda name: name.count("/"))
+                if not candidates:
+                    raise ConfigError(f"压缩包内缺少 {marker}，这不是原版离线模组包"
+                                      "（应包含 BF1OFFLINE.exe、2042LSX.dll 与 dinput8.dll）")
+                located[marker] = names[candidates[0]]
+            module = located["dinput8.dll"]
+            if module.file_size < OFFLINE_MOD_MIN_BYTES:
+                raise ConfigError("压缩包内的 dinput8.dll 过小，不是原版 7.5 MB 模组")
+            prefix = located["BF1OFFLINE.exe"].filename.replace(chr(92), "/").rsplit("/", 1)[0]
+            if prefix:
+                prefix += "/"
+            selected = [info for info in members
+                        if info.filename.replace(chr(92), "/").startswith(prefix)]
+            total = sum(info.file_size for info in selected)
+            if not selected or total > OFFLINE_MOD_MAX_BYTES:
+                raise ConfigError("压缩包内容异常，已拒绝导入")
+            for info in selected:
+                if not _safe_member(info.filename.replace(chr(92), "/")[len(prefix):]):
+                    raise ConfigError(f"压缩包内含有非法路径：{info.filename}")
+        op.fields.update(rows=len(selected), bytes=total)
+        backup = ensure_vanilla_backup(game_dir)
+        op.fields["vanilla_backup"] = str(backup["path"])
+        op.stage = "write"
+        written = []
+        with WRITE_LOCK, diagnostics.Operation("game_import_writer", "write", game_dir="<GAME_DIR>") as writer:
+            with zipfile.ZipFile(source) as archive:
+                for info in selected:
+                    rel = info.filename.replace(chr(92), "/")[len(prefix):]
+                    target = game_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(info) as handle, target.open("wb") as out:
+                        shutil.copyfileobj(handle, out, 1024 * 1024)
+                    written.append(rel)
+            writer.emit("Offline mod extracted", written=len(written))
+        renamed = False
+        module_path = game_dir / PROXY_FILE
+        if _safe_entry(module_path) and module_path.stat().st_size >= OFFLINE_MOD_MIN_BYTES:
+            os.replace(module_path, game_dir / "bf1bot.dll")
+            renamed = True
+        op.emit("Offline mod imported", renamed=renamed, files=len(written))
+        return {"game_dir": str(game_dir), "files": sorted(written), "renamed": renamed,
+                "vanilla_backup": str(backup["path"]), "created_backup": backup["created"]}
 
 
 def _conquest_preference():
@@ -1496,6 +1664,8 @@ def deploy_to_game_dir(config, game_dir, options=None):
             copy_proxy = options["copy_proxy_dll"] if "copy_proxy_dll" in options else _proxy_update_available(game_dir)
             op.fields["copy_proxy_dll"] = copy_proxy
             op.emit("Deployment preflight passed")
+            # Keep one pristine snapshot of the files this console may overwrite.
+            ensure_vanilla_backup(game_dir)
             op.stage = "snapshot"
             files = list(DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE))
             if preview["config"]["map_list"]["mode"] is not None and MAP_FILE not in files:

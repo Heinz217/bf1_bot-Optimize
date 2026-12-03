@@ -1469,17 +1469,6 @@ input[type="range"]:disabled {
   }
 }
 
-.elite-classes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-}
-.elite-classes legend { margin-bottom: 8px; font-weight: 600; }
-.elite-classes label { display: inline-flex; align-items: center; gap: 4px; }
-
 /* Keep routine configuration in front; diagnostics live in their own panels. */
 .nav-label small, .nav-badge, .mini-meter, #pillPatchCount, #pillCaveUsage {display:none}
 .topbar {flex-wrap:wrap}

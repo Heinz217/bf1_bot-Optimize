@@ -2,6 +2,41 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.5-r4 / 12.4 优化版 — 2026-12-03（补丁表不变，113 条）
+
+本版以 **v3.5-r3 发布包**为唯一基线重做，目标是「少改、可验证、界面不乱」。三项改进 + 一项致命功能的移除。
+
+### 新增：完整中文装备目录（禁用清单重做）
+
+- 随包新增数据文件 `gui/data/class_equipment.json`（33 KB）：**150 条主/副武器变体 + 38 种道具与手雷**，每条为 `{id, name_cn, short}`，覆盖四个兵种的 `primary`/`sidearms`/`gadgets` 与通用 `sidearms`/`grenades`。
+- 新增接口 `GET /api/equipment`；前端「禁用清单」多出 **「变体（精确）」** 分组（148 项，中文名带兵种前缀），「禁用 AI 道具」由 9 项固定清单扩展为 突击/医疗/支援/侦察/手雷 五个目录分组，原有 9 个整类条目保留在「常用（整类）」。
+- 写入格式不变：仍是 `[rules] banned_weapons` / `banned_gadgets` 逗号分隔的资源 ID，**代理侧零改动**；上限仍为 256 / 64。
+- 数据来源：`siilm/battlefield-director`（MIT，其版权行标注本项目贡献者）与 `bili-22/BF1.ServerAdminTools` 的武器数据整理。
+- 测试：`tests/test_equipment_catalog.py`（全部 ID 合法、原样写入、自由文本仍可填、上限仍生效）。
+
+### 新增：原版离线模组导入 + 首次纯净备份
+
+- `engine.import_offline_mod(zip, game_dir)` + `POST /api/game-dir/import-mod`：「部署与备份」页新增导入卡片，可选 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 直接安装。
+- 校验：必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥1 MB 的 `dinput8.dll`；拒绝 `..` 路径穿越、非 zip、超大包；解压后把模组 `dinput8.dll` 改名为 `bf1bot.dll`。
+- `ensure_vanilla_backup()`：首次写入前把 `dinput8.dll`/`bf1bot.dll`/补丁表/各 ini **快照到 `bf1bot_vanilla_backup\`**，只创建一次、不覆盖；刻意排除 `config.txt`（含账号密码）与 208 MB 的 `BF1OFFLINE.exe`。`GET /api/game-dir/vanilla` 供界面显示状态。
+- 测试：`tests/test_deploy_import.py`（导入+改名、纯净备份早于导入、只建一次、缺标记包被拒、路径穿越被拒）。
+
+### 新增：桌面窗口模式
+
+- `server.py` 新增 `--app`：调用 Edge / Chrome 的 `--app=<url> --window-size=1380,880`，找不到浏览器时回退默认浏览器；`_open_app_window()` 按 `PROGRAMFILES(X86)`/`PROGRAMFILES` 探测。
+- `参数控制台.bat`、`gui/launch_gui.bat`、`gui/launch_gui.ps1` 默认带 `--app`；删掉该参数即回到浏览器模式。
+
+### 移除：精英兵部署（致命问题）
+
+- **现象**：开启精英兵后人机局会在过场动画阶段被踢回主界面（`sparta_battle_started` 后 1.7–2.5 秒卸图、整局无 `native_round_phase`）；只开人机侧也会让部署界面停在「足够玩家就绪后开始回合」——回合在跑，但任何兵种都无法部署、聊天发不出去、换边点不动。
+- **根因**：`BF1-Bot-Elite-Deploy.fbmod` 改写前端 `levels/frontend/soldierpresentationsublevel_networkregistry_win32`（部署界面的兵种注册表）；导出工具 `tools/elite_deploy/BF1EliteDeploy.cs` 正是批量修改 `NetworkRegistryAsset`。
+- **处理**：schema 不再暴露 `elite_kits`；前端删除精英兵卡片、导航副标题、`elite_classes` 控件与相关样式；`_pin_elite()` 把 `enabled`/`player_enabled` 钉死为关闭；部署时强制写回 `enabled=0`/`player_enabled=0`；`elite_launch_args()` 恒返回空串（不再拼接 `-dataPath`）。
+- **保留**：`Frosty/Mods/` 下的资源文件仅作留存，说明文档已标注「请勿手动启用」。
+
+### 验证
+
+- `python -m unittest discover -s tests` **53/53 通过**（含改写后的两条精英兵下线用例）；发布包内另有两个随包可跑的脚本测试；已实机确认正常开局与连续换边。
+
 ## v3.5-r3 — 2026-12-03（补丁表不变，113 条）
 
 - **新增：控制台调行动模式兵力**　「对局设置 → 行动模式兵力」读写原模组 `config.txt` 的 `[Operations]`。据运行期解密镜像反汇编确认：键为 `InitialTickets`/`Battalion2..4Tickets`/`SectorMinimumTickets`/`RetreatKillTickets`，读取函数以 `-1` 为默认，只接受 `-1` 或 `1–65535`（后两项为 `-1` 或 `0–65535`），其余值回落 `-1`。控制台取值域与之一致。

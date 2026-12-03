@@ -71,11 +71,22 @@ ms=61000 thread=1 sparta_level_unload_cleanup
 
 
 class CompilerTests(unittest.TestCase):
-    def test_elite_config_round_trip_and_legacy_ini(self):
+    def test_elite_config_is_pinned_off(self):
+        """精英兵已从控制台下线：配置读入与写回都被钉成关闭。
+
+        资源层会改写前端 NetworkRegistry、开启后部署界面失效，因此即使 ini 里
+        写着 enabled=1 或旧预设带着开启状态，也不允许它重新生效。
+        """
         elite = dict(enabled=True, max_per_team=2, respawn_cooldown_s=0, classes="runner, SENTRY")
         built = self.round_trip({"elite_kits": elite})
         self.assertEqual(built["row_count"], 113)
-        self.assertIn("classes=Sentry,Runner", built["files"][engine.TWEAK_FILE])
+        written = built["files"][engine.TWEAK_FILE]
+        self.assertIn("classes=Sentry,Runner", written)
+        self.assertIn("[elite_kits]", written)
+        self.assertIn("enabled=0", written)
+        self.assertNotIn("[elite_kits]\r\nenabled=1", written)
+        self.assertNotIn("player_enabled=1", written)
+        # 越界值仍然被拒绝（归一化逻辑保留，只是开关被钉死）
         for values in ({"max_per_team": 257}, {"respawn_cooldown_s": -1}, {"classes": "Unknown"}):
             self.assertFalse(engine.preview_config({"elite_kits": values})["valid"])
         with tempfile.TemporaryDirectory() as folder:
@@ -90,30 +101,36 @@ class CompilerTests(unittest.TestCase):
             saved = engine.update_tweaks(legacy, config)
             self.assertTrue(saved.startswith(legacy))
             self.assertIn("[elite_kits]\r\nenabled=0", saved)
-            write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
+            # 旧 ini 里写着开启时，读入同样被钉成关闭，其余字段照常归一化。
+            write_text(tweaks, "[elite_kits]\nenabled=2\nplayer_enabled=1\nmax_per_team=500\nclasses=unknown,sentry\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(parsed["elite_kits"], dict(enabled=True, player_enabled=False, max_per_team=256,
-                                                       respawn_cooldown_s=120, classes="Sentry"))
+            self.assertFalse(parsed["elite_kits"]["enabled"])
+            self.assertFalse(parsed["elite_kits"]["player_enabled"])
+            self.assertEqual(parsed["elite_kits"]["max_per_team"], 256)
+            self.assertEqual(parsed["elite_kits"]["classes"], "Sentry")
 
-    def test_elite_launch_profiles(self):
+    def test_elite_launch_never_uses_custom_data_path(self):
+        """启动参数恒定为空：无论 ini 写什么、ModData 方案是否存在。"""
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             self.assertEqual(engine.elite_launch_args(game), "")
             for bots, player in ((True, False), (False, True), (True, True)):
                 cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
-                write_text(game / engine.TWEAK_FILE, engine.update_tweaks("", cfg))
+                self.assertFalse(cfg["elite_kits"]["enabled"])
+                self.assertFalse(cfg["elite_kits"]["player_enabled"])
+                written = engine.update_tweaks("", cfg)
+                self.assertIn("enabled=0", written)
+                self.assertNotIn("player_enabled=1", written)
+                write_text(game / engine.TWEAK_FILE, written)
                 name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
                 patch = game / "ModData" / name / "Patch"
                 patch.mkdir(parents=True, exist_ok=True)
                 (patch / "layout.toc").touch()
-                write_text(patch / "mods.json", "[]")
-                with self.assertRaises(engine.ConfigError):
-                    engine.elite_launch_args(game)
-                mods = [{"name": "BF1 Bot Elite Deployment"}]
-                if player:
-                    mods.append({"name": "BF1 Player Elite Menu"})
-                write_text(patch / "mods.json", json.dumps(mods))
-                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "ModData/{name}"')
+                write_text(patch / "mods.json", json.dumps([{"name": "BF1 Bot Elite Deployment"}]))
+                self.assertEqual(engine.elite_launch_args(game), "")
+            # 手写 ini 直接开启也不会带 -dataPath。
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+            self.assertEqual(engine.elite_launch_args(game), "")
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
