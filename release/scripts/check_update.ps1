@@ -12,7 +12,7 @@ if ([Console]::IsOutputRedirected) {
 $PackageRoot = Split-Path -Parent $PSScriptRoot
 $RepoOwner   = "moom1zzziii-glitch"
 $RepoName    = "bf1_bot-Optimize"
-$AssetName   = "BF1BOT-AI-12.4.zip"
+$AssetPattern = "^BF1BOT-AI-.*[.]zip$"
 
 function Write-Info([string]$Msg) { Write-Host $Msg -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host $Msg -ForegroundColor Green }
@@ -87,9 +87,10 @@ if ($bestVersion -le $localV) {
 Write-Info "[发现新版本] $($best.tag_name)（当前 $LocalVersion）"
 if ($best.name) { Write-Host ("  版本说明：" + $best.name) }
 
-$asset = @($best.assets | Where-Object { $_.name -eq $AssetName })
+$asset = @($best.assets | Where-Object { $_.name -match $AssetPattern })
+if ($asset.Count -eq 0) { $asset = @($best.assets | Where-Object { $_.name -like "*.zip" }) }
 if ($asset.Count -eq 0) {
-    Write-Err "[错误] 该正式版没有附带安装包（$AssetName），请联系作者。"
+    Write-Err "[错误] 该正式版没有附带安装包（.zip），请联系作者。"
     exit 1
 }
 $asset = $asset[0]
@@ -101,7 +102,7 @@ if ($CheckOnly) {
 }
 
 $tempRoot = Join-Path $env:TEMP ("bf1bot-update-" + $best.tag_name)
-$zipPath = Join-Path $tempRoot $AssetName
+$zipPath = Join-Path $tempRoot $asset.name
 Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 
