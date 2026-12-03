@@ -160,6 +160,7 @@ RULE_PARAMETERS = {
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
     "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
+    "player_enabled": boolean(False, "在玩家的部署界面显示精英兵。人机名额和冷却不影响玩家。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
@@ -1000,7 +1001,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                         elite[key] = ",".join(k for k in ELITE_CLASSES if k.lower() in tokens)
                     else:
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
-                        elite[key] = bool(number) if key == "enabled" else min(number, ELITE_PARAMETERS[key]["max"])
+                        elite[key] = bool(number) if ELITE_PARAMETERS[key]["type"] == "bool" else min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
@@ -1037,6 +1038,25 @@ def load_repo_config():
         config, row_count = _parse_config_from_files(PATCHES / PATCH_FILE, PATCHES / SPOT_FILE)
         op.emit("Repository configuration loaded", row_count=row_count, fallback_source=None)
         return config
+
+
+def elite_launch_args(game):
+    tweaks = game / TWEAK_FILE
+    switches = {}
+    if tweaks.is_file():
+        for section, m, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "elite_kits" and m and m[2].lower() in ("enabled", "player_enabled"):
+                switches.setdefault(m[2].lower(), _win32_int(m[3]))
+    player = switches.get("player_enabled", False)
+    if not player and not switches.get("enabled"):
+        return ""
+    profile = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
+    patch = game / "ModData" / profile / "Patch"
+    if (patch / "mods.json").is_file() and (patch / "layout.toc").is_file():
+        names = {item["name"] for item in read_json(patch / "mods.json")}
+        if "BF1 Bot Elite Deployment" in names and ("BF1 Player Elite Menu" in names) == player:
+            return f'-dataPath "ModData/{profile}"'
+    raise ConfigError(f"缺少已应用的精英兵资源方案 {profile}。请按「对局设置 → 精英兵」的首次准备说明生成后再启动。")
 
 
 def load_game_config(game_dir):

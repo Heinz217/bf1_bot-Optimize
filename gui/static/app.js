@@ -870,11 +870,18 @@ function renderSpotAndModTab() {
   rulesCard.appendChild(rulesList);
 
   const eliteCard = document.getElementById("eliteCard");
-  eliteCard.innerHTML = '<div class="card-head"><div><h3>AI 精英兵部署</h3><p class="muted">先用 Frosty Editor 插件 BF1EliteDeploy 导出精英兵 .fbmod，在 Mod Manager 中启用，再部署配置并重启离线游戏。</p></div></div>';
+  eliteCard.innerHTML = `
+    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">分别选择谁可以直接部署。修改后点「部署到游戏」，再从控制台启动游戏。</p></div></div>
+    <details class="fold"><summary>首次准备：Frosty 资源方案</summary>
+      <p>如果本机还没有方案，在 Frosty Mod Manager 中复制平时使用的模组组合，保留原有模组和顺序。使用补丁包 Frosty/Mods 下的两个文件：</p>
+      <ul><li><code>BF1Bot-Elite-AI</code>：只追加 BF1-Bot-Elite-Deploy.fbmod。</li>
+      <li><code>BF1Bot-Elite-Player</code>：追加上述人机包和 BF1-Player-Elite-Menu.fbmod。</li></ul>
+      <p>按上述名称分别应用方案，生成 ModData 后即可在这里切换。两项都关闭时沿用原启动方式。</p>
+    </details>`;
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.elite_kits)) {
-    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "启用精英兵部署"} : spec, false));
+    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "人机可部署精英兵"} : key === "player_enabled" ? {...spec, label: "玩家可从部署界面选择精英兵"} : spec, false));
   }
   eliteCard.appendChild(eliteList);
 
@@ -1564,6 +1571,25 @@ function bindEvents() {
       switchTab("deploy");
       document.getElementById("gameDirInput").focus();
       toast("请在下方输入游戏根目录并确认选项后部署", "warn");
+    }
+  });
+
+  const launch = document.getElementById("btnLaunchGame");
+  launch.addEventListener("click", async () => {
+    if (!app.gameDir || document.getElementById("gameDirInput").value.trim() !== app.gameDir) {
+      switchTab("deploy");
+      document.getElementById("gameDirInput").focus();
+      toast("请先扫描要启动的游戏目录", "warn");
+      return;
+    }
+    launch.disabled = true;
+    try {
+      await api("POST", "/api/game/launch", {});
+      toast("已请求启动离线游戏");
+    } catch (err) {
+      toast(err.message, "danger");
+    } finally {
+      launch.disabled = false;
     }
   });
 
