@@ -1785,8 +1785,9 @@ async function init() {
     app.presets = presetsData.presets || [];
     app.proxyStatus = proxyStatus;
 
+    document.title = `BF1BOT AI 战术配置台 · ${schema.release}`;
     document.getElementById("brandSub").textContent =
-      `BF1BOT v0.3 · ${schema.version}（${schema.baseline_rows} 条热补丁 + 原生标记）`;
+      `BF1BOT v0.3 · ${schema.release}（${schema.baseline_rows} 条热补丁 + 原生标记）`;
     document.getElementById("configSourceBadge").textContent =
       state.config_source === "repo" ? "来源: patches/" : "来源: 内置基线";
 

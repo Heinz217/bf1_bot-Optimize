@@ -754,7 +754,8 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
         self.assertEqual(self.request("GET", "/"), b"Smoke test fixture")
         schema = self.request("GET", "/api/schema")
-        self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/3.4")
+        self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v"))
+        self.assertEqual(schema["release"], engine.RELEASE_VERSION)
         self.assertEqual(schema["version"], "v3.5")
         self.assertEqual(schema["baseline_rows"], 113)
         self.assertEqual(schema["default_config"], engine.default_config())
@@ -814,7 +815,7 @@ class HTTPTests(unittest.TestCase):
         events = self.request("GET", "/api/app-logs")["events"]
         start = next(event for event in events if event["event"] == "server_start")
         self.assertIsNone(start["request_id"])
-        self.assertEqual(start["app_version"], "v3.5")
+        self.assertEqual(start["app_version"], engine.RELEASE_VERSION)
         self.assertEqual(start["baseline_rows"], 113)
         self.assertEqual(start["config_source"], "repo")
         self.assertEqual(start["port"], self.httpd.server_address[1])

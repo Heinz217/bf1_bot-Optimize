@@ -24,6 +24,7 @@ from gui.frosty_layout import patch_head
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
+RELEASE_VERSION = (GUI / "VERSION").read_text("ascii").strip()
 REPO = GUI.parent
 PACKAGED = not (REPO / "patches").is_dir() and (REPO / "files" / "bf1bot_patches.txt").is_file()
 PATCHES = REPO / ("files" if PACKAGED else "patches")
@@ -1154,6 +1155,7 @@ def get_schema():
     extensions = _load_extensions()
     return {
         "version": _baseline()["version"],
+        "release": RELEASE_VERSION,
         "baseline_rows": len(_baseline()["patches"]),
         "modules": {
             name: dict(title=MODULE_LABELS[name], default_enabled=True, patch_count=_baseline()["modules"][name],

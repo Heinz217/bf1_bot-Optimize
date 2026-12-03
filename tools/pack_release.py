@@ -15,12 +15,12 @@ else:
     from elite_deploy.verify_package import MOD_TITLES, verify_pair
 
 REPO = Path(__file__).resolve().parent.parent
-ROOT_FOLDER = "BF1BOT-AI-Patch-v3.5-r2-preview4"
-PREVIEW_NAME = re.compile(r"BF1BOT-AI-Patch-v3\.5-r2-preview[1-9][0-9]*")
+ROOT_FOLDER = "BF1BOT-AI-Patch-" + (REPO / "gui/VERSION").read_text("ascii").strip()
+PREVIEW_NAME = re.compile(r"BF1BOT-AI-Patch-v[0-9]+\.[0-9]+-r[1-9][0-9]*-preview[1-9][0-9]*")
 DEFAULT_OUT = Path.home() / "Desktop" / f"{ROOT_FOLDER}.zip"
 DEFAULT_OBJDUMP = Path(r"C:\msys64\ucrt64\bin\objdump.exe")
 GUI_FILES = (
-    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", "gui/baseline_v35.json",
+    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", "gui/baseline_v35.json", "gui/VERSION",
     "gui/launch_gui.bat", "gui/launch_gui.ps1", "gui/static/index.html", "gui/static/app.js",
     "gui/static/styles.css", "gui/presets/v34_default.json", "gui/presets/no_mortar_infantry.json",
     "gui/presets/vanilla_conservative.json", "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
@@ -130,7 +130,9 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
     verify_patches(patches_txt, spot_ini)
     verify_release_text_files(release_dir)
 
-    folder = out_path.stem if PREVIEW_NAME.fullmatch(out_path.stem) else ROOT_FOLDER
+    folder = ROOT_FOLDER
+    if PREVIEW_NAME.fullmatch(out_path.stem) and out_path.stem != folder:
+        raise ValueError(f"发布包文件名和配置台版本不一致，当前版本的文件名为 {folder}.zip")
     entries = {
         f"{folder}/一键安装.bat": release_dir / "一键安装.bat",
         f"{folder}/一键卸载还原.bat": release_dir / "一键卸载还原.bat",

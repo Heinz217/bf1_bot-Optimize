@@ -59,7 +59,8 @@ def check_portable_gui(package):
                 if ready:
                     url = ready.group().decode("ascii")
                     with urlopen(url + "api/schema", timeout=5) as response:
-                        assert json.load(response)["baseline_rows"] == 113
+                        schema = json.load(response)
+                        assert schema["baseline_rows"] == 113 and schema["release"] == package.name.removeprefix("BF1BOT-AI-Patch-")
                     with urlopen(url + "api/app-logs?event=server_start", timeout=5) as response:
                         events = json.load(response)["events"]
                     assert any(row.get("python_version") == "3.14.10" for row in events), events

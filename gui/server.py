@@ -137,7 +137,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
         except Exception:
             proxy = dict(exists=None, needs_recompile=None)
         log.emit("server", "server_start", "Loopback server ready", stage="startup",
-                 duration_ms=diagnostics.elapsed_ms(started_at), app_version="v3.5", baseline_rows=len(engine.baseline_rows()),
+                 duration_ms=diagnostics.elapsed_ms(started_at), app_version=engine.RELEASE_VERSION, baseline_rows=len(engine.baseline_rows()),
                  python_version=platform.python_version(), os_platform=sys.platform, machine=platform.machine(),
                  port=server.server_address[1], config_source=config_source, proxy=proxy)
         server._started = True
@@ -145,7 +145,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BF1BOT-GUI/3.4"
+    server_version = "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v")
 
     def handle_one_request(self):
         self.request_id = "req_" + uuid.uuid4().hex[:12]
