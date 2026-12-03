@@ -22,8 +22,12 @@ static BYTE private_bp[0x50], weapon_bp[0x50], soldier_data[0x50], weapon_data[0
 static BYTE soldier[0x950], health[0x28], component[0x800], weapon[0x2b0];
 static Addr inventory[1], current_kit, appearance, server[12];
 static unsigned builds, submits, blocked_checks, selector_calls, selected_private;
-static bool refuse_all, recurse, ignore_private, wrong_private, ignore_restore, stale_primary;
+static bool refuse_all, recurse, ignore_private, wrong_private, ignore_restore, stale_primary, keep_default;
 static Addr ordinary_seed;
+static bool menu_run;
+static unsigned menu_class, blocked_step, trace_count;
+static Addr candidate_trace[600];
+static BYTE menu_weapons[43][0x20];
 
 /* Enter the original caller at CALL f63c0. The two bounded exits are reached
    only after its cached-ready store and branch on AL. */
@@ -68,14 +72,21 @@ static Addr empty_specializations(Addr out) {
 
 static unsigned plan(void) {
   ++selector_calls;
-  return 0;
+  return menu_class;
 }
 
 static BYTE disallowed(Addr ctx, Addr player, Addr asset, unsigned slot) {
   (void)ctx;
   assert(player == (Addr)person && !slot);
   ++blocked_checks;
-  assert(asset == (Addr)assets[0]); /* No elite item enters the deployment menu. */
+  if (menu_run) {
+    assert(trace_count < sizeof candidate_trace / sizeof *candidate_trace);
+    candidate_trace[trace_count++] = asset;
+    size_t i = (asset - (Addr)menu_weapons) / sizeof menu_weapons[0];
+    assert(i < 43 && asset == (Addr)menu_weapons[i]);
+    return blocked_step && i % blocked_step == 0;
+  }
+  assert(asset == (Addr)assets[0] || (keep_default && asset == ordinary_seed));
   return refuse_all;
 }
 
@@ -96,7 +107,8 @@ static void dispatch(Addr player, Addr message) {
   }
   assert(hash == 0x0d246688 && !AT(unsigned, message, 0x48));
   ++submits;
-  server[1] = stale_primary ? (Addr)assets[1] : AT(Addr, message, 0x50);
+  if (!keep_default)
+    server[1] = stale_primary ? (Addr)assets[1] : AT(Addr, message, 0x50);
 }
 
 static void set_blueprint(Addr player, Addr blueprint) {
@@ -238,16 +250,27 @@ static void setup_module(const char *file) {
 
 static void test_elite_config(void) {
   WCHAR dir[MAX_PATH];
+  assert(!elite_data_path_arg(L"\"C:\\games with -dataPath\\bf1.exe\""));
+  assert(!elite_data_path_arg(L"-dataPath")); /* argv[0] is the executable */
+  assert(!elite_data_path_arg(L"bf1.exe -dataPathExtra -name \"text -dataPath value\""));
+  assert(!elite_data_path_arg(L"bf1.exe -note \\\"-dataPath\\\""));
+  assert(elite_data_path_arg(L"bf1.exe -daTAPAth \"C:\\Mod Data\\BF1\""));
+  assert(elite_data_path_arg(L"\"C:\\Games X\\bf1.exe\"\t\"-DATAPATH\" \"C:\\Mod Data\""));
+  assert(elite_data_path_arg(L"bf1.exe -note \"one \\\"two\\\"\" -dataPath x"));
   assert(GetTempPathW(MAX_PATH, dir));
   assert(GetTempFileNameW(dir, L"elk", 0, g_tweakpath));
+  assert(!elite_switch_enabled(L"enabled") && !elite_switch_enabled(L"player_enabled"));
   assert(WritePrivateProfileStringW(L"elite_kits", L"enabled", L"1", g_tweakpath));
   assert(
       WritePrivateProfileStringW(L"elite_kits", L"classes", L"AntiTank, Runner ; Sentry", g_tweakpath));
-  assert(elite_config() == 4 && elite_limit == 1 && elite_mask == 20 && elite_cooldown == 120000);
+  assert(elite_config(elite_switch_enabled(L"enabled")) == 4 && elite_limit == 1 &&
+         elite_mask == 20 && elite_cooldown == 120000);
   assert(WritePrivateProfileStringW(L"elite_kits", L"classes", L"Flamethrower # Runner", g_tweakpath));
-  assert(elite_config() == 4 && elite_mask == 2);
+  assert(elite_config(elite_switch_enabled(L"enabled")) == 4 && elite_mask == 2);
   assert(WritePrivateProfileStringW(L"elite_kits", L"enabled", L"0", g_tweakpath));
-  assert(!elite_config() && !elite_mask);
+  assert(!elite_config(elite_switch_enabled(L"enabled")) && !elite_mask);
+  assert(WritePrivateProfileStringW(L"elite_kits", L"player_enabled", L"1", g_tweakpath));
+  assert(elite_switch_enabled(L"player_enabled") && !elite_config(elite_switch_enabled(L"enabled")) && !elite_mask);
   assert(DeleteFileW(g_tweakpath));
 }
 
@@ -311,7 +334,7 @@ static void new_map(void) {
   AT(Addr, person, 0x38) = UINT64_C(0x4246314400000001);
   AT(Addr, person, 0x11a8) = (Addr)kit[0];
   builds = submits = blocked_checks = selector_calls = selected_private = 0;
-  refuse_all = ignore_private = wrong_private = ignore_restore = stale_primary = false;
+  refuse_all = ignore_private = wrong_private = ignore_restore = stale_primary = keep_default = false;
   ordinary_seed = 0;
   setup_companion();
 }
@@ -345,6 +368,110 @@ static void test_five_resources(void) {
   setup_graph();
 }
 
+static BYTE menu_deploy(unsigned bot, bool registered) {
+  AT(Addr,person,0x38) = registered ? UINT64_C(0x4246314400000001) + bot : 123;
+  AT(Addr,repair_mod,0xbb1c00 + 8 * bot) = (Addr)person;
+  trace_count = 0;
+  BYTE ready = run_deploy_frame((Addr)person, bot, (Addr)context);
+  assert(ready == deploy_ready);
+  return ready;
+}
+
+static void test_player_menu_candidates(void) {
+  static struct { unsigned pad, count; Addr items[261]; } menu;
+  static struct MenuSample { Addr primary; unsigned n; BYTE tried[76]; } baseline[2][4][86];
+  const char *roles[] = {"assault","medic","support","scout"};
+  char paths[38][80];
+  new_map();
+  elite_mask = 0; /* The player package operates independently of AI elites. */
+  menu_run = true;
+  for (unsigned cls=0; cls<4; cls++) classes.items[cls] = (Addr)kit[0];
+  AT(Addr,nodes[8],0x20) = (Addr)menu.items;
+  for (unsigned i = 0; i < 43; i++) {
+    menu.items[i] = (Addr)menu_weapons[i];
+    if (i < 38) {
+      snprintf(paths[i], sizeof paths[i], "Gameplay/Weapons/Test/U_Support%u", i);
+      AT(Addr,menu_weapons[i],0x10) = (Addr)paths[i];
+    } else {
+      AT(Addr,menu_weapons[i],0x10) = (Addr)elite_primary_paths[i - 38];
+    }
+  }
+  /* GERSupport starts with a placeholder followed by the Lewis Suppressive. */
+  AT(Addr,menu_weapons[0],0x10) = (Addr)"Gameplay/Weapons/Common/NoPrimaryWeapon";
+  AT(Addr,menu_weapons[1],0x10) = (Addr)"Gameplay/Weapons/LMG/LewisMG/U_LewisMG_Wep_Suppression";
+
+  /* Capture the unhooked publisher code, then compare every engine eligibility
+     call and the actual gun for the same bots, with and without the player pack. */
+  for (unsigned scenario = 0; scenario < 3; scenario++) {
+    if (scenario == 1)
+      assert(gameplay_install(repair_mod,1,player_menu_hooks,2,"frame_player_menu"));
+    for (unsigned pass = 0; pass < 2; pass++) {
+      blocked_step = pass ? 3 : 0;
+      for (menu_class=0; menu_class<4; menu_class++) {
+        AT(Addr,kit[0],0x60) = (Addr)roles[menu_class];
+        menu.count = scenario == 2 && menu_class == 2 ? 43 : 38;
+        for (unsigned bot=0; bot<86; bot++) {
+          struct MenuSample *sample = &baseline[pass][menu_class][bot];
+          assert(menu_deploy(bot,true));
+          assert(trace_count && trace_count <= sizeof sample->tried);
+          if (!scenario) {
+            sample->primary = server[1];
+            sample->n = trace_count;
+          } else {
+            assert(sample->primary == server[1] && sample->n == trace_count);
+          }
+          for (unsigned j=0; j<trace_count; j++) {
+            unsigned index = (unsigned)((candidate_trace[j] - (Addr)menu_weapons) / sizeof menu_weapons[0]);
+            assert(index < 38);
+            if (!scenario) sample->tried[j] = (BYTE)index;
+            else assert(sample->tried[j] == index);
+          }
+        }
+      }
+    }
+  }
+  menu_class = 2;
+  AT(Addr,kit[0],0x60) = (Addr)"support";
+  menu.count = 43;
+  blocked_step = 0;
+  /* A player/other kit continues to see every authored entry. */
+  assert(menu_deploy(38,false) && server[1] == menu.items[38]);
+  AT(Addr,kit[0],0x60) = (Addr)"medic";
+  assert(menu_deploy(38,true) && server[1] == menu.items[38]);
+  AT(Addr,kit[0],0x60) = (Addr)"support";
+  menu.items[42] = menu.items[0]; /* An unrelated suffix has native semantics. */
+  assert(menu_deploy(38,true) && server[1] == menu.items[38]);
+  menu.items[42] = (Addr)menu_weapons[42];
+  keep_default = true;
+  ordinary_seed = menu.items[38];
+  assert(!menu_deploy(0,true)); /* Engine kept a human-only primary on this bot. */
+  assert(menu_deploy(0,false)); /* The player remains subject to the native checks. */
+  menu.items[7] = ordinary_seed;
+  assert(menu_deploy(0,true)); /* Already selectable in the original prefix. */
+  menu.items[7] = (Addr)menu_weapons[7];
+  keep_default = false;
+
+  for (unsigned i=0; i<5; i++) menu.items[256+i] = menu.items[38+i];
+  menu.count = 261;
+  assert(player_menu_count((Addr)person,0,(Addr)kit[0],261)==256);
+  menu.count = 43;
+  elite_mask = 1;
+  assert(menu_deploy(0,true) && selected_private==1 && elite_watching[0]);
+  assert(server[1] == (Addr)menu_weapons[1]); /* Native skips the placeholder before the private spawn. */
+  AT(Addr,person,0x1d18)=(Addr)soldier; tick();
+  assert(elite_pending[0].verified);
+  AT(Addr,person,0x1d18)=0; tick();
+  for (unsigned i = 0; i < 86; i++) AT(Addr,repair_mod,0xbb1c00 + 8 * i) = 0;
+  AT(Addr,kit[0],0x60) = 0;
+  for (unsigned cls=1; cls<4; cls++) classes.items[cls] = 0;
+  menu_run = false;
+  menu_class = 0;
+  elite_mask = 1;
+  setup_graph();
+  puts("PASS unhooked/hooked candidate sequences for 86 bots, four ordinary classes, stock and expanded "
+       "menus, engine vetoes, human-only options and independently enabled AI elites");
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2);
   setup_module(argv[1]);
@@ -352,6 +479,24 @@ int main(int argc, char **argv) {
   test_elite_config();
   elite_mask=1; elite_limit=1; elite_cooldown=120000;
   test_five_resources();
+  test_player_menu_candidates();
+
+  /* MP18 Trench is GERAssault's stock default. The same kit offers MP18 Burst. */
+  new_map();
+  keep_default=true;
+  ordinary_seed=(Addr)nodes[17];
+  AT(Addr,assets[0],0x10)=(Addr)"Gameplay/Weapons/SMG/MP18/U_MP18_Wep_Burst";
+  AT(Addr,ordinary_seed,0x10)=(Addr)"Gameplay/Weapons/SMG/MP18/U_MP18_Wep_Trench";
+  candidates[0].items[1]=ordinary_seed;
+  candidates[0].count=2;
+  elite_mask=0;
+  assert(deploy() && server[1]==ordinary_seed && !selected_private);
+  assert(AT(Addr,repair_mod,0xeb5540)!=(Addr)ordinary_seed);
+  elite_mask=1;
+  assert(deploy() && server[1]==ordinary_seed && !selected_private && !elite_watching[0]);
+  AT(Addr,ordinary_seed,0x10)=(Addr)"Gameplay/Weapons/Common/NoPrimaryWeapon";
+  assert(!deploy() && !selected_private && !elite_watching[0]);
+  candidates[0].count=1;
 
   new_map();
   recurse = true;

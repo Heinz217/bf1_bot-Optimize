@@ -450,6 +450,49 @@ begin weapon_verify
     jmp [rip+r2_weapon_verify_slots+8]
 slots weapon_verify,2
 
+/* At f68d0, EAX holds the EBX choice count before the native <=256 check.
+   The previously submitted kit is still in the current native message. */
+begin player_menu_count
+    test r12d,r12d
+    jnz 1f
+    cmp dword ptr [rsp+0x7c],2
+    jne 1f
+    cmp eax,5
+    jb 1f
+    save
+    mov rcx,[rsp+0xc0+0x60]
+    mov edx,[rsp+0xc0+0x40]
+    mov r8,[rbp+0x648]
+    mov r9d,eax
+    call [rip+r2_player_menu_count_slots]
+    mov [rsp+0xb8],rax
+    restore
+1:  xor ecx,ecx
+    cmp eax,0x100
+    jmp [rip+r2_player_menu_count_slots+8]
+slots player_menu_count,2
+
+/* RAX is the actual server primary at f7147. Keep the native non-null and
+   blocked checks. A support bot cannot retain one of the added player items. */
+begin player_menu_equipped
+    test rax,rax
+    jz 2f
+    cmp dword ptr [rsp+0x7c],2
+    jne 1f
+    save
+    mov rcx,[rsp+0xc0+0x60]
+    mov edx,[rsp+0xc0+0x40]
+    mov r8,[rbp+0x648]
+    mov r9,rax
+    call [rip+r2_player_menu_equipped_slots]
+    test al,al
+    jz 3f
+    restore
+1:  jmp [rip+r2_player_menu_equipped_slots+8]
+3:  restore
+2:  jmp [rip+r2_player_menu_equipped_slots+16]
+slots player_menu_equipped,3
+
 begin p1_call
     call [rip+r2_p1_call_slots]
     jmp [rip+r2_p1_call_slots+8]

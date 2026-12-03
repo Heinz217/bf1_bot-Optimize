@@ -2,8 +2,12 @@
    select the companion's SoldierBlueprint. Its OnPlayerSet field-kit grant is
    observed on a newly spawned server soldier. */
 static const char *const elite_names[] = {"Sentry", "Flamethrower", "AntiTank", "Raider", "Runner"};
-static const char *const elite_primaries[] = {
-  "U_MaximMG0815", "U_FlameThrower", "U_TankGewehr", "U_RoyalClub", "U_MartiniGrenadeLauncher"
+static const char *const elite_primary_paths[] = {
+  "Gameplay/Weapons/FieldKits/ArmoredLMG/U_MaximMG0815",
+  "Gameplay/Weapons/FieldKits/FlameThrower/U_FlameThrower",
+  "Gameplay/Weapons/FieldKits/TankGewehr/U_TankGewehr",
+  "Xpack1/Gameplay/Weapons/Gadgets/Melee/SteelClub/U_RoyalClub",
+  "Xpack3/Gameplay/Weapons/MartiniGrenadeLauncher/U_MartiniGrenadeLauncher"
 };
 static const unsigned elite_fields[] = { /* BF1BotEliteSpawn + class, Frostbite string hash */
   0x19a45024, 0x9b760fc1, 0x9f95e0c1, 0x174eed0a, 0x1672d733
@@ -49,11 +53,41 @@ static struct EliteRetry {
 static volatile LONG elite_building[256], elite_watching[256];
 static bool weapon_is_banned(const char *path);
 
-static unsigned elite_config(void) {
+static bool elite_switch_enabled(const WCHAR *key) {
+  return GetPrivateProfileIntW(L"elite_kits", key, 0, g_tweakpath) == 1;
+}
+
+/* Recognize a Windows command-line argument, including quoted switches and
+   values. A path or an argument containing the switch text is not the switch. */
+static bool elite_data_path_arg(const WCHAR *line) {
+  const WCHAR option[] = L"-dataPath";
+  bool executable = true;
+  while (*line) {
+    while (*line == L' ' || *line == L'\t') ++line;
+    size_t matched = 0;
+    unsigned backslashes = 0;
+    bool quoted = false, matches = !executable;
+    while (*line && (quoted || (*line != L' ' && *line != L'\t'))) {
+      WCHAR c = *line++;
+      if (c == L'"' && !(backslashes & 1u)) {
+        if (quoted && *line == L'"') { ++line; matches = false; }
+        else quoted = !quoted;
+      } else if (matches) {
+        if (option[matched] && !_wcsnicmp(&c, option + matched, 1)) ++matched;
+        else matches = false;
+      }
+      backslashes = c == L'\\' ? backslashes + 1 : 0;
+    }
+    if (matches && matched == sizeof option / sizeof *option - 1) return true;
+    executable = false;
+  }
+  return false;
+}
+
+static unsigned elite_config(bool enabled) {
   WCHAR list[160];
   elite_mask = 0;
-  if (GetPrivateProfileIntW(L"elite_kits", L"enabled", 0, g_tweakpath) != 1)
-    return 0;
+  if (!enabled) return 0;
   elite_limit = GetPrivateProfileIntW(L"elite_kits", L"max_per_team", 1, g_tweakpath);
   if (!elite_limit || elite_limit > 256)
     return 0;
@@ -152,11 +186,9 @@ static Addr elite_reference(Addr blueprint, unsigned id) {
   return value;
 }
 
-static bool elite_weapon_name(Addr asset, const char *leaf) {
+static bool elite_primary_asset(Addr asset, unsigned kind) {
   char path[160];
-  if (!elite_read_name(asset, path, sizeof path)) return false;
-  const char *end = strrchr(path, '/');
-  return end && !_stricmp(end + 1, leaf) && !weapon_is_banned(path);
+  return elite_read_name(asset, path, sizeof path) && !_stricmp(path, elite_primary_paths[kind]);
 }
 
 static EliteResource elite_resource(Addr base, unsigned kind) {
@@ -169,7 +201,7 @@ static EliteResource elite_resource(Addr base, unsigned kind) {
   Addr body = spot_ptr(clone + 0x40);
   Addr primary = elite_reference(clone, 0x12c41e34); /* BF1BotElitePrimary */
   if (!body || body == spot_ptr(base + 0x40) || !primary ||
-      !elite_weapon_name(primary, elite_primaries[kind])) return r;
+      !elite_primary_asset(primary, kind) || weapon_is_banned(elite_primary_paths[kind])) return r;
   Addr weapon_bp = spot_ptr(primary + 0xc8); /* SoldierWeaponUnlockAsset.NonStreamedBlueprint */
   Addr data = weapon_bp ? spot_ptr(weapon_bp + 0x40) : 0; /* ObjectBlueprint.Object */
   if (data)
@@ -208,6 +240,38 @@ static bool elite_identity(Addr p, unsigned bot, unsigned team) {
   return bot < 256 && playing_team(team) && spot_ptr(repair_mod + 0xbb1c00 + 8 * bot) == p &&
          spot_ptr(p) == spot_game + PLAYER_VT && spot_int(p + 0x1c34) == team &&
          spot_ptr(p + 0x38) == UINT64_C(0x4246314400000000) + bot + 1;
+}
+
+/* The optional player package appends these five unlocks to the existing
+   support primary menu. The stock bot picker uses the length as its modulus.
+   Both hooks observe the same read-only menu and only affect registered bots. */
+static bool player_menu_tail(Addr player, unsigned bot, Addr kit, unsigned expected_count, Addr selected) {
+  if (!kit || !spot_bytes(spot_ptr(kit + 0x60), "support", sizeof "support")) return false;
+  Addr choices = elite_choices(kit, 0x50);
+  unsigned count = choices ? spot_int(choices - 4) : 0;
+  Addr tail[5];
+  if (count < 5 || count > 256 + 5 || (expected_count && count != expected_count) ||
+      !spot_read(choices + (count - 5) * sizeof(Addr), tail, sizeof tail)) return false;
+  if (selected && selected != tail[0] && selected != tail[1] && selected != tail[2] &&
+      selected != tail[3] && selected != tail[4]) return false;
+  /* Most maps without the player package fail after reading only the last name. */
+  for (unsigned i = 5; i; --i)
+    if (!elite_primary_asset(tail[i - 1], i - 1)) return false;
+  if (!elite_identity(player, bot, spot_int(player + 0x1c34))) return false;
+  /* A pre-existing choice from another support customization is still valid,
+     including when it refers to the very same object as an appended item. */
+  if (selected)
+    for (unsigned i = 0; i < count - 5; i++)
+      if (spot_ptr(choices + i * sizeof(Addr)) == selected) return false;
+  return true;
+}
+
+static unsigned player_menu_count(Addr player, unsigned bot, Addr kit, unsigned count) {
+  return count >= 5 && player_menu_tail(player, bot, kit, count, 0) ? count - 5 : count;
+}
+
+static bool player_menu_equipped(Addr player, unsigned bot, Addr kit, Addr weapon) {
+  return !player_menu_tail(player, bot, kit, 0, weapon);
 }
 
 static bool elite_current(const EliteAttempt *a) {
@@ -304,15 +368,22 @@ static Addr elite_visual(Addr player) {
   return rows && end > rows && end - rows <= 128 * 8 ? spot_ptr(rows) : 0;
 }
 
-static bool elite_ordinary_ready(const EliteAttempt *a) {
+enum EliteOrdinary { ELITE_ORDINARY_INVALID, ELITE_ORDINARY_RETAINED, ELITE_ORDINARY_READY };
+
+static enum EliteOrdinary elite_ordinary_result(const EliteAttempt *a) {
   unsigned offset = spot_int(spot_game + 0x34a7998);
   if (!a->ordinary || offset < 0x1de0 || offset > 0x4000 || spot_ptr(a->player + 0x1db0) != a->base)
-    return false;
+    return ELITE_ORDINARY_INVALID;
   Addr rows = spot_ptr(a->player + offset + 0x740), end = spot_ptr(a->player + offset + 0x748);
-  if (!rows || end < rows || end - rows < 0x60) return false;
+  if (!rows || end < rows || end - rows < 0x60) return ELITE_ORDINARY_INVALID;
   Addr actual = spot_ptr(rows + 8), submitted = spot_ptr(repair_mod + 0xeb5540 + 128 * a->bot);
-  return (!submitted || submitted == actual) && elite_contains(elite_choices(a->ordinary, 0x50), actual) &&
-         elite_contains(elite_choices(a->ordinary, 0x30), elite_visual(a->player));
+  if (!elite_contains(elite_choices(a->ordinary, 0x50), actual) ||
+      elite_asset_name(actual, "Gameplay/Weapons/Common/NoPrimaryWeapon") ||
+      !elite_contains(elite_choices(a->ordinary, 0x30), elite_visual(a->player)))
+    return ELITE_ORDINARY_INVALID;
+  /* An accepted, existing weapon from this ordinary kit can remain on the
+     server after a different candidate was submitted. Preserve that spawn. */
+  return submitted && submitted != actual ? ELITE_ORDINARY_RETAINED : ELITE_ORDINARY_READY;
 }
 
 static bool elite_set_blueprint(Addr player, Addr blueprint) {
@@ -346,13 +417,17 @@ static BYTE elite_build(Addr player, unsigned bot, Addr context) {
   elite_attempt = &a;
   BYTE result = native(player, bot, context);
   elite_attempt = outer;
-  if ((a.seat || a.check_ordinary) && a.base && elite_current(&a) && !elite_ordinary_ready(&a)) {
-    *retry = (struct EliteRetry){.player=player, .world=a.world, .generation=a.generation,
-                                 .team=a.team, .failed=a.ordinary ? a.failed | (1u << a.ordinary_index) : 0};
-    result = 0;
+  enum EliteOrdinary ordinary = ELITE_ORDINARY_INVALID;
+  if ((a.seat || a.check_ordinary) && a.base && elite_current(&a)) {
+    ordinary = elite_ordinary_result(&a);
+    if (ordinary == ELITE_ORDINARY_INVALID) {
+      *retry = (struct EliteRetry){.player=player, .world=a.world, .generation=a.generation,
+                                   .team=a.team, .failed=a.ordinary ? a.failed | (1u << a.ordinary_index) : 0};
+      result = 0;
+    }
   }
   if (a.seat) {
-    if (result && elite_current(&a)) {
+    if (result && ordinary == ELITE_ORDINARY_READY && elite_current(&a)) {
       a.life = spot_int(repair_mod + 0xebf410 + 4 * bot);
       bool selected = elite_set_blueprint(player, a.resource.blueprint);
       if (!elite_current(&a)) {

@@ -2345,6 +2345,7 @@ R2_DECL(p1_reserved);
 R2_DECL(p1_dispatch);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(weapon_filter); R2_DECL(weapon_verify);
+R2_DECL(player_menu_count); R2_DECL(player_menu_equipped);
 R2_DECL(soldier_damage);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 R2_DECL(bl9_kind); R2_DECL(bl9_limits); R2_DECL(bl9_input);
@@ -2471,6 +2472,12 @@ static GameplayHook loadout_hooks[] = {
 };
 #define LOADOUT_NHOOK (sizeof(loadout_hooks)/sizeof(*loadout_hooks))
 
+static bool player_menu_active;
+static GameplayHook player_menu_hooks[] = {
+ {0xf68d0,7,1,"\x33\xc9\x3d\x00\x01\x00\x00",R2_VENEER(player_menu_count),(Addr)player_menu_count,{0xf68d7},{0}},
+ {0xf7147,5,1,"\x48\x85\xc0\x74\x1b",R2_VENEER(player_menu_equipped),(Addr)player_menu_equipped,{0xf714c,0xf7167},{0}}
+};
+
 static GameplayHook name_hooks[] = {
   {0x149a18,5,1,"\xe8\xd3\x19\xed\xff",R2_VENEER(p1_call),(Addr)bot_display_name,{0x149a1d},{0}},
   {0x149a76,5,1,"\xe8\xd5\x74\xef\xff",R2_VENEER(p1_call),(Addr)bot_name_readback,{0x149a7b},{0}}
@@ -2594,6 +2601,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
   if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
+  if (player_menu_active) gameplay_watchdog(player_menu_hooks,2,1,"player_elite_menu");
   if (names_active) gameplay_watchdog(name_hooks,2,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active) {
@@ -2959,6 +2967,11 @@ static void configure_grenade_timing(void) {
 }
 
 static bool apply_configured_patches(HMODULE m, DWORD image_size) {
+  bool elite_ai_enabled=elite_switch_enabled(L"enabled");
+  bool elite_player_enabled=elite_switch_enabled(L"player_enabled");
+  bool data_path_arg=elite_data_path_arg(GetCommandLineW());
+  plog("elite_startup ai_enabled=%d player_enabled=%d data_path_arg=%d",
+       elite_ai_enabled,elite_player_enabled,data_path_arg);
   apply_topology();          /* once, before any patch/relay work */
   if (!load_patches()) {
     plog("patch table not applied");
@@ -3014,13 +3027,17 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   unsigned features=(repair_takeover ? 1u : 0u) | (repair_unstuck ? 2u : 0u) | (repair_ops ? 4u : 0u);
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
-  unsigned loadout=loadout_rules_config() | elite_config();
+  unsigned loadout=loadout_rules_config() | elite_config(elite_ai_enabled);
   unsigned damage_percent=soldier_damage_percent(g_tweakpath);
   if (damage_percent!=100) {
     soldier_damage_scale=(float)damage_percent/100.0f;
     soldier_damage_active=gameplay_install((Addr)m,1,&soldier_damage_hook,1,"soldier_damage");
   }
   if (loadout && gameplay_install((Addr)m,loadout,loadout_hooks,LOADOUT_NHOOK,"bot_loadout")) loadout_mask=loadout;
+  if (elite_player_enabled || data_path_arg) {
+    player_menu_active=gameplay_install((Addr)m,1,player_menu_hooks,2,"player_elite_menu");
+    if (!player_menu_active) plog("player_elite_menu unavailable");
+  }
   if (GetPrivateProfileIntW(L"rules",L"prefer_ammo_crate",0,g_tweakpath)==1) {
     crate_active = gameplay_install((Addr)m,1,crate_hooks,CRATE_NHOOK,"ammo_crate");
     if (!crate_active) plog("ammo_crate disabled: EXPECT or relay failed");
