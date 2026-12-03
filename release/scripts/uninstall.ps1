@@ -1,4 +1,4 @@
-﻿# BF1BOT AI 补丁 v3.5-r2-test 一键卸载还原脚本
+# BF1BOT AI 补丁 一键卸载还原脚本
 param(
     [string]$GameDir = "",
     [switch]$NonInteractive
@@ -162,7 +162,7 @@ function Test-DirWritable([string]$Dir) {
 }
 
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  BF1BOT AI 补丁 v3.5-r2-test 一键卸载还原程序" -ForegroundColor Cyan
+Write-Host "  BF1BOT AI 补丁 一键卸载还原程序" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -197,6 +197,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $targetDir "BF1OFFLINE.exe") -PathTy
     exit 1
 }
 
+$VersionMarker = Join-Path $targetDir "bf1bot_patch_version.txt"
+if (Test-Path -LiteralPath $VersionMarker -PathType Leaf) {
+    foreach ($ln in Get-Content -LiteralPath $VersionMarker -Encoding UTF8) {
+        if ($ln -match '^\s*version\s*=\s*(\S+)') { Write-Info "[卸载] 当前安装版本：$($Matches[1])" }
+    }
+}
 if (Get-Process -Name "BF1OFFLINE" -ErrorAction SilentlyContinue) {
     Write-Err "[错误] 检测到 BF1OFFLINE.exe 正在运行，请先完全退出游戏后再执行还原。"
     exit 1
@@ -235,11 +241,14 @@ if ($botValid) {
         if (Test-Path -LiteralPath $extra -PathType Leaf) {
             Remove-Item -LiteralPath $extra -Force
         }
+
     }
     if (-not (Test-OriginalBf1BotDll -Path $dstProxy)) {
         Write-Err "[错误] 还原后 dinput8.dll 校验失败，请检查目录状态：$targetDir"
         exit 1
     }
+    $versionMarker = Join-Path $targetDir "bf1bot_patch_version.txt"
+    if (Test-Path -LiteralPath $versionMarker -PathType Leaf) { Remove-Item -LiteralPath $versionMarker -Force -ErrorAction SilentlyContinue }
     Write-Ok "======================================================"
     Write-Ok "  [还原成功] 已恢复为原版 BF1BOT v0.3 模组！"
     Write-Ok "======================================================"

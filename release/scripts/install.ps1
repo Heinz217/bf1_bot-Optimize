@@ -1,4 +1,4 @@
-﻿# BF1BOT AI 补丁 v3.5-r3 一键安装脚本
+# BF1BOT AI 补丁 v3.5-r3 一键安装脚本
 param(
     [string]$GameDir = "",
     [switch]$NonInteractive,
@@ -16,6 +16,17 @@ $SrcProxy    = Join-Path $FilesDir "dinput8.dll"
 $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
+$VersionFile = Join-Path $PackageRoot "VERSION.txt"
+$PkgVersion  = "v3.5-r10"
+$PkgPatches  = 113
+$PkgTotal    = 119
+if (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
+    foreach ($ln in Get-Content -LiteralPath $VersionFile -Encoding UTF8) {
+        if ($ln -match '^\s*version\s*=\s*(\S+)')  { $PkgVersion = $Matches[1] }
+        elseif ($ln -match '^\s*patches\s*=\s*(\d+)') { $PkgPatches = [int]$Matches[1] }
+        elseif ($ln -match '^\s*total\s*=\s*(\d+)')   { $PkgTotal   = [int]$Matches[1] }
+    }
+}
 
 function Write-Info([string]$Msg) { Write-Host $Msg -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host $Msg -ForegroundColor Green }
@@ -244,8 +255,8 @@ function Ensure-BackupDir([string]$GameRoot, [string]$Stamp) {
 }
 
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  BF1BOT AI 补丁 v3.5-r3 一键安装程序" -ForegroundColor Cyan
-Write-Host "  (113 条 AI 行为补丁 + 原生自动标记 + v3.5-r3 兼容代理)" -ForegroundColor Cyan
+Write-Host "  BF1BOT AI 补丁 $PkgVersion 一键安装程序" -ForegroundColor Cyan
+Write-Host "  ($PkgTotal 条 AI 行为补丁（基线 $PkgPatches + 可选规则包）+ 原生自动标记 + $PkgVersion 兼容代理)" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -312,6 +323,20 @@ if (-not (Test-DirWritable $targetDir)) {
     exit 1
 }
 
+$VersionMarker = Join-Path $targetDir "bf1bot_patch_version.txt"
+$InstalledVersion = ""
+if (Test-Path -LiteralPath $VersionMarker -PathType Leaf) {
+    foreach ($ln in Get-Content -LiteralPath $VersionMarker -Encoding UTF8) {
+        if ($ln -match '^\s*version\s*=\s*(\S+)') { $InstalledVersion = $Matches[1]; break }
+    }
+}
+if (-not $InstalledVersion -and (Test-Path -LiteralPath (Join-Path $targetDir "bf1bot_patches.txt") -PathType Leaf)) {
+    $InstalledVersion = "旧版（未记录版本号）"
+}
+if ($InstalledVersion) {
+    if ($InstalledVersion -eq $PkgVersion) { Write-Info "[重装] 已安装 $InstalledVersion，将按相同版本重新部署。" }
+    else { Write-Info "[升级] 已安装 $InstalledVersion -> 本次升级到 $PkgVersion。" }
+}
 $proxyHash  = (Get-FileHash -LiteralPath $SrcProxy -Algorithm SHA256).Hash
 $patchHash  = (Get-FileHash -LiteralPath $SrcPatches -Algorithm SHA256).Hash
 $dstBot     = Join-Path $targetDir "bf1bot.dll"
@@ -370,7 +395,41 @@ if (-not $botExists -and $dinValid) {
 }
 
 Copy-Item -LiteralPath $SrcProxy -Destination $dstProxy -Force
-Copy-Item -LiteralPath $SrcPatches -Destination $dstPatches -Force
+$extRows = New-Object "System.Collections.Generic.List[string]"
+$extDir = Join-Path $FilesDir "extensions"
+if (Test-Path -LiteralPath $extDir -PathType Container) {
+    foreach ($f in Get-ChildItem -LiteralPath $extDir -Filter "*.json") {
+        try {
+            $spec = (Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
+            foreach ($p in @($spec.patches)) {
+                $why = ("" + $p.why) -replace "\s+", " "
+                $extRows.Add(("{0} | {1} | {2} | {3}" -f $p.rva, $p.expect, $p.bytes, $why))
+            }
+        } catch { Write-Warn "可选规则包解析失败（已跳过）：$($f.Name)" }
+    }
+}
+$dstPatchCount = 0
+if (Test-Path -LiteralPath $dstPatches -PathType Leaf) {
+    $oldRows = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9A-Fa-f]' })
+    $dstPatchCount = $oldRows.Count
+    if ($oldRows.Count -ne $PkgTotal) {
+        Write-Warn "现有补丁表 $($oldRows.Count) 行，本包默认 $PkgTotal 行。"
+        Write-Warn "已保留现有补丁表，避免覆盖你在控制台里的规则包勾选。"
+        Write-Warn "如需恢复默认：删除游戏目录的 bf1bot_patches.txt 后重新运行一键安装。"
+    } else {
+        Write-Info "保留你现有的补丁表（$($oldRows.Count) 行，与包内一致）。"
+    }
+} else {
+    Copy-Item -LiteralPath $SrcPatches -Destination $dstPatches -Force
+    if ($extRows.Count -gt 0) {
+        $all = [System.IO.File]::ReadAllText($dstPatches)
+        if (-not $all.EndsWith([Environment]::NewLine)) { $all += [Environment]::NewLine }
+        $all += [Environment]::NewLine + "# ---- 可选规则包（默认启用，可用控制台取消勾选）----" + [Environment]::NewLine + (($extRows -join [Environment]::NewLine)) + [Environment]::NewLine
+        [System.IO.File]::WriteAllText($dstPatches, $all, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $dstPatchCount = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9A-Fa-f]' }).Count
+    Write-Info "已写入补丁表：$dstPatchCount 行（含规则包 $($extRows.Count) 条）。"
+}
 if (Test-Path -LiteralPath $dstSpotIni -PathType Leaf) {
     Write-Info "保留你原有的自动标记配置文件：bf1bot_spot.ini"
 } else {
@@ -379,6 +438,12 @@ if (Test-Path -LiteralPath $dstSpotIni -PathType Leaf) {
 
 if (Test-Path -LiteralPath $dstTweaks -PathType Leaf) {
     Write-Info "保留你原有的玩法配置文件：bf1bot_tweaks.ini"
+    $tw = [System.IO.File]::ReadAllText($dstTweaks)
+    if ($tw -notmatch '(?im)^\s*\[aircraft\]') {
+        $tw = $tw.TrimEnd() + [Environment]::NewLine + "[aircraft]" + [Environment]::NewLine + "fixed_aa_pause_ticks=24" + [Environment]::NewLine
+        [System.IO.File]::WriteAllText($dstTweaks, $tw, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Info "已为现有 bf1bot_tweaks.ini 补充 [aircraft] 防空炮强度（默认 24）。"
+    }
 } else {
     Copy-Item -LiteralPath $SrcTweaks -Destination $dstTweaks -Force
 }
@@ -390,7 +455,11 @@ foreach ($f in @($dstProxy, $dstPatches, $dstSpotIni, $dstTweaks)) {
 # 安装后完整性核验
 $okBot     = Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash
 $okProxy   = (Test-Path -LiteralPath $dstProxy -PathType Leaf) -and ((Get-FileHash -LiteralPath $dstProxy -Algorithm SHA256).Hash -eq $proxyHash)
-$okPatches = (Test-Path -LiteralPath $dstPatches -PathType Leaf) -and ((Get-FileHash -LiteralPath $dstPatches -Algorithm SHA256).Hash -eq $patchHash)
+$dstRowCount = 0
+if (Test-Path -LiteralPath $dstPatches -PathType Leaf) {
+    $dstRowCount = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9A-Fa-f]' }).Count
+}
+$okPatches = ($dstRowCount -eq $dstPatchCount) -and ($dstRowCount -ge $PkgPatches)
 $okSpotIni = Test-Path -LiteralPath $dstSpotIni -PathType Leaf
 $okTweaks  = Test-Path -LiteralPath $dstTweaks -PathType Leaf
 
@@ -399,23 +468,25 @@ if (-not ($okBot -and $okProxy -and $okPatches -and $okSpotIni -and $okTweaks)) 
     exit 1
 }
 
+$markerText = "version=$PkgVersion" + [Environment]::NewLine + "patches=$dstPatchCount" + [Environment]::NewLine + "installed=" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + [Environment]::NewLine
+[System.IO.File]::WriteAllText((Join-Path $targetDir "bf1bot_patch_version.txt"), $markerText, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host ""
 Write-Ok "======================================================"
-Write-Ok "  [安装成功] BF1BOT AI 补丁 v3.5-r3 已部署完成！"
+Write-Ok "  [安装成功] BF1BOT AI 补丁 $PkgVersion 已部署完成！"
 Write-Ok "======================================================"
 Write-Host "游戏目录：$targetDir"
 Write-Host "  - bf1bot.dll         (原版模组本体，已就绪)"
-Write-Host "  - dinput8.dll        (v3.5-r3 热补丁代理，SHA-256 校验通过)"
-Write-Host "  - bf1bot_patches.txt (113 条 AI 补丁表，SHA-256 校验通过)"
+Write-Host "  - dinput8.dll        ($PkgVersion 热补丁代理，SHA-256 校验通过)"
+Write-Host "  - bf1bot_patches.txt ($dstPatchCount 条 AI 补丁表)"
 Write-Host "  - bf1bot_spot.ini    (自动标记开关)"
-Write-Host "  - bf1bot_tweaks.ini  (投掷与载具接近设置)"
+Write-Host "  - bf1bot_tweaks.ini  (投掷/载具/防空炮强度)"
 if ($backupUsed) {
     Write-Host "  - 旧版备份目录：$backupUsed"
 }
 Write-Host ""
 Write-Host "使用方法：直接运行游戏目录下的 BF1OFFLINE.exe（进局后在聊天栏输入 !setbot 数量）。"
 Write-Host "验证生效：启动后可查看游戏目录 bf1bot_patch.log，正常应包含："
-Write-Host "          patch summary: ok=113 fail=0 skipped=0"
+Write-Host "          patch summary: ok=$dstPatchCount fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"
 Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=17"
 Write-Host "          spot_engine ready native_active=0x153DC00"

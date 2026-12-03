@@ -522,6 +522,18 @@ def _load_extensions():
     return extensions
 
 
+# 默认勾选的可选规则包（安装包与一键安装脚本保持一致）
+DEFAULT_EXTENSIONS = ("corridor_roof_guard", "vehicle_goal_hysteresis")
+
+
+def _default_weapon_extensions():
+    try:
+        available = set(_load_extensions())
+    except Exception:
+        return {}
+    return {key: True for key in DEFAULT_EXTENSIONS if key in available}
+
+
 def default_config():
     return {
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
