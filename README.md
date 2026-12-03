@@ -2,7 +2,9 @@
 
 《战地 1》离线人机模组（**BF1BOT_3779779 Pre-Alpha v0.3**）的运行期 AI 行为热补丁、开源 `dinput8.dll` 代理加载器与本地 Web 配置台。
 
-![Version](https://img.shields.io/badge/version-v3.5--r2-blue)
+本项目当前处于 **Public Beta（公开测试）** 阶段，尚未稳定，功能与配置兼容仍可能变化，更新前建议备份。自原开发编号 `v3.5-r3` 后，发行版本改用 SemVer 2.0.0 规范，完整保留原有功能，并非功能回退。当前版本号见根目录 [`VERSION`](VERSION)，更多说明详见 [docs/版本管理与发行.md](docs/版本管理与发行.md)。
+
+[![Public Beta](https://img.shields.io/badge/channel-Public%20Beta-orange)](VERSION)
 ![Patches](https://img.shields.io/badge/patches-113-green)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
@@ -60,7 +62,7 @@
 
 ### 方式一：一键安装（推荐）
 1. 完全退出游戏（含 `BF1OFFLINE.exe` 及其控制台窗口）。
-2. 前往 [Releases](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases) 下载最新压缩包并**完整解压**。
+2. 下载发行压缩包并**完整解压**。当前可前往 [v3.5-r3（旧开发编号）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v3.5-r3) 下载，[v0.3.0-beta.1 公开测试版](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 发布后亦可下载。
 3. 双击 `一键安装.bat`：脚本会自动定位游戏目录、将原版 `dinput8.dll` 重命名为 `bf1bot.dll`、备份旧文件并校验复制结果（升级时保留已有 INI 配置）。
 4. 双击解压目录里的 `启动离线游戏.bat`。它会读取游戏中已部署的设置，开启精英兵时会带上对应的 Frosty 方案。
 
@@ -90,7 +92,7 @@
 
 首次使用时，从发布包的 `Frosty/Mods` 取用精英兵资源。若包中只有导出工具，双击 `准备精英兵资源.bat`，选择 Frosty Editor 1.0.6.3 和完整游戏目录，即可生成两个资源包。也可在 Frosty Editor 的 Tools 菜单使用 `BF1EliteDeploy.dll` 导出。
 
-在 Frosty Mod Manager 中复制平时使用的方案，保留原模组及顺序，按照下表加入资源并应用。玩家职业栏需要 **1.2.0 或更高版本**。两项全开时两个包须同版。仅启用人机的既有 1.1.0 方案仍可使用。
+在 Frosty Mod Manager 中复制平时使用的方案，保留原模组及顺序，按照下表加入资源并应用。新资源类别 `BF1BOT Elite Resources` 的版本与项目同步；仅对旧 `Gameplay` 或空类别资源包适用人机 **1.1.0 或更高版本**、玩家职业栏 **1.2.0 或更高版本** 的规则。两项同时启用时，两个包须同系列同版本。
 
 | 配置台勾选项 | Frosty 方案名 | 追加的资源包 |
 | --- | --- | --- |
@@ -135,7 +137,7 @@
 
 ## 从源码编译代理 DLL
 
-环境要求：Windows x64 + [MSYS2](https://www.msys2.org/) UCRT64 工具链（`gcc` 与 `objdump`，默认位于 `C:\msys64\ucrt64\bin`，可用 `-Gcc` 指定路径）。
+环境要求：Windows x64 + [MSYS2](https://www.msys2.org/) UCRT64 工具链（`gcc`、`objdump` 与 `windres`，默认位于 `C:\msys64\ucrt64\bin`，可用 `-Gcc` 指定路径）+ [Python 3.10+](https://www.python.org/) + [Git](https://git-scm.com/)（正式构建需要 Git）。
 
 在仓库根目录执行：
 
@@ -148,7 +150,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
 
 构建脚本会静态链接生成仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll` 的代理 DLL，并自动通过 `objdump` 校验导入表及 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准导出符号。
 
-两个 Frosty 插件使用 Frosty Editor 1.0.6.3 随附的 SDK。精英兵插件还会读取编辑器自带的 MeshSetPlugin 和 AtlasTexturePlugin，用于解析装备依赖。以下命令分别生成 `BF1ConquestScore.dll` 和 `BF1EliteDeploy.dll`。
+两个 Frosty 插件使用 Frosty Editor 1.0.6.3 随附的 SDK。精英兵插件还会读取编辑器自带的 MeshSetPlugin 和 AtlasTexturePlugin，用于解析装备依赖。以下命令分别生成 `BF1ConquestScore.dll` 和 `BF1EliteDeploy.dll`（精英兵插件同时生成 `BF1ElitePrepare.exe`）。
 
 ```powershell
 .\tools\conquest\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
