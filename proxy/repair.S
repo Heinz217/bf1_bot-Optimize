@@ -418,21 +418,22 @@ begin crate_filter
 1:  jmp [rip+r2_crate_filter_slots+8]
 slots crate_filter,3
 
-/* Stock ordinary infantry primary/secondary candidates, on both native
-   passes. A veto branches to the same next-candidate path as a stock veto. */
+/* Weapon candidates for AI infantry loadouts. Slot 0/1 are the primary and
+   the sidearm; the remaining slots carry grenades, gadgets and melee. A veto
+   branches to the same next-candidate path as a stock veto. The C side decides
+   per slot, so the stock branch layout is preserved when no rule applies. */
 begin weapon_filter
-    cmp r12d,2
-    je 1f
-    ja 2f
-    cmp dword ptr [rsp+0x7c],3
-    ja 2f
     save
-    lea rcx,[rbp+0x540]
+    lea rcx,[rbp+0x540]                 /* asset path */
+    mov edx,r12d                        /* weapon slot */
+    mov r8d,[rsp+0xc0+0x7c]             /* chosen infantry class */
     call [rip+r2_weapon_filter_slots]
     test al,al
     jnz 3f
     restore
-2:  jmp [rip+r2_weapon_filter_slots+16]
+    cmp r12d,2
+    je 1f
+    jmp [rip+r2_weapon_filter_slots+16]
 3:  restore
     jmp [rip+r2_weapon_filter_slots+24]
 1:  jmp [rip+r2_weapon_filter_slots+8]

@@ -1,30 +1,36 @@
 /* Rules are read once; only the native bot loadout builder uses them. */
-static unsigned banned_classes, loadout_mask, weapon_count;
-static char banned_weapons[16][64];
+#define LOADOUT_MAX_WEAPONS 256
+#define LOADOUT_MAX_GADGETS 128
+static unsigned banned_classes, loadout_mask, weapon_count, gadget_count;
+static bool plan_is_bot;
+static char banned_weapons[LOADOUT_MAX_WEAPONS][64];
+static char banned_gadgets[LOADOUT_MAX_GADGETS][64];
+static WCHAR banned_text[LOADOUT_MAX_WEAPONS * 64];
+static WCHAR gadget_text[LOADOUT_MAX_GADGETS * 64];
 typedef struct { Addr player; unsigned team,generation,failed; uint64_t retry; } KitRetry;
 static KitRetry kit_retries[256];
 
-static bool parse_weapon_ids(const WCHAR *text) {
-  weapon_count=0;
+static bool parse_id_list(const WCHAR *text, char (*list)[64], unsigned max, unsigned *count) {
+  *count=0;
   while (*text==' ' || *text=='\t') ++text;
   if (!*text) return true;
   for (;;) {
     unsigned len=0;
-    if (weapon_count==16) break;
+    if (*count==max) break;
     while ((*text>='A' && *text<='Z') || (*text>='a' && *text<='z') ||
            (*text>='0' && *text<='9') || *text=='_' || *text=='-') {
       if (len==63) goto invalid;
-      banned_weapons[weapon_count][len++]=(char)*text++;
+      list[*count][len++]=(char)*text++;
     }
     if (!len) break;
-    banned_weapons[weapon_count++][len]=0;
+    list[(*count)++][len]=0;
     while (*text==' ' || *text=='\t') ++text;
     if (!*text) return true;
     if (*text++!=',') break;
     while (*text==' ' || *text=='\t') ++text;
   }
 invalid:
-  weapon_count=0;
+  *count=0;
   return false;
 }
 
@@ -37,28 +43,71 @@ static unsigned loadout_rules_config(void) {
     plog("bot_loadout: all four infantry classes banned; using native classes");
     banned_classes=0;
   }
-  WCHAR ids[1025];
-  DWORD n=GetPrivateProfileStringW(L"rules",L"banned_weapons",L"",ids,1025,g_tweakpath);
+  DWORD n=GetPrivateProfileStringW(L"rules",L"banned_weapons",L"",banned_text,
+                                  LOADOUT_MAX_WEAPONS*64,g_tweakpath);
   weapon_count=0;
-  if (n>=1024 || !parse_weapon_ids(ids)) plog("bot_loadout: invalid banned_weapons list; ignoring weapon rule");
-  return (banned_classes?1u:0u) | (weapon_count?2u:0u);
+  if (n>=LOADOUT_MAX_WEAPONS*64-1 ||
+      !parse_id_list(banned_text,banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count))
+    plog("bot_loadout: invalid banned_weapons list; ignoring weapon rule");
+  n=GetPrivateProfileStringW(L"rules",L"banned_gadgets",L"",gadget_text,
+                             LOADOUT_MAX_GADGETS*64,g_tweakpath);
+  gadget_count=0;
+  if (n>=LOADOUT_MAX_GADGETS*64-1 ||
+      !parse_id_list(gadget_text,banned_gadgets,LOADOUT_MAX_GADGETS,&gadget_count))
+    plog("bot_loadout: invalid banned_gadgets list; ignoring gadget rule");
+  if (weapon_count || gadget_count || banned_classes)
+    plog("bot_loadout: classes=%u banned_weapons=%u banned_gadgets=%u",
+         banned_classes,weapon_count,gadget_count);
+  return (banned_classes?1u:0u) | (weapon_count?2u:0u) | (gadget_count?8u:0u);
 }
 
-static bool weapon_is_banned(const char *path) {
+/* The local player's kit must never be rewritten; only AI soldiers lose their
+   gadgets. Cache the identity per person so a spawn burst probes it once. */
+static Addr loadout_person_seen;
+static bool loadout_person_is_local;
+static bool loadout_person_local(Addr person) {
+  if (person!=loadout_person_seen) {
+    loadout_person_seen=person;
+    loadout_person_is_local=person && p1_mod && spot_game && local_identity(person);
+  }
+  return loadout_person_is_local;
+}
+
+/* Match either the variant asset name (U_Mortar_HE) or its model folder (Mortar). */
+static bool path_in_list(const char *path, const char (*list)[64], unsigned count) {
   const char *leaf=strrchr(path,'/');
   if (!leaf || leaf==path || !leaf[1]) return false;
   const char *model=leaf;
   while (model>path && model[-1]!='/') --model;
   size_t n=(size_t)(leaf-model);
-  for (unsigned i=0;i<weapon_count;i++) {
-    const char *id=banned_weapons[i];
+  for (unsigned i=0;i<count;i++) {
+    const char *id=list[i];
     if (!_stricmp(leaf+1,id) || (strlen(id)==n && !_strnicmp(model,id,n))) return true;
   }
   return false;
 }
 
+static bool weapon_is_banned(const char *path) {
+  return path_in_list(path,banned_weapons,weapon_count);
+}
+
+static bool gadget_is_banned(const char *path) {
+  return path_in_list(path,banned_gadgets,gadget_count);
+}
+
+/* Native candidate veto: TRUE rejects the candidate and the builder tries the
+   next one. Slots 0/1 use the primary/sidearm list; every later slot carries
+   grenades, gadgets, bandages or melee and uses the per-item gadget list. */
+static bool bot_weapon_blocked(const char *path, unsigned slot, unsigned cls) {
+  if (slot<2) return cls<4 && weapon_is_banned(path);
+  return plan_is_bot && gadget_is_banned(path);
+}
+
 static unsigned bot_infantry_class(Addr player,unsigned bot,Addr kits,unsigned preferred) {
   typedef unsigned (*PlanClass)(Addr,unsigned,Addr,unsigned);
+  /* The class hook always runs once per loadout build, before the weapon slots,
+     so this is the safe place to decide whether the soldier is an AI one. */
+  plan_is_bot=!loadout_person_local(player);
   unsigned planned=((PlanClass)(repair_mod+0x7c710))(player,bot,kits,preferred);
   if (planned>=4 || bot>=256) return planned;
   unsigned skip=banned_classes;

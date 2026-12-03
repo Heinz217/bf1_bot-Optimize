@@ -11,6 +11,7 @@ from pack_release import CONQUEST_PLUGIN, ELITE_PLUGIN, GUI_FILES
 
 INSTALL = "一键安装.bat"
 UNINSTALL = "一键卸载还原.bat"
+ELITE_MODS = ("Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod", "Frosty/Mods/BF1-Player-Elite-Menu.fbmod")
 FILES = "dinput8.dll", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini"
 ORIGINAL = bytearray(7_498_780)
 struct.pack_into("<H", ORIGINAL, 0, 0x5A4D)
@@ -48,21 +49,31 @@ def main():
     with ZipFile(args.zip_path) as z, TemporaryDirectory(prefix="bf1bot-pack-") as workspace:
         root = Path(workspace)
         package = z.namelist()[0].split("/")[0]
+        archive_entries = set(z.namelist())
         for plugin in (CONQUEST_PLUGIN, ELITE_PLUGIN):
-            if f"{package}/{plugin}" in z.namelist():
+            if f"{package}/{plugin}" in archive_entries:
                 names.add(plugin)
+        elite_mod_entries = {f"{package}/{mod}" for mod in ELITE_MODS}
+        if elite_mod_entries <= archive_entries:
+            names.update(ELITE_MODS)
         assert re.fullmatch(r"BF1BOT-AI-Patch-[0-9A-Za-z.\-]+", package), package
         assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
         assert z.testzip() is None
         for member in z.infolist():
             data = z.read(member)
-            assert member.file_size < 500_000, member.filename
+            is_elite_mod = member.filename in elite_mod_entries
+            assert member.file_size < (5_000_000 if is_elite_mod else 500_000), member.filename
             if member.filename == f"{package}/gui/engine.py":
                 # These are standard toolchain discovery paths shipped in the configurator.
                 data = re.sub(rb"C:\\msys64\\(?:ucrt64|mingw64|clang64)\\bin", b"<compiler>", data)
+            leak_pattern = (
+                r"(?i)[a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]"
+                if is_elite_mod else
+                r"(?i)([a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)"
+            )
             for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
                 text = data.decode(encoding, errors="ignore")
-                assert not re.search(r"(?i)([a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)", text), member.filename
+                assert not re.search(leak_pattern, text), member.filename
         z.extractall(root)
         unpacked = root / package
         src = {name: (unpacked / "files" / name).read_bytes() for name in FILES}

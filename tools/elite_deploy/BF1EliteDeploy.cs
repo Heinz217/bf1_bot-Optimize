@@ -30,15 +30,21 @@ public sealed class Menu : MenuExtension {
     public override RelayCommand MenuItemClicked { get { return new RelayCommand(delegate(object arg) {
         using (var save = new SaveFileDialog { Filter="Frosty Mod (*.fbmod)|*.fbmod", DefaultExt="fbmod", AddExtension=true, FileName="BF1-Bot-Elite-Deploy.fbmod" }) {
             if (save.ShowDialog() != DialogResult.OK) return;
+            string playerFile=Path.Combine(Path.GetDirectoryName(save.FileName), "BF1-Player-Elite-Menu.fbmod");
+            if(String.Equals(save.FileName,playerFile,StringComparison.OrdinalIgnoreCase)) {
+                MessageBox.Show("人机资源包和玩家菜单包需要使用不同的文件名。"); return;
+            }
+            if(File.Exists(playerFile) && MessageBox.Show("同时替换玩家菜单包？\r\n"+playerFile,
+                "BF1 精英兵导出",MessageBoxButtons.YesNo)!=DialogResult.Yes) return;
             Exception failure = null;
             FrostyTaskWindow.Show("BF1 精英兵出生配装","读取当前游戏的多人蓝图和精英职业", delegate(FrostyTaskWindow task) {
-                try { Deploy.Export(save.FileName, (name,pct) => task.Update(name,pct)); } catch(Exception ex) { failure=ex; }
+                try { Deploy.Export(save.FileName, (name,pct) => task.Update(name,pct)); Deploy.ExportPlayer(playerFile); } catch(Exception ex) { failure=ex; }
             });
             if (failure != null) {
                 App.Logger.Log("BF1 Elite Deployment: {0}", failure.ToString());
                 MessageBox.Show(failure.Message, "BF1 精英兵导出"); return;
             }
-            MessageBox.Show("五类专属蓝图已从导出包回读。请用 Frosty Mod Manager 加载此包。\r\n"+save.FileName, "BF1 精英兵导出");
+            MessageBox.Show("已导出人机出生包和玩家部署菜单包。\r\n"+save.FileName, "BF1 精英兵导出");
         }
     }); } }
 }
@@ -351,6 +357,42 @@ internal static class Deploy {
             p.OriginalEdits.Add(pair.Key,reg);p.RegistryRows.Add(pair.Key,rows.ToList());
         }
         return p;
+    }
+
+    internal static void ExportPlayer(string path) {
+        var am=App.AssetManager;
+        var edits=new List<EbxAssetEntry>();
+        string tmp=path+"."+Guid.NewGuid().ToString("N")+".partial";
+        try {
+            foreach(string faction in new[]{"AHU","UK","GER","USA","OTM","ITA","FRA","RUS","BOL","UKG","OTT","UKM"})
+                foreach(string kind in Kinds) {
+                    var e=Entry(am,"Gameplay/Kits/"+faction+kind);
+                    var asset=Read(am,e);
+                    var kit=(VeniceSoldierCustomizationAsset)asset.RootObject;
+                    kit.Category=PlayerKitCategory.PlayerKitCategory_Default;
+                    kit.AllowedAsClientAuthorative=true;
+                    edits.Add(e); am.ModifyEbx(e.Name,asset);
+                }
+            new FrostyProject().WriteToMod(tmp,new ModSettings {Title="BF1 Player Elite Menu",Author="BF1 Bot Patch",
+                Category="Gameplay",Version="1.0",Description="Show the existing elite kits in offline deployment."},false,CancellationToken.None);
+            var mod=new FrostyMod(tmp);
+            var rows=mod.Resources.Where(r=>r.Type!=ModResourceType.Embedded).ToList();
+            Need(rows.Count==edits.Count,"玩家部署菜单职业数不符。");
+            foreach(var e in edits) {
+                var r=rows.Single(v=>Names.Equals(v.Name,e.Name));
+                using(var cas=new CasReader(new MemoryStream(mod.GetResourceData(r))))
+                using(var rd=EbxReader.CreateReader(new MemoryStream(cas.Read()),App.FileSystem)) {
+                    var asset=rd.ReadAsset<EbxAsset>();
+                    var kit=(VeniceSoldierCustomizationAsset)asset.RootObject;
+                    Need(asset.FileGuid==e.Guid && kit.AllowedAsClientAuthorative &&
+                         kit.Category==PlayerKitCategory.PlayerKitCategory_Default,"玩家菜单职业回读失败："+e.Name);
+                }
+            }
+            if(File.Exists(path)) File.Replace(tmp,path,null); else File.Move(tmp,path);
+        } finally {
+            foreach(var e in edits) am.RevertAsset(e);
+            if(File.Exists(tmp)) File.Delete(tmp);
+        }
     }
 
     internal static void Export(string path,Action<string,double> progress) {

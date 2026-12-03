@@ -30,10 +30,12 @@ PRESETS = GUI / "presets"
 PROXY = REPO / ("files" if PACKAGED else "proxy")
 CAVE_START, CAVE_END = 0x22725C, 0x227FFF  # inclusive
 PATCH_FILE, SPOT_FILE, MOD_FILE = "bf1bot_patches.txt", "bf1bot_spot.ini", "config.txt"
+MAP_FILE = "MapList.txt"
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
 TWEAK_FILE = "bf1bot_tweaks.ini"
-DEPLOY_FILES = (TWEAK_FILE, PATCH_FILE, SPOT_FILE, MOD_FILE, PROXY_FILE)
-GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE, LOG_FILE, "reports")
+DEPLOY_FILES = (TWEAK_FILE, PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE, PROXY_FILE)
+GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE,
+              TWEAK_FILE, LOG_FILE, "reports")
 BUILTINS = ("v34_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
 WRITE_LOCK = threading.RLock()
 BASELINE_PATH = GUI / "baseline_v35.json"
@@ -43,7 +45,17 @@ BYTE_LIST = re.compile(r"(?:[0-9a-f]{2}|\?\?)(?:[ \t,]+(?:[0-9a-f]{2}|\?\?))*", 
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 MODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 GAME_MODES = ("Conquest0", "Breakthrough0", "Rush0", "Domination0", "TeamDeathMatch0", "Frontlines0", "AirAssault0")
-BOT_SWITCHES = ("Grenades", "Support", "Vehicles", "Behemoths", "Aircraft")
+# Every native [Bots] sub-switch the AI module dispatches on. Count lives in
+# mod_config.bots because it is the only numeric one.
+BOT_COUNT_KEY = "Count"
+BOT_SWITCHES = (
+    "Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
+    "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
+    "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
+    "GeometryProbe", "VehicleProbe", "BayonetCharge",
+)
+# MapList.txt is the only place the offline server accepts a game mode from.
+MAP_LINE = re.compile(r"([^;\r\n]*);([^;\r\n]*);(.*)")
 MODULE_LABELS = {
     "dense_contact": "进点投掷节奏", "driver_retry": "弃车重试冷却",
     "grenades": "手雷投掷", "support": "医疗与弹药支援", "vehicle_crew": "载具席位补充",
@@ -154,12 +166,17 @@ RULE_PARAMETERS = {
     "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
     **{f"ban_{key}": boolean(False, f"普通 AI 步兵重新部署时禁用{label}，至少保留一个兵种。")
        for key, label in (("assault", "突击兵"), ("medic", "医疗兵"), ("support", "支援兵"), ("scout", "侦察兵"))},
-    "banned_weapons": field("weapon_ids", "", "输入主、副武器的型号目录名或变体资源名，用英文逗号分隔。例如 RemingtonM10, ColtM1911。最多 16 项。"),
+    "banned_weapons": field("weapon_ids", "", "输入主、副武器的型号目录名或变体资源名，用英文逗号分隔。例如 RemingtonM10, ColtM1911。最多 256 项。"),
+    "banned_gadgets": field("gadget_ids", "", "逐项禁用普通 AI 步兵携带的道具：填型号目录名或变体资源名，用英文逗号分隔。例如 FlareGun, Mortar。最多 64 项。"),
+
     "soldier_damage_percent": integer(100, 50, 200, "玩家和 AI 士兵受到的正伤害，100% 为原版，200% 为双倍。原生防护和友伤规则继续生效。"),
 }
+MAX_BANNED_WEAPONS = 256
+MAX_BANNED_GADGETS = 64
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
     "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
+    "player_enabled": boolean(False, "在玩家的部署界面显示精英兵。人机名额和冷却不影响玩家。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
@@ -172,6 +189,23 @@ PERFORMANCE_PARAMETERS = {
     "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片。"),
 }
 INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
+def operations_ticket(minimum, description):
+    """A ticket override: -1 keeps the stock value, otherwise the native 16-bit range."""
+    return integer(-1, minimum, 65535, description) | {"stock": -1}
+
+
+# The native reader accepts -1 or 1..65535 for the four battalion counts, and
+# -1 or 0..65535 for the two derived budgets. Anything else falls back to -1.
+OPERATIONS_PARAMETERS = {
+    "InitialTickets": operations_ticket(1, "行动模式每批次兵力的初始票数（1–65535）。-1 使用原版数值。"),
+    "Battalion2Tickets": operations_ticket(1, "第二批次兵力的票数（1–65535）。-1 使用原版数值。"),
+    "Battalion3Tickets": operations_ticket(1, "第三批次兵力的票数（1–65535）。-1 使用原版数值。"),
+    "Battalion4Tickets": operations_ticket(1, "第四批次兵力的票数（1–65535）。-1 使用原版数值。"),
+    "SectorMinimumTickets": operations_ticket(0, "进攻方进入新区域时补足到的最少票数（0–65535）。-1 使用原版数值。"),
+    "RetreatKillTickets": operations_ticket(0, "击毙一名尚未撤走的防守方返还的票数（0–65535）。-1 使用原版数值。"),
+}
+OPERATIONS_SECTION = "operations"
+OPERATIONS_HEADER = "Operations"
 
 SPOT_PARAMETERS = {
     "enable_auto_spot": boolean(True, "启用主动标记。文件缺少此键时代理默认关闭。"),
@@ -481,7 +515,9 @@ def default_config():
         "rules": defaults(RULE_PARAMETERS),
         "elite_kits": defaults(ELITE_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
-        "mod_config": {"bots": None, "mode": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
+        "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
+        "map_list": {"mode": None},
+        "operations": defaults(OPERATIONS_PARAMETERS),
         "weapon_extensions": {},
         "mortar_enabled": True,
     }
@@ -505,16 +541,21 @@ def _check_field(value, spec, path):
         if selected - {key.lower() for key in ELITE_CLASSES}:
             raise ConfigError("精英兵职业名单包含不支持的职业。")
         return ",".join(key for key in ELITE_CLASSES if key.lower() in selected)
-    if kind == "weapon_ids":
+    if kind in ("weapon_ids", "gadget_ids"):
         if value == "":
             return ""
+        limit = MAX_BANNED_WEAPONS if kind == "weapon_ids" else MAX_BANNED_GADGETS
+        noun = "禁用武器" if kind == "weapon_ids" else "禁用道具"
         ids = [s.strip(" \t") for s in value.split(",")] if isinstance(value, str) else []
-        if not 1 <= len(ids) <= 16 or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,63}", s) for s in ids):
-            raise ConfigError("禁用武器须填写 1–16 个以英文逗号分隔的资源标识，每项限 63 个字母、数字、连字符或下划线。")
-        return ",".join(ids)
+        if not 1 <= len(ids) <= limit or not all(re.fullmatch(r"[A-Za-z0-9_-]{1,63}", s) for s in ids):
+            raise ConfigError(
+                f"{noun}须填写 1–{limit} 个以英文逗号分隔的资源标识，"
+                "每项限 63 个字母、数字、连字符或下划线。")
+        return ",".join(dict.fromkeys(ids))
     valid = {
         "bool": lambda: type(value) is bool,
-        "int": lambda: type(value) is int and spec["min"] <= value <= spec["max"],
+        "int": lambda: type(value) is int and (
+            ("stock" in spec and value == spec["stock"]) or spec["min"] <= value <= spec["max"]),
         "float": lambda: type(value) in (int, float) and spec["min"] <= value <= spec["max"],
         "enum": lambda: any(type(value) is type(item) and value == item for item in spec["choices"]),
     }[kind]()
@@ -543,16 +584,23 @@ def _normalize_module(module, settings):
 def _normalize_mod(value):
     base = default_config()["mod_config"]
     mod = _object(value, base.keys(), "mod_config")
-    bots, mode = mod.get("bots"), mod.get("mode")
+    bots = mod.get("bots")
     if bots is not None:
         _check_field(bots, integer(0, 0, 255, ""), "mod_config.bots")
-    if mode is not None and (not isinstance(mode, str) or not MODE.fullmatch(mode)):
-        raise ConfigError("mod_config.mode must be a game mode identifier")
     switches = _object(mod.get("bots_switches", {}), base["bots_switches"].keys(), "mod_config.bots_switches")
     for key, enabled in switches.items():
         if enabled is not None:
             _check_field(enabled, boolean(False, ""), f"mod_config.bots_switches.{key}")
-    return dict(bots=bots, mode=mode, bots_switches=base["bots_switches"] | switches)
+    return dict(bots=bots, bots_switches=base["bots_switches"] | switches)
+
+
+def _normalize_map_list(value):
+    base = default_config()["map_list"]
+    entry = _object(value, base.keys(), "map_list")
+    mode = entry.get("mode")
+    if mode is not None and (not isinstance(mode, str) or not MODE.fullmatch(mode)):
+        raise ConfigError("map_list.mode must be a game mode identifier")
+    return {"mode": mode}
 
 
 def normalize_config(config, extensions=None):
@@ -584,7 +632,9 @@ def normalize_config(config, extensions=None):
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
                 rules=rules, elite_kits=_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits"),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
-                mod_config=_normalize_mod(config.get("mod_config", {})), weapon_extensions=chosen)
+                operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
+                mod_config=_normalize_mod(config.get("mod_config", {})),
+                map_list=_normalize_map_list(config.get("map_list", {})), weapon_extensions=chosen)
 
 
 def _compile(config, extensions):
@@ -849,9 +899,17 @@ def format_spot_ini(spot):
 
 
 def parse_mod_config(text):
+    """Read the [Bots] section the AI module actually consumes.
+
+    The module never reads a root-level bots=/mode= pair, so a legacy value there is
+    only used as a migration hint when [Bots] Count is absent.
+    """
     config = default_config()["mod_config"]
     switches = {key.casefold(): key for key in BOT_SWITCHES}
+    tokens = {"1": True, "0": False, "true": True, "false": False, "on": True, "off": False,
+              "yes": True, "no": False}
     seen = set()
+    legacy_bots = None
     for section, match, _ in _ini_lines(text):
         if not match:
             continue
@@ -859,28 +917,108 @@ def parse_mod_config(text):
         if (section, key) in seen:
             continue
         seen.add((section, key))
-        if section == "" and key == "bots" and re.fullmatch(r"[0-9]{1,3}", value):
-            bots = int(value)
-            if bots <= 255:
-                config[key] = bots
-        elif section == "" and key == "mode" and MODE.fullmatch(value):
-            config[key] = value
+        if section == "bots" and key == BOT_COUNT_KEY.casefold() and re.fullmatch(r"[0-9]{1,3}", value):
+            if int(value) <= 255:
+                config["bots"] = int(value)
+        elif section == "" and key == "bots" and re.fullmatch(r"[0-9]{1,3}", value):
+            if int(value) <= 255:
+                legacy_bots = int(value)
         elif section == "bots" and key in switches:
-            tokens = {"1": True, "0": False, "true": True, "false": False, "on": True, "off": False,
-                      "yes": True, "no": False}
             config["bots_switches"][switches[key]] = tokens.get(value.casefold())
+    if config["bots"] is None:
+        config["bots"] = legacy_bots
     return config
 
 
 def update_mod_config(text, mod_config):
-    """Edit recognized, explicitly supplied settings while preserving the input text."""
+    """Edit the [Bots] section the AI module consumes, preserving the rest of the file."""
     mod = _normalize_mod(mod_config)
-    root = {key: str(mod[key]) for key in ("bots", "mode") if mod[key] is not None}
-    bots = {key.casefold(): (key, str(int(val))) for key, val in mod["bots_switches"].items() if val is not None}
-    return _update_ini_section(text, root, "bots", bots)
+    bots = {}
+    if mod["bots"] is not None:
+        bots[BOT_COUNT_KEY.casefold()] = (BOT_COUNT_KEY, str(mod["bots"]))
+    bots.update({key.casefold(): (key, str(int(val))) for key, val in mod["bots_switches"].items()
+                 if val is not None})
+    return _update_ini_section(text, {}, "bots", bots)
 
 
-def _update_ini_section(text, root, target_section, bots):
+def parse_map_list(text):
+    """The offline server takes the game mode from MapList.txt, one 'level;mode;repeat' per line."""
+    for line in text.splitlines():
+        body = line.strip()
+        if not body or body.startswith(("#", ";", "//")):
+            continue
+        match = MAP_LINE.fullmatch(body)
+        if match:
+            return {"mode": match[2].strip() or None}
+    return {"mode": None}
+
+
+def update_map_list(text, map_list):
+    """Rewrite the mode field of every map entry, leaving level and repeat count alone."""
+    mode = _normalize_map_list(map_list)["mode"]
+    if mode is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        stripped = body.strip()
+        if not stripped or stripped.startswith(("#", ";", "//")):
+            continue
+        match = MAP_LINE.fullmatch(body)
+        if match:
+            lines[index] = f"{match[1]};{mode};{match[3]}" + line[len(body):]
+    return "".join(lines)
+
+
+def parse_operations(text):
+    """Read the original mod's [Operations] ticket overrides. -1 keeps the stock value."""
+    values = defaults(OPERATIONS_PARAMETERS)
+    seen = set()
+    for section, match, _ in _ini_lines(text):
+        if section != OPERATIONS_SECTION or not match:
+            continue
+        key = match[2].casefold()
+        canonical = next((name for name in OPERATIONS_PARAMETERS if name.casefold() == key), None)
+        if canonical is None or canonical in seen:
+            continue
+        seen.add(canonical)
+        value = _unquote(match[3]).strip()
+        spec = OPERATIONS_PARAMETERS[canonical]
+        if INTEGER_TEXT.fullmatch(value) and len(value) <= 9:
+            number = int(value)
+            if number == spec.get("stock") or spec["min"] <= number <= spec["max"]:
+                values[canonical] = number
+    return values
+
+
+# A synthetic, fully populated section so previews always show the effective values.
+OPERATIONS_PREVIEW = f"[{OPERATIONS_HEADER}]\n" + "".join(
+    f"{key}={spec['default']}\n" for key, spec in OPERATIONS_PARAMETERS.items())
+# Stand-in for game_dir/MapList.txt when only the mode is being previewed.
+MAP_PREVIEW = "Levels/MP/MP_Amiens/MP_Amiens;Conquest0;1\n"
+
+
+def update_operations(text, operations):
+    """Edit the [Operations] ticket overrides while leaving an untouched file alone."""
+    values = _normalize_fields(operations, OPERATIONS_PARAMETERS, "operations")
+    existing = {match[2].casefold() for section, match, _ in _ini_lines(text)
+                if section == OPERATIONS_SECTION and match}
+    entries = {key.casefold(): (key, str(value)) for key, value in values.items()
+               if value != OPERATIONS_PARAMETERS[key]["default"] or key.casefold() in existing}
+    return _update_ini_section(text, {}, OPERATIONS_SECTION, entries, header=OPERATIONS_HEADER)
+
+
+def update_game_config(text, config):
+    """Apply the [Bots] switches and the [Operations] tickets in one pass."""
+    return update_operations(update_mod_config(text, config["mod_config"]), config["operations"])
+
+
+def operations_active(operations):
+    """True when any [Operations] ticket differs from the stock -1 override."""
+    return any(value != OPERATIONS_PARAMETERS[key]["default"] for key, value in operations.items())
+
+
+def _update_ini_section(text, root, target_section, bots, header=None):
     newline = (re.search(r"\r\n|\n|\r", text) or ["\n"])[0]
     bom, text = ("\ufeff", text[1:]) if text.startswith("\ufeff") else ("", text)
     lines = text.splitlines(keepends=True)
@@ -919,7 +1057,7 @@ def _update_ini_section(text, root, target_section, bots):
     new_bots = [f"{name}={value}" for key, (name, value) in bots.items() if key not in seen_bots]
     if new_bots:
         if bots_end is None and not in_bots:
-            new_bots.insert(0, "[Bots]" if target_section == "bots" else f"[{target_section}]")
+            new_bots.insert(0, f"[{header or ('Bots' if target_section == 'bots' else target_section)}]")
         insert(bots_end if bots_end is not None else len(lines), new_bots)
     insert(first_section, [f"{key}={value}" for key, value in root.items() if key not in seen_root])
     return bom + "".join(lines)
@@ -950,7 +1088,7 @@ def _read_ini(path):
     return data.decode("utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else data.decode("utf-8-sig", errors="surrogateescape")
 
 
-def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None):
+def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None, map_list_path=None):
     patches_txt_path, spot_ini_path = Path(patches_txt_path), Path(spot_ini_path)
     rows, dormant = _parse_patch_text(patches_txt_path.read_text(encoding="utf-8-sig"))
     extensions = _load_extensions()
@@ -966,7 +1104,14 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
         _object(values, PARAMETERS[name].keys(), f"dormant.{name}")
         modules[name].update(values)
     spot = parse_spot_ini(_read_ini(spot_ini_path) if spot_ini_path.is_file() else "")
-    mod = parse_mod_config(_read_ini(Path(mod_config_path))) if mod_config_path and Path(mod_config_path).is_file() else {}
+    mod, operations = {}, {}
+    if mod_config_path and Path(mod_config_path).is_file():
+        mod_text = _read_ini(Path(mod_config_path))
+        mod = parse_mod_config(mod_text)
+        operations = parse_operations(mod_text)
+    map_list = {}
+    if map_list_path and Path(map_list_path).is_file():
+        map_list = parse_map_list(Path(map_list_path).read_text(encoding="utf-8-sig", errors="surrogateescape"))
     tweaks = patches_txt_path.with_name(TWEAK_FILE)
     mortar_enabled = True
     rules = defaults(RULE_PARAMETERS)
@@ -1000,7 +1145,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                         elite[key] = ",".join(k for k in ELITE_CLASSES if k.lower() in tokens)
                     else:
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
-                        elite[key] = bool(number) if key == "enabled" else min(number, ELITE_PARAMETERS[key]["max"])
+                        elite[key] = bool(number) if ELITE_PARAMETERS[key]["type"] == "bool" else min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
@@ -1023,12 +1168,13 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
     config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance,
-                                   modules=modules, spot=spot, mod_config=mod, weapon_extensions=selected), extensions)
+                                   operations=operations, modules=modules, spot=spot, mod_config=mod,
+                                   map_list=map_list, weapon_extensions=selected), extensions)
     return config, len(rows)
 
 
-def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None):
-    return _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path)[0]
+def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None, map_list_path=None):
+    return _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path, map_list_path)[0]
 
 
 def load_repo_config():
@@ -1039,11 +1185,31 @@ def load_repo_config():
         return config
 
 
+def elite_launch_args(game):
+    tweaks = game / TWEAK_FILE
+    switches = {}
+    if tweaks.is_file():
+        for section, m, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "elite_kits" and m and m[2].lower() in ("enabled", "player_enabled"):
+                switches.setdefault(m[2].lower(), _win32_int(m[3]))
+    player = switches.get("player_enabled", False)
+    if not player and not switches.get("enabled"):
+        return ""
+    profile = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
+    patch = game / "ModData" / profile / "Patch"
+    if (patch / "mods.json").is_file() and (patch / "layout.toc").is_file():
+        names = {item["name"] for item in read_json(patch / "mods.json")}
+        if "BF1 Bot Elite Deployment" in names and ("BF1 Player Elite Menu" in names) == player:
+            return f'-dataPath "ModData/{profile}"'
+    raise ConfigError(f"缺少已应用的精英兵资源方案 {profile}。请按「对局设置 → 精英兵」的首次准备说明生成后再启动。")
+
+
 def load_game_config(game_dir):
     with diagnostics.Operation("game_load", "validate", game_dir="<GAME_DIR>") as op:
         game_dir = _game_path(game_dir)
         op.stage, op.category = "parse", "config_parse_error"
-        config, row_count = _parse_config_from_files(game_dir / PATCH_FILE, game_dir / SPOT_FILE, game_dir / MOD_FILE)
+        config, row_count = _parse_config_from_files(game_dir / PATCH_FILE, game_dir / SPOT_FILE,
+                                                      game_dir / MOD_FILE, game_dir / MAP_FILE)
         op.emit("Installed configuration loaded", row_count=row_count)
         return dict(game_dir=str(game_dir), config=config)
 
@@ -1062,11 +1228,14 @@ def get_schema():
         "rules": RULE_PARAMETERS,
         "elite_kits": ELITE_PARAMETERS,
         "performance": PERFORMANCE_PARAMETERS,
+        "operations": OPERATIONS_PARAMETERS,
         "mod_config": {
-            "bots": integer(None, 0, 255, "人机数量。null 保留文件现有值。"),
-            "mode": dict(type="string", default=None, choices=list(GAME_MODES),
-                         description="模式标识符。null 保留文件现有值。"),
+            "bots": integer(None, 0, 255, "写入 [Bots] Count 的初始人机数量。null 保留文件现有值。"),
             "bots_switches": {name: boolean(None, "null 保留文件现有值。") for name in BOT_SWITCHES},
+        },
+        "map_list": {
+            "mode": dict(type="string", default=None, choices=list(GAME_MODES),
+                         description="写入游戏目录 MapList.txt 的模式字段。null 表示不改动。"),
         },
         "weapon_extensions": [entry for entry in RESERVED_EXTENSIONS if entry["id"] not in extensions] + [
             {k: v for k, v in ext.items() if k != "patches"} | {"patch_count": len(ext["patches"])}
@@ -1118,8 +1287,10 @@ def _preview_config(config, op):
         ),
         SPOT_FILE: format_spot_ini(config["spot"]),
         TWEAK_FILE: update_tweaks("", config),
-        MOD_FILE: update_mod_config("", config["mod_config"]),
+        MOD_FILE: update_game_config(OPERATIONS_PREVIEW, config),
     }
+    if config["map_list"]["mode"] is not None:
+        files[MAP_FILE] = update_map_list(MAP_PREVIEW, config["map_list"])
     return dict(checked, config=config, files=files, diff=diff)
 
 
@@ -1326,13 +1497,24 @@ def deploy_to_game_dir(config, game_dir, options=None):
             op.fields["copy_proxy_dll"] = copy_proxy
             op.emit("Deployment preflight passed")
             op.stage = "snapshot"
-            files = DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE)
+            files = list(DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE))
+            if preview["config"]["map_list"]["mode"] is not None and MAP_FILE not in files:
+                files.append(MAP_FILE)
             before = _snapshot(game_dir, files)
             desired = {name: preview["files"][name].encode("utf-8") for name in (PATCH_FILE, SPOT_FILE)}
             desired[TWEAK_FILE] = _ini_update_bytes(before[TWEAK_FILE], preview["config"], update_tweaks)
+            if preview["config"]["map_list"]["mode"] is not None:
+                op.stage = "parse"
+                desired[MAP_FILE] = _ini_update_bytes(before[MAP_FILE], preview["config"]["map_list"], update_map_list)
             if write_config:
                 op.stage = "parse"
-                desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"]["mod_config"], update_mod_config)
+                desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"], update_game_config)
+            elif operations_active(preview["config"]["operations"]):
+                # Ticket overrides are explicit numbers (-1 keeps the stock value), so
+                # they are written even when the [Bots] switches are left untouched.
+                op.stage = "parse"
+                desired[MOD_FILE] = _ini_update_bytes(before[MOD_FILE], preview["config"]["operations"],
+                                                      update_operations)
             if copy_proxy:
                 op.stage = "snapshot"
                 source = _proxy_dll_path()

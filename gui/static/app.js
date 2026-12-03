@@ -8,7 +8,7 @@ const MODULE_GROUPS = {
 
 const MODULE_META = {
   dense_contact: {subtitle: "使用进点投掷冷却。", badge: "投掷武器"},
-  driver_retry: {subtitle: "无路线进展后重新尝试补位。", badge: "载具补位"},
+  driver_retry: {subtitle: "载具无法继续前进时，等待一段时间再尝试补位。", badge: "载具补位"},
   mortar_nerf: {
     subtitle: "控制每队迫击炮席位（0 = 禁止部署）、禁自动补弹与射速冷却。",
     badge: "武器限额",
@@ -30,7 +30,7 @@ const MODULE_META = {
     badge: "支援道具",
   },
   vehicle_crew: {
-    subtitle: "移除 MarkV/A7V 白名单，支持本地人类司机载具补位与最多 8 席扫描。",
+    subtitle: "为玩家驾驶的载具补充乘员，最多检查 8 个座位。",
     badge: "载具补位",
   },
   autoboard: {
@@ -42,7 +42,7 @@ const MODULE_META = {
     badge: "行动部署",
   },
   frontline_fix: {
-    subtitle: "修正行动进攻方在战区推进后继续滞留于已占领旧目标的问题（原子块）。",
+    subtitle: "让行动模式的进攻小队离开已占领目标，继续推进。",
     badge: "前线推进",
   },
   stuck_recovery: {
@@ -50,7 +50,7 @@ const MODULE_META = {
     badge: "绕障脱困",
   },
   vault_optimization: {
-    subtitle: "v3.4：常规前进低位移时动态压低探测线并优化翻越高度窗口与冷却，减少矮墙/沙袋前犹豫。",
+    subtitle: "减少 AI 在矮墙和沙袋前的停顿。",
     badge: "翻越优化",
   },
 };
@@ -67,6 +67,7 @@ const PARAM_LABELS = {
   prefer_vcache_or_pcores: "CPU 亲和度模式",
   spread_infantry_path_work: "分摊步兵寻路",
   banned_weapons: "禁用 AI 武器",
+  banned_gadgets: "自定义道具 ID（禁用 AI 道具）",
   soldier_damage_percent: "士兵承伤倍率（%）",
   prefer_ammo_crate: "支援兵优先携带并自动投放弹药箱",
   max_distance_m: "距离上限",
@@ -124,11 +125,26 @@ const PARAM_LABELS = {
 };
 
 const MOD_SWITCH_LABELS = {
-  Grenades: "手雷模块（Grenades）",
+  Loadout: "配装生成（Loadout）",
+  Spawn: "出生选点（Spawn）",
+  Simulate: "模拟更新（Simulate）",
+  Navigate: "寻路（Navigate）",
+  Combat: "射击战斗（Combat）",
   Support: "支援模块（Support）",
+  Grenades: "手雷投掷（Grenades）",
   Vehicles: "地面载具（Vehicles）",
-  Behemoths: "战争巨兽（Behemoths）",
+  VehicleDeploy: "载具部署（VehicleDeploy）",
+  VehicleDrive: "载具驾驶（VehicleDrive）",
   Aircraft: "飞机空战（Aircraft）",
+  AircraftCombat: "飞机交战（AircraftCombat）",
+  Cavalry: "骑兵（Cavalry）",
+  WaterTransport: "水上载具（WaterTransport）",
+  Mortars: "迫击炮（Mortars）",
+  Behemoths: "战争巨兽（Behemoths）",
+  RandomClassRanks: "随机兵种与军衔（RandomClassRanks）",
+  GeometryProbe: "几何探测（GeometryProbe）",
+  VehicleProbe: "载具探测（VehicleProbe）",
+  BayonetCharge: "刺刀冲锋（BayonetCharge）",
 };
 
 const MODE_LABELS = {
@@ -351,6 +367,7 @@ function renderTopStatus() {
   const deployBtn = document.getElementById("btnDeployGame");
 
   if (!p) return;
+  document.getElementById("btnQuickDeploy").disabled = !p.valid;
   if (p.valid) {
     pillVal.textContent = "校验通过";
     pillVal.className = "pill pill-ok";
@@ -380,7 +397,7 @@ function renderTopStatus() {
       || Object.keys(base.elite_kits).some(k => config.elite_kits[k] !== base.elite_kits[k])
       || Object.keys(base.performance).some(k => config.performance[k] !== base.performance[k])
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
-      || config.mortar_enabled !== base.mortar_enabled || config.mod_config.mode !== base.mod_config.mode
+      || config.mortar_enabled !== base.mortar_enabled || (config.map_list || {}).mode !== (base.map_list || {}).mode
       || config.mod_config.bots !== base.mod_config.bots
       || Object.values(config.mod_config.bots_switches).some(value => value !== null));
     document.getElementById("navBadgeDiff").textContent = totalDiff ? `${totalDiff} 行改动` : iniChanged ? "配置已改" : "补丁行相同";
@@ -403,13 +420,163 @@ function renderNavBadges() {
 }
 
 /* ---------- Rendering: Weapon Capability Matrix ---------- */
-function renderWeaponMatrix() {
-  if (!app.config) return;
+const weaponGroups = {
+  "突击兵": {
+    MP18: "MP 18", BerettaM1918: "Automatico M1918", Hellriegel1915: "地狱猛士 1915",
+    Ribeyrolles: "利贝罗勒 1918", MaximSMG: "SMG 08/18", ChauchatSMG: "RSC 冲锋枪",
+    Mauser1917Trench: "M1917 战壕卡宾枪", M1919Thompson: "歼灭者",
+    RemingtonM10: "Model 10-A", BrowningA5: "12g 自动霰弹枪", Winchester1897: "M97 战壕枪",
+    RemingtonModel1900: "Model 1900", SjogrenShotgun: "舍格伦惯性霰弹枪"
+  },
+  "医疗兵": {
+    CeiRigottiM1895: "塞伊-里戈蒂", MauserSL1916: "Selbstlader M1916", Mondragon: "蒙德拉贡",
+    WinchesterM1907: "M1907 SL", RemingtonModel8: "自动装填 8", Luger1906: "Selbstlader 1906",
+    RSC1917: "RSC 1917", FedorovAvtomat: "费德洛夫自动步枪", GeneralLiuRifle: "刘将军步枪",
+    FarquharHill: "法夸尔-希尔", BSAHowellM1916: "豪厄尔自动步枪", FedorovDegtyarev: "费德洛夫-捷格加廖夫"
+  },
+  "支援兵": {
+    LewisMG: "刘易斯机枪", MadsenMG: "麦德森机枪", HotchkissM1909: "贝内特-梅西耶 M1909",
+    Bergmann1915MG: "MG15 n.A.", BARM1918: "BAR M1918", HuotAutoRifle: "休奥特自动步枪",
+    Chauchat: "绍沙轻机枪", ParabellumLMG: "Parabellum MG14/17", PerinoM1908: "佩里诺 1908",
+    BrowningM1917: "M1917 机枪", MG0818: "轻型 MG 08/18", WinchesterBurtonLMG: "伯顿 LMR",
+    BARM1918A2A2: "BAR M1918A2"
+  },
+  "侦察兵": {
+    LeeEnfieldSMLE: "SMLE Mk III", Gewehr98: "Gewehr 98", SteyrManM1895: "Gewehr M.95",
+    WinchesterM1895: "俄国 1895", SpringfieldM1903: "M1903", MartiniHenry: "马提尼-亨利",
+    Lebel1886: "勒贝尔 1886", MosinNagant1891: "莫辛-纳甘 M91", VetterliVitaliM1870: "维特利-维塔利",
+    CarcanoCarbineM1891: "卡尔卡诺 M91", Type38Arisaka: "三八式步枪", Enfield1917: "M1917 恩菲尔德",
+    RossMkIII: "罗斯 Mk III", MosinNagantM38: "莫辛-纳甘 M38"
+  },
+  "副武器": {
+    ColtM1911: "M1911", LugerP08: "鲁格 P08", MauserC96: "毛瑟 C96", Kolibri: "蜂鸟手枪",
+    FN1903: "Mle 1903", Beretta1915: "Modello 1915", Bodeo1889: "博代奥 1889", BorchardtC93: "博查特 C93",
+    Bulldog: "斗牛犬左轮", ColtPocket1903: "无击锤袖珍手枪", FrommerStop: "弗罗默 Stop",
+    GasserM1870: "加塞尔 M1870", LancasterHowdah: "豪达手枪", MarsAutoPistol: "火星自动手枪",
+    Mauser1914: "毛瑟 1914", SmithWesson: "三号左轮", SteyrM1912: "雷佩蒂尔 M1912",
+    WebFosAutoRev: "自动左轮", Webley_MK6: "韦伯利 Mk VI", NagantM1895: "纳甘左轮",
+    Obrez: "奥布雷兹", SingleActionArmyRevolver: "维和者"
+  }
+};
+
+let weaponGroup = "突击兵";
+// Kept in sync with engine.MAX_BANNED_WEAPONS and LOADOUT_MAX_WEAPONS in the proxy.
+const MAX_BANNED_WEAPONS = 256;
+
+function renderWeaponChoices() {
+  const ids = app.config.rules.banned_weapons.split(",").map(id => id.trim()).filter(Boolean);
+  const selected = new Set(ids.map(id => id.toLowerCase()));
+  document.getElementById("weaponCount").textContent =
+    "已禁用 " + ids.length + " / " + MAX_BANNED_WEAPONS;
+  const groups = document.getElementById("weaponGroups");
+  groups.replaceChildren();
+  for (const group of Object.keys(weaponGroups)) {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-ghost";
+    btn.textContent = group;
+    btn.setAttribute("aria-pressed", String(group === weaponGroup));
+    btn.onclick = () => { weaponGroup = group; renderWeaponChoices(); groups.querySelector('[aria-pressed="true"]').focus(); };
+    groups.append(btn);
+  }
+  const list = document.getElementById("weaponChoices");
+  list.replaceChildren();
+  for (const [id, name] of Object.entries(weaponGroups[weaponGroup])) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = id;
+    box.checked = selected.has(id.toLowerCase());
+    box.disabled = !box.checked && ids.length >= MAX_BANNED_WEAPONS;
+    box.onchange = () => {
+      app.config.rules.banned_weapons = (box.checked ? [...ids, id] : ids.filter(x => x.toLowerCase() !== id.toLowerCase())).join(",");
+      document.getElementById("rule-banned_weapons").value = app.config.rules.banned_weapons;
+      renderWeaponChoices();
+      list.querySelector('input[value="' + id + '"]').focus();
+      schedulePreview();
+    };
+    label.append(box, name);
+    list.append(label);
+  }
+}
+
+/* Gadget model folders confirmed from the AI module's own slot classification:
+   slot 2 keys off Syringe / AmmoBag / AmmoPouch / AmmoCrate / FlareGun and slot 5
+   off Bandages / MedicBag / AmmoCrate / TripWire; the mortar asset path is
+   Gameplay/Gadgets/Support/Mortar/U_Mortar_HE. Only verified names are listed. */
+const gadgetGroups = {
+  "医疗兵": {
+    Syringe: "注射器 Syringe",
+    MedicBag: "医疗箱 MedicBag",
+    Bandages: "绷带 Bandages",
+  },
+  "支援兵": {
+    AmmoBag: "弹药包 AmmoBag",
+    AmmoPouch: "弹药袋 AmmoPouch",
+    AmmoCrate: "弹药箱 AmmoCrate",
+    Mortar: "迫击炮 Mortar",
+  },
+  "侦察兵": {
+    FlareGun: "信号枪 FlareGun",
+    TripWire: "绊索 TripWire",
+  },
+};
+
+let gadgetGroup = "医疗兵";
+const MAX_BANNED_GADGETS = 64;
+
+function renderGadgetChoices() {
+  const holder = document.getElementById("gadgetChoices");
+  if (!holder) return;
+  const ids = String(app.config.rules.banned_gadgets || "").split(",").map((v) => v.trim()).filter(Boolean);
+  const selected = new Set(ids.map((v) => v.toLowerCase()));
+  const counter = document.getElementById("gadgetCount");
+  if (counter) {
+    counter.textContent = "已禁用 " + ids.length + " / " + MAX_BANNED_GADGETS;
+    counter.className = "pill pill-mono " + (ids.length ? "pill-warn" : "pill-neutral");
+  }
+  const groups = document.getElementById("gadgetGroups");
+  groups.replaceChildren();
+  for (const group of Object.keys(gadgetGroups)) {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-ghost";
+    btn.type = "button";
+    btn.textContent = group;
+    btn.setAttribute("aria-pressed", String(group === gadgetGroup));
+    btn.onclick = () => { gadgetGroup = group; renderGadgetChoices(); };
+    groups.append(btn);
+  }
+  holder.replaceChildren();
+  for (const [id, name] of Object.entries(gadgetGroups[gadgetGroup])) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = id;
+    box.checked = selected.has(id.toLowerCase());
+    box.disabled = !box.checked && ids.length >= MAX_BANNED_GADGETS;
+    box.onchange = () => {
+      app.config.rules.banned_gadgets = (box.checked ? [...ids, id] : ids.filter((x) => x.toLowerCase() !== id.toLowerCase())).join(",");
+      const field = document.getElementById("rule-banned_gadgets");
+      if (field) field.value = app.config.rules.banned_gadgets;
+      renderGadgetChoices();
+      schedulePreview();
+    };
+    label.append(box, name);
+    holder.append(label);
+  }
+}
+
+function renderInfantry() {
   const infantry = document.getElementById("infantryLoadout");
   infantry.replaceChildren();
-  for (const key of ["ban_assault", "ban_medic", "ban_support", "ban_scout", "banned_weapons"]) {
+  for (const key of ["ban_assault", "ban_medic", "ban_support", "ban_scout", "banned_weapons", "banned_gadgets"]) {
     infantry.appendChild(createParamControl(app.config.rules, key, app.schema.rules[key], false));
   }
+  renderWeaponChoices();
+  renderGadgetChoices();
+}
+
+function renderWeaponMatrix() {
+  if (!app.config) return;
   const m = app.config.modules;
   const spot = app.config.spot;
   const modSw = app.config.mod_config.bots_switches;
@@ -541,17 +708,11 @@ function renderModuleCard(modId) {
     <div>
       <h3>
         <span>${escapeHtml(spec.title)}</span>
-        <span class="module-tag">${escapeHtml(meta.badge)}</span>
       </h3>
       <p class="muted">${escapeHtml(meta.subtitle)}</p>
-      <div class="module-meta">
-        <span>ID: <code>${escapeHtml(modId)}</code></span>
-        <span>·</span>
-        <span>原子补丁块: <strong>${spec.patch_count}</strong> 条</span>
-      </div>
     </div>
-    <label class="switch" title="整体启用或关闭此原子补丁模块">
-      <input type="checkbox" ${enabled ? "checked" : ""}>
+    <label class="switch" title="启用或关闭此模块">
+      <input type="checkbox" aria-label="${escapeHtml(spec.title)}" ${enabled ? "checked" : ""}>
       <span class="switch-slider"></span>
     </label>
   `;
@@ -570,22 +731,18 @@ function renderModuleCard(modId) {
     callout.textContent = "当前每队上限为 0：人机将完全禁止通过部署路径架设迫击炮。";
     card.appendChild(callout);
   }
-  if (modId === "frontline_fix") {
-    const callout = document.createElement("div");
-    callout.className = `module-callout ${enabled ? "callout-ok" : ""}`;
-    callout.textContent = enabled
-      ? "已启用全部 9 条前线推进判定与日志补丁（仅作用于行动模式进攻方，保留防守、撤退与手动小队指令）。"
-      : "已关闭：行动模式进攻小队将恢复原版目标保持逻辑。";
-    card.appendChild(callout);
-  }
-
   if (paramEntries.length > 0) {
     const list = document.createElement("div");
     list.className = "param-list";
     for (const [key, pSpec] of paramEntries) {
       list.appendChild(createParamControl(cfg, key, pSpec, !enabled));
     }
-    card.appendChild(list);
+    const details = document.createElement("details");
+    details.className = "module-params";
+    const summary = document.createElement("summary");
+    summary.textContent = "调整参数 · " + paramEntries.length + " 项";
+    details.append(summary, list);
+    card.append(details);
   }
 
   return card;
@@ -635,7 +792,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     input.value = targetObj[key];
     input.disabled = disabled;
     input.placeholder = "RemingtonM10, ColtM1911";
-    input.addEventListener("input", () => { targetObj[key] = input.value; schedulePreview(); });
+    input.addEventListener("input", () => { targetObj[key] = input.value; renderWeaponChoices(); schedulePreview(); });
     const help = document.createElement("div");
     help.className = "param-desc";
     help.textContent = spec.description;
@@ -770,10 +927,13 @@ function createParamControl(targetObj, key, spec, disabled) {
 function renderAllModuleGrids() {
   const renderGroup = (containerId, modIds) => {
     const el = document.getElementById(containerId);
+    const expanded = new Set([...el.querySelectorAll("details[open]")].map(d => d.parentNode.id));
     el.innerHTML = "";
     for (const id of modIds) {
       if (app.schema.modules[id]) {
-        el.appendChild(renderModuleCard(id));
+        const card = renderModuleCard(id);
+        if (expanded.has(card.id)) card.querySelector("details").open = true;
+        el.appendChild(card);
       }
     }
   };
@@ -833,8 +993,8 @@ function renderSpotAndModTab() {
   head.className = "card-head";
   head.innerHTML = `
     <div>
-      <h3>v3.3 原生主动标记（ActiveSpot）</h3>
-      <p class="muted">通过代理层调用服务端原生 <code>ActiveSpot</code>，由游戏自己渲染 3D 红标与小地图红点。</p>
+      <h3>启用自动标记</h3>
+      <p class="muted">在场景和小地图上标出 AI 发现的敌人。</p>
     </div>
     <label class="switch">
       <input type="checkbox" ${spotEnabled ? "checked" : ""}>
@@ -864,17 +1024,24 @@ function renderSpotAndModTab() {
   const rulesList = document.createElement("div");
   rulesList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.rules)) {
-    if (key.startsWith("ban_") || key === "banned_weapons") continue;
+    if (key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);
 
   const eliteCard = document.getElementById("eliteCard");
-  eliteCard.innerHTML = '<div class="card-head"><div><h3>AI 精英兵部署</h3><p class="muted">先用 Frosty Editor 插件 BF1EliteDeploy 导出精英兵 .fbmod，在 Mod Manager 中启用，再部署配置并重启离线游戏。</p></div></div>';
+  eliteCard.innerHTML = `
+    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">分别选择谁可以直接部署。修改后点「一键部署」，再从控制台启动游戏。</p></div></div>
+    <details class="fold"><summary>首次准备：Frosty 资源方案</summary>
+      <p>如果本机还没有方案，在 Frosty Mod Manager 中复制平时使用的模组组合，保留原有模组和顺序。使用补丁包 Frosty/Mods 下的两个文件：</p>
+      <ul><li><code>BF1Bot-Elite-AI</code>：只追加 BF1-Bot-Elite-Deploy.fbmod。</li>
+      <li><code>BF1Bot-Elite-Player</code>：追加上述人机包和 BF1-Player-Elite-Menu.fbmod。</li></ul>
+      <p>按上述名称分别应用方案，生成 ModData 后即可在这里切换。两项都关闭时沿用原启动方式。</p>
+    </details>`;
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.elite_kits)) {
-    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "启用精英兵部署"} : spec, false));
+    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "人机可部署精英兵"} : key === "player_enabled" ? {...spec, label: "玩家可从部署界面选择精英兵"} : spec, false));
   }
   eliteCard.appendChild(eliteList);
 
@@ -882,13 +1049,15 @@ function renderSpotAndModTab() {
   performance.replaceChildren(...Object.entries(app.schema.performance).map(([key, spec]) =>
     createParamControl(app.config.performance, key, spec, false)));
 
+  renderOperationsCard();
+
   // 3. Mod config card
   const modCard = document.getElementById("modConfigCard");
   modCard.innerHTML = `
     <div class="card-head">
       <div>
-        <h3>原模组配置（config.txt / [Bots] 开关）</h3>
-        <p class="muted">留空或选择「保留原值」时，部署不会改动游戏原有 <code>config.txt</code> 对应项；需在部署页勾选“同步更新 config.txt”才会写入。</p>
+        <h3>原模组配置（[Bots] / MapList.txt）</h3>
+        <p class="muted">「初始人机数量」写 <code>config.txt</code> 的 <code>[Bots] Count</code>，需在部署页勾选“同步更新 config.txt”才会写入。「对局模式」写游戏目录的 <code>MapList.txt</code>：选好模式即随部署写入，只替换每行第二段，地图路径与重复次数不变。</p>
       </div>
     </div>
   `;
@@ -900,7 +1069,7 @@ function renderSpotAndModTab() {
   botsRow.className = "param-row";
   botsRow.innerHTML = `
     <div class="param-head">
-      <span class="param-label">初始人机数量（bots）</span>
+      <span class="param-label">初始人机数量（[Bots] Count）</span>
       <span class="param-hint" id="modBotsHint">${app.config.mod_config.bots == null ? "保留原值" : `${app.config.mod_config.bots} 人机`}</span>
     </div>
     <div class="dir-bar">
@@ -933,30 +1102,37 @@ function renderSpotAndModTab() {
   // mode selector
   const modeRow = document.createElement("div");
   modeRow.className = "param-row";
-  const modeChoices = app.schema.mod_config.mode.choices || [];
+  const modeChoices = app.schema.map_list.mode.choices || [];
   modeRow.innerHTML = `
     <div class="param-head">
-      <span class="param-label">默认对局模式（mode）</span>
-      <span class="param-hint">${escapeHtml(app.config.mod_config.mode || "保留原值")}</span>
+      <span class="param-label">对局模式（MapList.txt）</span>
+      <span class="param-hint">${escapeHtml(app.config.map_list.mode || "不改动")}</span>
     </div>
     <select id="modModeSelect">
-      <option value="">（保留文件现有值）</option>
+      <option value="">（保留 MapList.txt 现有值）</option>
       ${modeChoices
         .map(
           (m) =>
-            `<option value="${escapeHtml(m)}" ${app.config.mod_config.mode === m ? "selected" : ""}>${escapeHtml(MODE_LABELS[m] || m)}</option>`
+            `<option value="${escapeHtml(m)}" ${app.config.map_list.mode === m ? "selected" : ""}>${escapeHtml(MODE_LABELS[m] || m)}</option>`
         )
         .join("")}
     </select>
   `;
   modeRow.querySelector("#modModeSelect").addEventListener("change", (e) => {
-    app.config.mod_config.mode = e.target.value || null;
-    modeRow.querySelector(".param-hint").textContent = app.config.mod_config.mode || "保留原值";
+    app.config.map_list.mode = e.target.value || null;
+    modeRow.querySelector(".param-hint").textContent = app.config.map_list.mode || "不改动";
     schedulePreview();
   });
   list.appendChild(modeRow);
 
-  // [Bots] tri-state switches
+  // [Bots] tri-state switches, folded so the card stays scannable
+  const switchBox = document.createElement("details");
+  switchBox.className = "fold";
+  switchBox.innerHTML = '<summary>原生 [Bots] 子开关（' +
+    Object.keys(app.schema.mod_config.bots_switches).length + ' 项，默认全部「保留」）</summary>';
+  const switchList = document.createElement("div");
+  switchList.className = "param-list";
+  switchBox.appendChild(switchList);
   for (const swName of Object.keys(app.schema.mod_config.bots_switches)) {
     const swRow = document.createElement("div");
     swRow.className = "param-row param-inline";
@@ -980,10 +1156,109 @@ function renderSpotAndModTab() {
         schedulePreview();
       });
     });
-    list.appendChild(swRow);
+    switchList.appendChild(swRow);
   }
 
+  list.appendChild(switchBox);
   modCard.appendChild(list);
+}
+
+/* ---------- Rendering: Operations tickets (config.txt / [Operations]) ---------- */
+const OPERATION_LABELS = {
+  InitialTickets: "初始兵力（每批次）",
+  Battalion2Tickets: "第 2 批次兵力",
+  Battalion3Tickets: "第 3 批次兵力",
+  Battalion4Tickets: "第 4 批次兵力",
+  SectorMinimumTickets: "进入新区最少补票",
+  RetreatKillTickets: "撤退击杀返票",
+};
+
+function renderOperationsCard() {
+  const card = document.getElementById("operationsCard");
+  if (!card) return;
+  card.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "card-head";
+  head.innerHTML = `
+    <div>
+      <h3>行动模式兵力</h3>
+      <p class="muted">写入原模组 <code>config.txt</code> 的 <code>[Operations]</code>。填 <code>-1</code> 表示沿用原版数值；部署后重启离线游戏生效。</p>
+    </div>
+    <button id="btnResetOperations" class="btn btn-ghost btn-sm" type="button">全部还原</button>
+  `;
+  card.appendChild(head);
+
+  const list = document.createElement("div");
+  list.className = "param-list";
+  const values = app.config.operations;
+  for (const [key, spec] of Object.entries(app.schema.operations)) {
+    const row = document.createElement("div");
+    row.className = "param-row";
+    const rowHead = document.createElement("div");
+    rowHead.className = "param-head";
+    const label = document.createElement("span");
+    label.className = "param-label";
+    label.textContent = OPERATION_LABELS[key] || key;
+    const hint = document.createElement("span");
+    hint.className = "param-hint";
+    rowHead.append(label, hint);
+    row.appendChild(rowHead);
+
+    const stock = Number.isFinite(spec.stock) ? spec.stock : spec.default;
+    const bar = document.createElement("div");
+    bar.className = "dir-bar";
+    const input = document.createElement("input");
+    input.type = "number";
+    input.id = "op-" + key;
+    input.min = String(stock);
+    input.max = String(spec.max);
+    input.step = "1";
+    input.value = String(values[key]);
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "btn btn-ghost btn-sm";
+    reset.textContent = "原版";
+    const paint = () => {
+      const isStock = values[key] === stock;
+      hint.textContent = isStock ? "原版数值" : `自定义 ${values[key]}`;
+    };
+    const apply = () => {
+      const raw = input.value.trim();
+      let value = stock;
+      if (raw !== "") {
+        const parsed = Number.parseInt(raw, 10);
+        if (Number.isFinite(parsed)) {
+          // The native reader only accepts the stock sentinel or the shown range.
+          value = parsed === stock ? stock : Math.max(spec.min, Math.min(spec.max, parsed));
+        }
+      }
+      values[key] = value;
+      input.value = String(value);
+      paint();
+      schedulePreview();
+    };
+    input.addEventListener("change", apply);
+    reset.addEventListener("click", () => {
+      values[key] = stock;
+      input.value = String(stock);
+      paint();
+      schedulePreview();
+    });
+    bar.append(input, reset);
+    row.appendChild(bar);
+    paint();
+    list.appendChild(row);
+  }
+  card.appendChild(list);
+
+  card.querySelector("#btnResetOperations").addEventListener("click", () => {
+    for (const [key, spec] of Object.entries(app.schema.operations)) {
+      app.config.operations[key] = spec.default;
+    }
+    renderOperationsCard();
+    schedulePreview();
+    toast("行动模式兵力已全部还原为原版数值");
+  });
 }
 
 function renderProxyStatusCard() {
@@ -1345,6 +1620,7 @@ function renderLogVerification(res) {
 }
 
 function renderAllControls() {
+  renderInfantry();
   renderWeaponMatrix();
   renderAllModuleGrids();
   renderWeaponExtensions();
@@ -1463,7 +1739,13 @@ async function refreshPresets() {
   renderPresets();
 }
 
-async function inspectGameDir(dir) {
+function showTarget(dir) {
+  const hint = document.getElementById("targetHint");
+  hint.textContent = dir || "未找到游戏目录";
+  hint.title = hint.textContent;
+}
+
+async function inspectGameDir(dir, announce = true) {
   if (!dir || !dir.trim()) {
     toast("请先输入游戏根目录路径", "warn");
     return;
@@ -1472,11 +1754,12 @@ async function inspectGameDir(dir) {
     const data = await api("POST", "/api/game-dir/inspect", { game_dir: dir.trim() });
     app.gameDir = data.game_dir;
     document.getElementById("gameDirInput").value = data.game_dir;
+    showTarget(data.game_dir);
     app.inspectData = data;
     const proxy = document.getElementById("chkCopyProxyDll");
     if (!proxy.dataset.userChoice && !proxy.disabled) proxy.checked = data.proxy_update_available;
     renderGameInspection();
-    toast("游戏目录扫描完成");
+    if (announce) toast("游戏目录扫描完成");
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1487,8 +1770,8 @@ async function saveToRepo() {
     const res = await api("POST", "/api/save-repo", { config: app.config });
     app.savedSignature = JSON.stringify(app.config);
     updateDirtyIndicator();
-    document.getElementById("configSourceBadge").textContent = "来源: patches/";
-    toast(`已保存到仓库 patches/（共 ${res.row_count} 条补丁 + 标记及 tweaks 配置）`);
+    document.getElementById("configSourceBadge").textContent = "来源: 补丁包";
+    toast(`已保存到补丁包（共 ${res.row_count} 条补丁 + 标记及 tweaks 配置）`);
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1511,7 +1794,7 @@ async function deployToGame() {
       copy_proxy_dll: proxy.dataset.userChoice ? proxy.checked : undefined,
     });
     toast(`部署成功！已写入 ${res.written.join(", ")}（备份 ID: ${res.backup_id}）`);
-    await inspectGameDir(res.game_dir);
+    await inspectGameDir(res.game_dir, false);
   } catch (err) {
     toast(err.message, "danger");
   }
@@ -1556,14 +1839,24 @@ function bindEvents() {
   });
   document.getElementById("btnSaveRepo").addEventListener("click", saveToRepo);
   document.getElementById("btnSaveRepoSecondary").addEventListener("click", saveToRepo);
-  document.getElementById("btnQuickDeploy").addEventListener("click", () => {
-    if (document.getElementById("gameDirInput").value.trim()) {
-      switchTab("deploy");
-      deployToGame();
-    } else {
+  document.getElementById("btnQuickDeploy").addEventListener("click", deployToGame);
+
+  const launch = document.getElementById("btnLaunchGame");
+  launch.addEventListener("click", async () => {
+    if (!app.gameDir || document.getElementById("gameDirInput").value.trim() !== app.gameDir) {
       switchTab("deploy");
       document.getElementById("gameDirInput").focus();
-      toast("请在下方输入游戏根目录并确认选项后部署", "warn");
+      toast("请先扫描要启动的游戏目录", "warn");
+      return;
+    }
+    launch.disabled = true;
+    try {
+      await api("POST", "/api/game/launch", {});
+      toast("已请求启动离线游戏");
+    } catch (err) {
+      toast(err.message, "danger");
+    } finally {
+      launch.disabled = false;
     }
   });
 
@@ -1754,9 +2047,9 @@ async function init() {
     app.proxyStatus = proxyStatus;
 
     document.getElementById("brandSub").textContent =
-      `BF1BOT v0.3 · ${schema.version}（${schema.baseline_rows} 条热补丁 + 原生标记）`;
+      `离线对局 · ${schema.version}`;
     document.getElementById("configSourceBadge").textContent =
-      state.config_source === "repo" ? "来源: patches/" : "来源: 内置基线";
+      state.config_source === "repo" ? "来源: 补丁包" : "来源: 内置基线";
 
     if (state.load_error) {
       toast(`读取仓库配置异常，已回退基线：${state.load_error}`, "warn");
@@ -1766,13 +2059,14 @@ async function init() {
       document.getElementById("gameDirInput").value = state.game_dir;
     }
 
+    showTarget(state.game_dir);
     renderPresets();
     renderAllControls();
     await runPreview();
     refreshAppLogs().catch(() => {});
 
     if (state.game_dir) {
-      inspectGameDir(state.game_dir).catch(() => {});
+      inspectGameDir(state.game_dir, false).catch(() => {});
     }
   } catch (err) {
     showGlobalBanner([`初始化失败：${err.message}`]);

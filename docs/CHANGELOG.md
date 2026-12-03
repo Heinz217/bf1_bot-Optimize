@@ -2,6 +2,20 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.5-r3 — 2026-12-03（补丁表不变，113 条）
+
+- **新增：控制台调行动模式兵力**　「对局设置 → 行动模式兵力」读写原模组 `config.txt` 的 `[Operations]`。据运行期解密镜像反汇编确认：键为 `InitialTickets`/`Battalion2..4Tickets`/`SectorMinimumTickets`/`RetreatKillTickets`，读取函数以 `-1` 为默认，只接受 `-1` 或 `1–65535`（后两项为 `-1` 或 `0–65535`），其余值回落 `-1`。控制台取值域与之一致。
+- **实测确认**　设 `InitialTickets=800`、`Battalion2Tickets=500` 后启动游戏，模组日志 `reports\runtime_<pid>.log` 输出 `offline_operations_tickets initial=800 battalion2=500 battalion3=-1 …`。
+- **修正：人机数量与对局模式的写入位置**　控制台原先写 `config.txt` 根级的 `bots=`/`mode=`，模组并不读取（日志实测：根级 `bots=63 mode=Breakthrough0` 时模组读到 `bots=0 mode=Conquest0`）。现改为：
+  - 人机数量写 `[Bots] Count`（旧文件里的根级 `bots=` 只作为迁移提示读取）；
+  - `[Bots]` 子开关由 5 项补齐为模组实际分发的 **20 项**（`Loadout`/`Spawn`/`Simulate`/`Navigate`/`Combat`/`Support`/`Grenades`/`Vehicles`/`VehicleDeploy`/`VehicleDrive`/`Aircraft`/`AircraftCombat`/`Cavalry`/`WaterTransport`/`Mortars`/`Behemoths`/`RandomClassRanks`/`GeometryProbe`/`VehicleProbe`/`BayonetCharge`）；
+  - 对局模式改为写游戏目录的 `MapList.txt`（模组内不存在 `[Match]` 段；`MapList` 只出现在 `BF1OFFLINE.exe` 中），部署时逐行只替换模式字段并纳入备份/回滚。
+- **AI 道具禁用改为逐项勾选**　按需求把「禁止 AI 携带其它道具」的总开关改为**逐项名单** `[rules] banned_gadgets`（最多 64 项），匹配规则与 `banned_weapons` 相同（型号目录名或变体资源名），但只作用于槽位 ≥2 的候选，与主/副武器名单互不影响。
+  - 代理侧：两份名单共用 `path_in_list()`；`plan_is_bot` 仍由类选择钩子按 `local_identity` 判定，玩家配装不受影响。
+  - 控制台清单只收录**已从模组二进制核实**的名字：`Syringe`/`MedicBag`/`Bandages`/`AmmoBag`/`AmmoPouch`/`AmmoCrate`/`Mortar`/`FlareGun`/`TripWire`（依据槽位 2 分类串 `Syringe,AmmoBag,AmmoPouch,AmmoCrate,FlareGun`、槽位 5 分类串 `Bandages,MedicBag,AmmoCrate,TripWire`，以及迫击炮完整路径 `Gameplay/Gadgets/Support/Mortar/U_Mortar_HE`）；其余道具用「自定义道具 ID」填写。
+- **兼容性**　`gui/logging_sys.py` 不再使用 3.11 才有的 `datetime.UTC`，改用 `datetime.timezone.utc`（输出格式不变），已在 **Python 3.10.11** 实测启动；`gui/server.py` 增加版本闸，低于 3.10 时打印一行中文提示后退出。
+- **验证**　`python -m unittest discover -s tests` 53/53 通过；代理侧 12 个合成测试全通过。
+
 ## v3.5-r2 — 2026-12-01（113 条；新增「进点投掷节奏」4 条 +「弃车冷却」2 条）
 
 - **补丁构成**：107 条（v3.4）→ **113 条** = 107 + 4 条「v3.5 进点投掷节奏」+ 2 条「v3.5-r2 弃车冷却」。

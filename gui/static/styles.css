@@ -1479,3 +1479,26 @@ input[type="range"]:disabled {
 }
 .elite-classes legend { margin-bottom: 8px; font-weight: 600; }
 .elite-classes label { display: inline-flex; align-items: center; gap: 4px; }
+
+/* Keep routine configuration in front; diagnostics live in their own panels. */
+.nav-label small, .nav-badge, .mini-meter, #pillPatchCount, #pillCaveUsage {display:none}
+.topbar {flex-wrap:wrap}
+.target-hint {font-size:12px;color:var(--text-1);max-width:24ch;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl;text-align:left}
+.weapon-groups {display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:12px}
+.weapon-groups [aria-pressed=true] {color:var(--brass-bright);background:var(--brass-dim)}
+.weapon-choices {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:4px 12px;padding-top:14px}
+.weapon-choices label {display:flex;align-items:center;gap:10px;padding:9px 8px;cursor:pointer;border-radius:5px}
+.weapon-choices label:hover {background:var(--bg-hover)}
+.weapon-choices label:has(:checked) {background:var(--brass-dim);color:var(--brass-bright)}
+.weapon-choices input {width:16px;height:16px;accent-color:var(--brass)}
+.weapon-gadget-list {margin-top:14px;border-top:1px solid var(--border);padding-top:6px}
+.weapon-gadget-list .param-row {padding:10px 0}
+.fold {border-top:1px solid var(--border);padding:14px 0}
+.fold summary {cursor:pointer;font-weight:600;color:var(--text-1)}
+.fold[open] summary {margin-bottom:14px}
+.module-params {border-top:1px solid var(--border);margin-top:10px;padding-top:10px}
+.module-params summary {cursor:pointer;color:var(--text-1);width:fit-content}
+.module-params[open] summary {margin-bottom:12px}
+#supportVehiclesGrid,#tacticsGrid {align-items:start}
+#tab-spot_mod>.fold {max-width:900px}
+#tab-deploy>.card + .fold {margin-top:16px}

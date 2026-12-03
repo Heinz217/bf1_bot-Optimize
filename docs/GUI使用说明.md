@@ -6,7 +6,7 @@
 
 ## 1. 快速启动
 
-依赖：**Python 3.10+**（已在 Python 3.14 实测通过，无需 `pip install` 任何第三方包）。
+依赖：**Python 3.10+**（已在 Python 3.10.11 与 3.14 实测通过，无需 `pip install` 任何第三方包）。低于 3.10 时启动会直接给出一行中文提示并退出。
 
 任选以下一种方式启动：
 
@@ -35,7 +35,16 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
   - **手雷投掷 (`grenades`)**：上限距离 `36 / 38 / 40 / 50 m`（保留原 14 m 下限防贴脸自雷）、接触反应模式（`0.8/0.4 s` 快速 vs `5.0/2.25 s` 原版）、目标数下限 `1–4`、冷却 `10–120 tick`。
   - **定点武器 (`fixed_weapons`)**：独立开关 **定点重机枪（Heavy MG）**（关闭时仍保留防空炮 AA 与野战炮），以及无目标接近半径、待机半径和高度差上限。
   - **飞机反 AA (`aircraft_anti_aa`)**：飞机非驾驶席对有人占用的防空炮的索敌距离（`400–2000 m`）与优先评分加成。
-- **AI 步兵与枪械禁用**　在四个普通兵种中至少保留一个。主副武器共用一份名单，可填型号目录名（如 `RemingtonM10`）或具体变体资源名，多个名称用英文逗号分隔。规则随配置部署，下一次 AI 配装时生效。
+- **禁用清单（武器页首屏）**　先选兵种分类（突击兵 / 医疗兵 / 支援兵 / 侦察兵 / 副武器），再逐把勾选不允许 AI 使用的主/副武器，计数上限 256 项。折叠区「兵种禁用与自定义武器 ID」里另有自定义名单与四个兵种开关（至少保留一个兵种）。
+- **禁用 AI 道具**　同一套交互：先选类别（医疗兵 / 支援兵 / 侦察兵），再逐项勾选不允许普通 AI 步兵携带的道具。清单里的名字均取自模组自身的槽位分类与资源路径：
+
+  | 类别 | 可勾选道具（型号目录名） |
+  |---|---|
+  | 医疗兵 | 注射器 `Syringe`、医疗箱 `MedicBag`、绷带 `Bandages` |
+  | 支援兵 | 弹药包 `AmmoBag`、弹药袋 `AmmoPouch`、弹药箱 `AmmoCrate`、迫击炮 `Mortar` |
+  | 侦察兵 | 信号枪 `FlareGun`、绊索 `TripWire` |
+
+  名单写入 `[rules] banned_gadgets`，与 `banned_weapons` 相互独立，最多 64 项；未列出的道具可在「自定义道具 ID」里直接填型号目录名或变体资源名。玩家与载具专用兵种不受影响，规则随配置部署，下一次 AI 配装时生效。
 - **附加规则包**　另行安装的枪械与投掷物扩展从 `patches/extensions/*.json` 读取。
 
 ### 2.2 支援与载具补位
@@ -60,7 +69,10 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
   | `spot_bot_cooldown_ms` | `6000` | `1000..30000` | 单个人机标记冷却（毫秒） |
   | `spot_target_cooldown_ms` | `7500` | `1000..30000` | 同一目标重复标记冷却（毫秒） |
   > 提示：如果修改了除 `enable_auto_spot` 之外的距离/冷却参数，请使用 MSYS2 ucrt64 重新运行 `proxy\build.ps1` 编译新版 `proxy\dinput8.dll` 并部署到游戏目录，旧版 DLL 只读取 `enable_auto_spot`。
-- **原模组配置 (`config.txt` / `[Bots]` 开关)**：支持配置 `bots`（`0–255`）、`mode` 以及 5 项原生 `[Bots]` 开关（`Grenades` / `Support` / `Vehicles` / `Behemoths` / `Aircraft`）。各项默认「保留原值」，仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
+- **原模组配置（`config.txt` / `[Bots]`）**：初始人机数量写 `[Bots] Count`（`0–255`），另有 **20 项原生 `[Bots]` 子开关**（`Loadout` / `Spawn` / `Simulate` / `Navigate` / `Combat` / `Support` / `Grenades` / `Vehicles` / `VehicleDeploy` / `VehicleDrive` / `Aircraft` / `AircraftCombat` / `Cavalry` / `WaterTransport` / `Mortars` / `Behemoths` / `RandomClassRanks` / `GeometryProbe` / `VehicleProbe` / `BayonetCharge`），各项默认「保留原值」。仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
+- **对局模式（`MapList.txt`）**：模组**不读** `config.txt` 里的模式，离线服务端只从游戏目录的 `MapList.txt` 取模式（每行格式 `关卡路径;模式;重复次数`）。控制台选好模式后，部署时只替换每行第二段，关卡路径与重复次数原样保留；选「保留」时完全不碰该文件，回滚会一并还原。
+
+> 注：AI 模块的启动日志会打印 `offline_config_loaded … bots=N mode=…` 与 `offline_operations_tickets …`，可直接用来核对配置是否被真实读取。
 
 ### 2.5 预设管理、代码洞穴与文件预览
 - 内置 4 套校验通过的预设：`v3.4 推荐全开（默认）`、`步兵清爽（禁迫击炮 / 禁自动补弹）`、`保守温和（贴近原版节奏）`、`高烈度混战`。

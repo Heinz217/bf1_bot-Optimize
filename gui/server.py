@@ -5,14 +5,27 @@ import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import platform
 import re
+import subprocess
 import sys
 from time import perf_counter
 from urllib.parse import parse_qs, unquote
 import uuid
 import webbrowser
+
+# Fail with one readable line instead of an ImportError traceback deeper in the
+# package. The shipped release bundles its own runtime; this only affects people
+# who run the sources with their own interpreter.
+if sys.version_info < (3, 10):
+    sys.exit(
+        "BF1BOT 配置台需要 Python 3.10 或更高版本，当前解释器为 "
+        f"{platform.python_version()}（{sys.executable}）。\n"
+        "请安装新版 Python 后重试；或直接使用发布包，双击包内的「参数控制台.bat」"
+        "（自带 Python 运行时，无需安装）。"
+    )
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -29,7 +42,7 @@ CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "ac
 AUDIT_PATHS = frozenset({
     "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
-    "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
+    "/api/game/launch", "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
 AUDIT_METHODS = frozenset({"GET", "HEAD", "POST", "DELETE", "PUT", "PATCH", "OPTIONS", "CONNECT", "TRACE"})
 
@@ -97,6 +110,37 @@ def _stored_game_dir(state_path):
     except (ValueError, OSError):
         return None
     return data.get("game_dir") if isinstance(data, dict) and isinstance(data.get("game_dir"), str) else None
+
+
+def _detect_script():
+    """The packaged layout keeps the installer under scripts/, the checkout under release/."""
+    for candidate in (engine.REPO / "scripts" / "install.ps1", engine.REPO / "release" / "scripts" / "install.ps1"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def discover_game_dir(saved):
+    """Reuse the installer's own detection so the console opens already pointed at the game."""
+    if saved:
+        resolved = Path(saved) / "BF1OFFLINE.exe"
+        module = Path(saved) / "bf1bot.dll"
+        if resolved.is_file() and module.is_file():
+            return saved
+    script = _detect_script()
+    if script is None or os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-DetectOnly"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=45,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = (result.stdout or "").strip()
+    if not found or not Path(found).is_dir() or not (Path(found) / "BF1OFFLINE.exe").is_file():
+        return None
+    return found
 
 
 def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STATE_PATH, game_dir=None, log_dir=None):
@@ -413,6 +457,14 @@ class Handler(BaseHTTPRequestHandler):
         return dict(logged=written, event_id=event_id, request_id=self.request_id)
 
     def _post(self, path, body):
+        if path == "/api/game/launch":
+            if not self.server.game_dir:
+                raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
+            exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
+            if not exe.is_file():
+                raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
+            os.startfile(str(exe), arguments=engine.elite_launch_args(exe.parent), cwd=str(exe.parent))
+            return 200, {"launched": True}
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
@@ -480,7 +532,10 @@ def main(argv=None):
     if args.proxy_dll and (args.proxy_dll.name.lower() != engine.PROXY_FILE or not args.proxy_dll.is_file()):
         parser.error("--proxy-dll must point to an existing dinput8.dll")
     engine.PROXY_OVERRIDE = args.proxy_dll.resolve() if args.proxy_dll else None
-    with create_server(args.port, game_dir=args.game_dir) as server:
+    # Auto-detect the game directory so "一键部署 / 启动游戏" work without a manual scan.
+    detected = args.game_dir or discover_game_dir(_stored_game_dir(STATE_PATH))
+    with create_server(args.port, game_dir=detected) as server:
+        server.game_dir = detected
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
         if not args.no_browser:

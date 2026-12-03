@@ -2465,8 +2465,8 @@ static GameplayHook soldier_damage_hook = {
 static GameplayHook loadout_hooks[] = {
  {0x136014,5,4,"\xe8\xa7\x03\xfc\xff",R2_VENEER(p1_call),(Addr)elite_build,{0x136019},{0}},
  {0x12c6f5,5,4,"\xe8\xa6\x95\x00\x00",R2_VENEER(p1_call),(Addr)elite_spawn_tick,{0x12c6fa},{0}},
- {0xf64d4,5,7,"\xe8\x37\x62\xf8\xff",R2_VENEER(p1_call),(Addr)bot_infantry_class,{0xf64d9},{0}},
- {0xf6ac8,10,2,"\x41\x83\xfc\x02\x0f\x85\x95\x00\x00\x00",R2_VENEER(weapon_filter),(Addr)weapon_is_banned,{0xf6ad2,0xf6b67,0xf6d64},{0}},
+ {0xf64d4,5,15,"\xe8\x37\x62\xf8\xff",R2_VENEER(p1_call),(Addr)bot_infantry_class,{0xf64d9},{0}},
+ {0xf6ac8,10,10,"\x41\x83\xfc\x02\x0f\x85\x95\x00\x00\x00",R2_VENEER(weapon_filter),(Addr)bot_weapon_blocked,{0xf6ad2,0xf6b67,0xf6d64},{0}},
  {0xf7162,5,2,"\x41\xb6\x01\xeb\x03",R2_VENEER(weapon_verify),(Addr)verify_infantry_weapons,{0xf716a},{0}}
 };
 #define LOADOUT_NHOOK (sizeof(loadout_hooks)/sizeof(*loadout_hooks))

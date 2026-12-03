@@ -92,8 +92,28 @@ class CompilerTests(unittest.TestCase):
             self.assertIn("[elite_kits]\r\nenabled=0", saved)
             write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(parsed["elite_kits"], dict(enabled=True, max_per_team=256,
+            self.assertEqual(parsed["elite_kits"], dict(enabled=True, player_enabled=False, max_per_team=256,
                                                        respawn_cooldown_s=120, classes="Sentry"))
+
+    def test_elite_launch_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            self.assertEqual(engine.elite_launch_args(game), "")
+            for bots, player in ((True, False), (False, True), (True, True)):
+                cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
+                write_text(game / engine.TWEAK_FILE, engine.update_tweaks("", cfg))
+                name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
+                patch = game / "ModData" / name / "Patch"
+                patch.mkdir(parents=True, exist_ok=True)
+                (patch / "layout.toc").touch()
+                write_text(patch / "mods.json", "[]")
+                with self.assertRaises(engine.ConfigError):
+                    engine.elite_launch_args(game)
+                mods = [{"name": "BF1 Bot Elite Deployment"}]
+                if player:
+                    mods.append({"name": "BF1 Player Elite Menu"})
+                write_text(patch / "mods.json", json.dumps(mods))
+                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "ModData/{name}"')
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -138,7 +158,10 @@ class CompilerTests(unittest.TestCase):
             root = Path(temp)
             for name, text in result["files"].items():
                 write_text(root / name, text)
-            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE, root / engine.MOD_FILE)
+            map_path = root / engine.MAP_FILE
+            parsed = engine.parse_config_from_files(
+                root / engine.PATCH_FILE, root / engine.SPOT_FILE, root / engine.MOD_FILE,
+                map_path if map_path.is_file() else None)
         self.assertEqual(parsed, engine.normalize_config(config))
         return result
 
@@ -323,6 +346,119 @@ class CompilerTests(unittest.TestCase):
         disabled = engine.update_tweaks(existing, engine.default_config())
         self.assertIn(existing.replace("= 1", "= 0"), disabled)
 
+    def test_shipped_sources_stay_python_310_compatible(self):
+        # The release bundles 3.14, but running from sources on 3.10 must work too:
+        # the launcher prints a single readable line instead of an ImportError.
+        GUI = engine.GUI
+        forbidden = ("from datetime import UTC", "import tomllib", "from tomllib",
+                     "ExceptionGroup", "TaskGroup", "typing.Self")
+        for path in sorted(GUI.glob("*.py")) + [GUI.parent / "tools" / "verify_runtime_log.py"]:
+            text = path.read_text("utf-8")
+            for token in forbidden:
+                with self.subTest(path=path.name, token=token):
+                    self.assertNotIn(token, text)
+        server = (GUI / "server.py").read_text("utf-8")
+        self.assertIn("sys.version_info < (3, 10)", server)
+
+    def test_banned_weapon_list_has_no_small_cap(self):
+        many = [f"U_Weapon{i}" for i in range(200)]
+        result = self.round_trip({"rules": {"banned_weapons": ",".join(many)}})
+        self.assertIn("banned_weapons=" + ",".join(many), result["files"][engine.TWEAK_FILE])
+        self.assertEqual(engine.normalize_config({"rules": {"banned_weapons": " U_A , U_A,U_B "}})["rules"]["banned_weapons"],
+                         "U_A,U_B")
+        over = ",".join(f"U_W{i}" for i in range(engine.MAX_BANNED_WEAPONS + 1))
+        self.assertFalse(engine.preview_config({"rules": {"banned_weapons": over}})["valid"])
+
+    def test_banned_gadget_list_round_trip(self):
+        result = self.round_trip({"rules": {"banned_gadgets": "FlareGun, Mortar,Syringe"}})
+        self.assertIn("banned_gadgets=FlareGun,Mortar,Syringe", result["files"][engine.TWEAK_FILE])
+        # Defaults stay unwritten so an untouched tweaks file keeps its shape.
+        self.assertNotIn("banned_gadgets", self.round_trip({"rules": {}})["files"][engine.TWEAK_FILE])
+        # Gadgets are a separate list from the primary/sidearm one.
+        self.assertEqual(engine.normalize_config({"rules": {"banned_gadgets": "U_Mortar_HE"}})["rules"]["banned_weapons"], "")
+        for invalid in ("bad/id", "a,", ",".join(f"G{i}" for i in range(engine.MAX_BANNED_GADGETS + 1))):
+            with self.subTest(invalid=invalid[:24]):
+                self.assertFalse(engine.preview_config({"rules": {"banned_gadgets": invalid}})["valid"])
+
+    def test_operations_tickets_round_trip(self):
+        operations = {"InitialTickets": 250, "Battalion2Tickets": 300, "SectorMinimumTickets": 0}
+        result = self.round_trip({"operations": operations})
+        mod = result["files"][engine.MOD_FILE]
+        self.assertIn("[Operations]", mod)
+        self.assertIn("InitialTickets=250", mod)
+        self.assertIn("Battalion3Tickets=-1", mod)
+        self.assertTrue(engine.operations_active(engine.normalize_config({"operations": operations})["operations"]))
+        self.assertFalse(engine.operations_active(engine.default_config()["operations"]))
+        self.assertEqual(engine.parse_operations("[operations]\r\ninitialtickets = many\r\n"),
+                         engine.defaults(engine.OPERATIONS_PARAMETERS))
+        self.assertEqual(engine.parse_operations("[Operations]\r\nInitialTickets = 250 ; keep\r\n")["InitialTickets"], 250)
+        # Native reader: -1 or 1..65535 for battalion counts, -1 or 0..65535 for budgets.
+        for key in ("InitialTickets", "Battalion2Tickets", "Battalion3Tickets", "Battalion4Tickets"):
+            self.assertEqual(engine.normalize_config({"operations": {key: -1}})["operations"][key], -1)
+            self.assertEqual(engine.normalize_config({"operations": {key: 65535}})["operations"][key], 65535)
+            for bad in (0, 65536, -2):
+                with self.subTest(key=key, bad=bad):
+                    self.assertFalse(engine.preview_config({"operations": {key: bad}})["valid"])
+        for key in ("SectorMinimumTickets", "RetreatKillTickets"):
+            self.assertEqual(engine.normalize_config({"operations": {key: 0}})["operations"][key], 0)
+            self.assertFalse(engine.preview_config({"operations": {key: 65536}})["valid"])
+        self.assertEqual(engine.parse_operations("[Operations]\r\nInitialTickets=0\r\n")["InitialTickets"], -1)
+        self.assertEqual(engine.parse_operations("[Operations]\r\nInitialTickets=65535\r\n")["InitialTickets"], 65535)
+
+    def test_map_list_mode_is_written_only_when_requested(self):
+        original = ("Levels/MP/MP_Amiens/MP_Amiens;Conquest0;2\r\n"
+                    "Levels/MP/MP_Argonne/MP_Argonne;Conquest0;1\r\n").encode("utf-8")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / engine.MOD_FILE).write_bytes(b"[Bots]\r\nCount=0\r\n")
+            (root / engine.MAP_FILE).write_bytes(original)
+            self.assertEqual(engine.parse_map_list(original.decode())["mode"], "Conquest0")
+            result = engine.deploy_to_game_dir({"map_list": {"mode": "Breakthrough0"}}, root)
+            self.assertIn(engine.MAP_FILE, result["written"])
+            text = (root / engine.MAP_FILE).read_text("utf-8")
+            self.assertIn("MP_Amiens;Breakthrough0;2", text)
+            self.assertIn("MP_Argonne;Breakthrough0;1", text)
+            self.assertEqual(engine.load_game_config(root)["config"]["map_list"]["mode"], "Breakthrough0")
+            engine.rollback_backup(root, result["backup_id"])
+            self.assertEqual((root / engine.MAP_FILE).read_bytes(), original)
+            quiet = engine.deploy_to_game_dir(engine.default_config(), root)
+            self.assertNotIn(engine.MAP_FILE, quiet["written"])
+            self.assertEqual((root / engine.MAP_FILE).read_bytes(), original)
+            with self.subTest("round trip"):
+                self.round_trip({"map_list": {"mode": "Breakthrough0"}})
+
+    def test_bot_switch_list_matches_the_module_key_table(self):
+        # Every name below has a direct code reference in the decrypted AI module.
+        expected = ("Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
+                    "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
+                    "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
+                    "GeometryProbe", "VehicleProbe", "BayonetCharge")
+        self.assertEqual(engine.BOT_SWITCHES, expected)
+        self.assertEqual(engine.BOT_COUNT_KEY, "Count")
+        schema = engine.get_schema()["mod_config"]["bots_switches"]
+        self.assertEqual(tuple(schema), expected)
+
+    def test_operations_deploy_without_mod_config_flag(self):
+        source = ("# comment\r\n[Player]\r\nName=Tester\r\n[Bots]\r\nCount=0\r\n"
+                  "[Operations]\r\n# 行动模式兵力\r\nInitialTickets=-1\r\nBattalion2Tickets=-1\r\n")
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp) / "game"
+            game.mkdir()
+            (game / engine.MOD_FILE).write_bytes(source.encode("utf-8"))
+            result = engine.deploy_to_game_dir({"operations": {"InitialTickets": 420}}, game)
+            self.assertIn(engine.MOD_FILE, result["written"])
+            text = (game / engine.MOD_FILE).read_text("utf-8")
+            self.assertIn("InitialTickets=420", text)
+            self.assertIn("Battalion2Tickets=-1", text)
+            self.assertIn("Count=0", text)
+            self.assertIn("# 行动模式兵力", text)
+            self.assertEqual(engine.load_game_config(game)["config"]["operations"]["InitialTickets"], 420)
+            engine.rollback_backup(game, result["backup_id"])
+            self.assertEqual((game / engine.MOD_FILE).read_bytes(), source.encode("utf-8"))
+            quiet = engine.deploy_to_game_dir(engine.default_config(), game)
+            self.assertNotIn(engine.MOD_FILE, quiet["written"])
+            self.assertEqual((game / engine.MOD_FILE).read_bytes(), source.encode("utf-8"))
+
     def test_names_deploy_to_an_existing_proxy_install(self):
         with tempfile.TemporaryDirectory() as temp:
             game = Path(temp) / "game"
@@ -367,7 +503,7 @@ class CompilerTests(unittest.TestCase):
             config["mortar_enabled"] = False
             config["modules"]["mortar_nerf"]["team_limit"] = 4
             engine.save_repo(config)
-            elite_default = "[elite_kits]\nenabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
+            elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
             expected = src.replace("= 1 ;", "= 0 ;").replace("=128", "=127") + elite_default.replace("\n", "\r\n")
             self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)
@@ -437,14 +573,18 @@ spot_target_cooldown_ms = 999999999999999999
                             "spot_bot_cooldown_ms": 30000, "spot_target_cooldown_ms": 1000}
         self.assertEqual(engine.parse_spot_ini(engine.format_spot_ini(custom)), custom)
 
-    def test_mod_config_preserves_comments_encoding_and_unrecognized_sections(self):
-        old = "\ufeff; intro\r\n BoTs = 90  # count\r\nmode = 'Conquest0' ; mode\r\nopaque?\r\n[Bots]\r\nSupport=off\r\nCustom=1\r\n[Other]\r\nbots=17"
+    def test_mod_config_writes_the_keys_the_module_reads(self):
+        # The AI module reads [Bots] Count; a root "bots=" line is only a migration hint.
+        self.assertEqual(engine.parse_mod_config("bots=63\r\n[Bots]\r\nSupport=1\r\n")["bots"], 63)
+        self.assertEqual(engine.parse_mod_config("[Bots]\r\nCount=7\r\n")["bots"], 7)
+        self.assertIsNone(engine.parse_mod_config("[Bots]\r\nSupport=1\r\n")["bots"])
+        old = "\ufeff; intro\r\n BoTs = 90  # legacy, ignored by the module\r\nopaque?\r\n[Bots]\r\nCount=12\r\nSupport=off\r\nCustom=1\r\n[Other]\r\nbots=17"
         value = engine.parse_mod_config(old)
-        self.assertEqual(value["bots"], 90)
+        self.assertEqual(value["bots"], 12)
         self.assertIs(value["bots_switches"]["Support"], False)
-        value.update(bots=255, mode="Frontlines0")
+        value.update(bots=255)
         value["bots_switches"].update(Support=True, Aircraft=False)
-        expected = old.replace("90", "255").replace("'Conquest0'", "'Frontlines0'").replace(
+        expected = old.replace("Count=12", "Count=255").replace(
             "Support=off", "Support=1").replace("[Other]", "Aircraft=0\r\n[Other]")
         actual = engine.update_mod_config(old, value)
         self.assertEqual(actual, expected)
@@ -471,13 +611,13 @@ class GameDirectoryTests(unittest.TestCase):
             proxy.mkdir()
             (proxy / engine.PROXY_FILE).write_bytes(b"new proxy")
             fixture_logs(root)
-            config = {"mod_config": {"bots": 99, "mode": "Rush0"}}
+            config = {"mod_config": {"bots": 99}}
             with patch.object(engine, "PROXY", proxy):
                 result = engine.deploy_to_game_dir(config, root, {"copy_proxy_dll": True, "write_mod_config": True})
             self.assertEqual(set(result["written"]), set(prior))
             self.assertEqual((root / engine.PROXY_FILE).read_bytes(), b"new proxy")
             updated = (root / engine.MOD_FILE).read_bytes()
-            self.assertIn(b"bots=99\r\n", updated)
+            self.assertIn(b"Count=99\r\n", updated)
             self.assertIn(b"untouched=\xfe\r\n", updated)
             state = engine.inspect_game_dir(root)
             self.assertEqual(state["patch_log"]["watchdog"]["applied"], 96)
@@ -523,7 +663,7 @@ class GameDirectoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             result = engine.deploy_to_game_dir({"mod_config": {"bots": 16}}, root, {"write_mod_config": True})
-            self.assertEqual((root / engine.MOD_FILE).read_bytes(), b"bots=16\n")
+            self.assertEqual((root / engine.MOD_FILE).read_bytes(), b"[Bots]\nCount=16\n")
             rolled = engine.rollback_backup(root, result["backup_id"])
             self.assertEqual(set(rolled["removed"]), {engine.PATCH_FILE, engine.SPOT_FILE, engine.MOD_FILE, engine.TWEAK_FILE})
             self.assertFalse((root / engine.MOD_FILE).exists())

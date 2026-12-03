@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>BF1BOT AI 战术配置台 · v3.4</title>
+  <title>BF1BOT AI 配置台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5' stroke='%23ebb656' stroke-width='2' fill='%2311161c'/%3E%3Ccircle cx='14' cy='14' r='4.5' stroke='%23ebb656' stroke-width='1.8' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -36,13 +36,14 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="status-cluster">
+        <span id="targetHint" class="target-hint">正在识别游戏目录…</span><div class="status-cluster">
           <span class="pill pill-neutral" id="pillValidation">校验中…</span>
           <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- / 113 条</span>
           <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
         </div>
-        <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到仓库</button>
-        <button id="btnQuickDeploy" class="btn btn-primary" type="button">部署到游戏</button>
+        <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到补丁包</button>
+        <button disabled id="btnQuickDeploy" class="btn btn-primary" type="button">一键部署</button>
+        <button id="btnLaunchGame" class="btn btn-secondary" type="button">启动游戏</button>
       </div>
     </header>
 
@@ -63,7 +64,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>武器与装备权限</strong>
+              <strong>武器与装备</strong>
               <small>手雷 · 迫击炮 · 定点 · 反AA</small>
             </span>
             <span class="nav-badge" id="navBadgeWeapons">4/4</span>
@@ -77,7 +78,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>支援与载具补位</strong>
+              <strong>支援与载具</strong>
               <small>医疗弹药 · 席位 · 自动上车</small>
             </span>
             <span class="nav-badge" id="navBadgeSupport">3/3</span>
@@ -91,7 +92,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>前线部署与翻越脱困</strong>
+              <strong>移动与战术</strong>
               <small>动态部署 · 推进 · 绕障 · 翻越</small>
             </span>
             <span class="nav-badge" id="navBadgeTactics">4/4</span>
@@ -105,7 +106,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>对局设置与自动标记</strong>
+              <strong>对局设置</strong>
               <small>精英兵 · 处理器 · 对局规则</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
@@ -121,7 +122,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>预设、内存与文件预览</strong>
+              <strong>预设与预览</strong>
               <small>代码洞穴 · 差异 · 导出文本</small>
             </span>
             <span class="nav-badge" id="navBadgeDiff">0 改</span>
@@ -135,7 +136,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>游戏部署与日志验收</strong>
+              <strong>部署与备份</strong>
               <small>自动备份 · 回滚 · 遥测分析</small>
             </span>
           </button>
@@ -148,7 +149,7 @@
               </svg>
             </span>
             <span class="nav-label">
-              <strong>运行诊断日志</strong>
+              <strong>诊断日志</strong>
               <small>bf1bot_logs · 追踪号 · 脱敏</small>
             </span>
             <span class="nav-badge" id="navBadgeLogs">0 错</span>
@@ -176,24 +177,23 @@
       <main class="content" id="mainContent">
         <!-- TAB 1: Weapons & Equipment -->
         <section class="tab-panel active" id="tab-weapons">
-          <div class="panel-header">
-            <div>
-              <h1>武器与装备权限控制</h1>
-              <p>可视化管理人机可使用与受限的武器/装备体系（手雷、迫击炮、定点重机枪/AA/野战炮、飞机反 AA），并支持原子级安全开关。</p>
-            </div>
-            <div class="panel-header-tools">
-              <button id="btnToggleBanMortar" class="btn btn-outline-warn btn-sm" type="button">AI 迫击炮部署开关</button>
-              <button id="btnToggleHeavyMg" class="btn btn-ghost btn-sm" type="button">切换定点重机枪</button>
-            </div>
+          <div class="panel-header"><div><h1>武器禁用</h1><p>选择兵种，再勾选不允许 AI 使用的武器。副武器按型号统一禁用。</p></div></div>
+          <div class="card mb-16">
+            <div class="card-head"><h3>禁用清单</h3><span id="weaponCount" class="pill pill-mono"></span></div>
+            <div id="weaponGroups" class="weapon-groups" aria-label="武器分类"></div>
+            <div id="weaponChoices" class="weapon-choices"></div>
           </div>
 
-          <!-- Weapon Matrix Overview -->
-          <div class="weapon-matrix" id="weaponMatrix"></div>
-          <div class="card">
-            <div class="card-head"><h3>AI 步兵与枪械禁用</h3></div>
-            <div class="param-list" id="infantryLoadout"></div>
+          <div class="card mb-16">
+            <div class="card-head"><h3>禁用 AI 道具</h3><span id="gadgetCount" class="pill pill-mono"></span></div>
+            <p class="muted">逐项勾选不允许普通 AI 步兵携带的道具。未列出的道具可用下方「自定义道具 ID」自行填写型号目录名或资源名。玩家与载具专用兵种不受影响。</p>
+            <div id="gadgetGroups" class="weapon-groups" aria-label="道具分类"></div>
+            <div id="gadgetChoices" class="weapon-choices"></div>
           </div>
-
+          <details class="fold"><summary>兵种禁用与自定义武器 ID</summary><div id="infantryLoadout" class="param-list"></div></details>
+          <details class="fold"><summary>装备与定点武器设置</summary>
+            <div class="panel-header-tools"><button id="btnToggleBanMortar" class="btn btn-secondary"></button><button id="btnToggleHeavyMg" class="btn btn-secondary"></button></div>
+            <div class="weapon-matrix" id="weaponMatrix"></div>
           <!-- Weapon Module Cards -->
           <div class="card-grid" id="weaponsModuleGrid"></div>
 
@@ -207,14 +207,15 @@
             </div>
             <div class="ext-grid" id="weaponExtensionsGrid"></div>
           </div>
+          </details>
         </section>
 
         <!-- TAB 2: Support & Vehicles -->
         <section class="tab-panel" id="tab-support_vehicles">
           <div class="panel-header">
             <div>
-              <h1>医疗弹药支援与载具补位</h1>
-              <p>控制医疗兵/支援兵的主动丢包阈值与冷却，以及普通载具补位席位数、本地玩家司机自动补员和存活人机就近上车规则。</p>
+              <h1>支援与载具</h1>
+              <p>用开关控制补给和上车行为，展开模块可调整具体数值。</p>
             </div>
           </div>
           <div class="card-grid" id="supportVehiclesGrid"></div>
@@ -224,8 +225,8 @@
         <section class="tab-panel" id="tab-tactics">
           <div class="panel-header">
             <div>
-              <h1>行动模式前线推进、卡死脱困与低障碍翻越</h1>
-              <p>调节行动模式据点分散部署权重、进攻小队过时目标清理、卡死检测与侧向绕行灵敏度，以及 v3.4 低障碍翻越探测线与高度窗口。</p>
+              <h1>移动与战术</h1>
+              <p>分别设置 AI 如何选择出生点、跟进目标和通过障碍。</p>
             </div>
           </div>
           <div class="card-grid" id="tacticsGrid"></div>
@@ -235,22 +236,28 @@
         <section class="tab-panel" id="tab-spot_mod">
           <div class="panel-header">
             <div>
-              <h1>离线对局设置与自动标记</h1>
-              <p>设置精英兵名额、处理器调度、自动标记和对局规则，或更新原模组的 <code>config.txt</code>。</p>
+              <h1>对局设置</h1>
+              <p>选择要调整的项目。部署后重启离线游戏，使配置生效。</p>
             </div>
           </div>
 
-          <div class="two-col-layout">
-            <div class="card" id="spotConfigCard"></div>
-            <div class="stack-col">
-              <div class="card" id="proxyStatusCard"></div>
-              <div class="card" id="rulesCard"></div>
-              <div class="card" id="eliteCard"></div>
-              <div class="card">
-                <div class="card-head"><h3>性能设置</h3></div>
-                <div class="param-list" id="performanceSettings"></div>
-              </div>
-              <form class="card" id="conquestForm">
+<details class="fold" name="matchSection" open><summary>常用规则</summary>
+<div class="card" id="rulesCard"></div>
+</details>
+<details class="fold" name="matchSection"><summary>行动模式兵力</summary>
+<div class="card" id="operationsCard"></div>
+</details>
+<details class="fold" name="matchSection"><summary>人机数量与模式</summary>
+<div class="card" id="modConfigCard"></div>
+</details>
+<details class="fold" name="matchSection"><summary>自动标记</summary>
+<div class="card" id="spotConfigCard"></div>
+</details>
+<details class="fold" name="matchSection"><summary>精英兵</summary>
+<div class="card" id="eliteCard"></div>
+</details>
+<details class="fold" name="matchSection"><summary>征服目标分数</summary>
+<form class="card" id="conquestForm">
                 <div class="card-head"><h3>征服胜利条件</h3></div>
                 <label for="conquestTarget">基础目标分数</label>
                 <div class="dir-bar">
@@ -260,17 +267,21 @@
                 <p class="muted">保存后，在 Frosty Editor 的 Tools → Export BF1 conquest score... 导出 .fbmod，再用 Frosty Mod Manager 启用。地图的原有分数倍率仍生效。</p>
                 <output id="conquestStatus" role="status"></output>
               </form>
-              <div class="card" id="modConfigCard"></div>
-            </div>
-          </div>
+</details>
+<details class="fold" name="matchSection"><summary>性能设置</summary>
+<div class="card"><div class="param-list" id="performanceSettings"></div></div>
+</details>
+<details class="fold" name="matchSection"><summary>代理文件状态</summary>
+<div class="card" id="proxyStatusCard"></div>
+</details>
         </section>
 
         <!-- TAB 5: Presets, Cave Map & Preview -->
         <section class="tab-panel" id="tab-preview">
           <div class="panel-header">
             <div>
-              <h1>预设管理、代码洞穴与实时生成预览</h1>
-              <p>实时校验全部字节补丁的等长性、RVA 零重叠与原子完整性，查看 <code>.text</code> 尾区分配并预览最终生成的文件内容。</p>
+              <h1>预设与预览</h1>
+              <p>套用一组设置，或将当前配置存为个人预设。</p>
             </div>
           </div>
 
@@ -279,7 +290,7 @@
             <div class="card-head">
               <div>
                 <h3>战术预设方案</h3>
-                <p class="muted">内置 4 套校验通过的方案，也可将当前微调保存为个人预设（存放在 <code>gui/presets/user/</code>，不入库）。</p>
+                <p class="muted">加载后可继续调整；点击「一键部署」才会写入游戏。</p>
               </div>
               <button id="btnOpenSavePreset" class="btn btn-secondary btn-sm" type="button">+ 保存当前为预设</button>
             </div>
@@ -292,7 +303,8 @@
             <div class="preset-grid" id="presetGrid"></div>
           </div>
 
-          <!-- Code Cave Memory Map -->
+<details class="fold" ><summary>补丁占用与配置差异</summary>
+<!-- Code Cave Memory Map -->
           <div class="card mb-16">
             <div class="card-head">
               <div>
@@ -305,8 +317,9 @@
             <div class="cave-legend" id="caveLegend"></div>
             <div class="diff-detail" id="diffDetail"></div>
           </div>
-
-          <!-- File Output Preview -->
+</details>
+<details class="fold" ><summary>生成文件预览</summary>
+<!-- File Output Preview -->
           <div class="card">
             <div class="card-head">
               <div class="code-tabs" id="previewFileTabs">
@@ -320,14 +333,15 @@
             </div>
             <pre class="code-preview" id="codePreview">加载中…</pre>
           </div>
+</details>
         </section>
 
         <!-- TAB 6: Deploy, Backup & Log Verification -->
         <section class="tab-panel" id="tab-deploy">
           <div class="panel-header">
             <div>
-              <h1>游戏目录部署、安全回滚与对局验收</h1>
-              <p>每次部署都会自动备份原有文件到 <code>.bf1bot_gui_backups/</code>，且绝不触碰 <code>BF1OFFLINE.exe</code>、<code>bf1bot.dll</code> 与导航包。</p>
+              <h1>部署与备份</h1>
+              <p>部署前会自动备份。需要撤销时，可在下方恢复。</p>
             </div>
           </div>
 
@@ -335,8 +349,8 @@
           <div class="card mb-16">
             <div class="card-head">
               <div>
-                <h3>目标游戏根目录</h3>
-                <p class="muted">填入《战地 1》离线模组所在目录（含 <code>BF1OFFLINE.exe</code> 与 <code>bf1bot.dll</code>）。</p>
+                <h3>游戏目录</h3>
+                <p class="muted">已自动检索；也可手动填写游戏目录（含 <code>BF1OFFLINE.exe</code> 与 <code>bf1bot.dll</code>）。</p>
               </div>
             </div>
             <div class="dir-bar">
@@ -345,7 +359,8 @@
               <button id="btnLoadFromGame" class="btn btn-ghost" type="button">从游戏读取配置</button>
             </div>
 
-            <div class="deploy-options">
+<details class="fold" ><summary>部署选项</summary>
+<div class="deploy-options">
               <label class="check-label">
                 <input type="checkbox" id="chkWriteModConfig">
                 <span>同步更新 <code>config.txt</code>（仅修改非空项，保留原有注释与未知键）</span>
@@ -356,15 +371,25 @@
                 <small id="copyProxyHint" class="muted"></small>
               </label>
             </div>
-
+</details>
             <div class="deploy-actions">
-              <button id="btnDeployGame" class="btn btn-primary" type="button">安全部署当前配置到游戏目录</button>
-              <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到本仓库 patches/</button>
+              <button id="btnDeployGame" class="btn btn-primary" type="button">一键部署</button>
+              <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
           </div>
 
-          <div class="two-col-layout mb-16">
-            <!-- Game Dir Status -->
+
+            <div class="card">
+              <div class="card-head">
+                <h3>恢复备份</h3>
+                <span class="pill pill-mono" id="backupCountPill">0 份</span>
+              </div>
+              <div id="backupsList" class="backup-list">
+                <div class="empty-state">扫描游戏目录后显示 GUI 创建的历史备份。</div>
+              </div>
+            </div>
+          <details class="fold" ><summary>目录文件与代理日志</summary>
+<!-- Game Dir Status -->
             <div class="card">
               <div class="card-head">
                 <h3>目录文件与最新代理日志</h3>
@@ -375,24 +400,13 @@
               </div>
               <div id="patchLogSummary" class="patch-log-box hidden"></div>
             </div>
-
-            <!-- Backups & Rollback -->
-            <div class="card">
-              <div class="card-head">
-                <h3>历史备份与一键回滚</h3>
-                <span class="pill pill-mono" id="backupCountPill">0 份</span>
-              </div>
-              <div id="backupsList" class="backup-list">
-                <div class="empty-state">扫描游戏目录后显示 GUI 创建的历史备份。</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Runtime Log Verification -->
+</details>
+<details class="fold" ><summary>分析对局日志</summary>
+<!-- Runtime Log Verification -->
           <div class="card">
             <div class="card-head">
               <div>
-                <h3>对局遥测验收（verify_runtime_log）</h3>
+                <h3>选择对局日志</h3>
                 <p class="muted">解析 <code>reports/runtime_&lt;pid&gt;.log</code> 与同 PID 的 <code>bf1bot_patch.log</code>（含 v3.3 <code>spot_stats</code>）。</p>
               </div>
             </div>
@@ -405,20 +419,21 @@
             </div>
             <div id="logVerifyResult" class="log-verify-result hidden">
               <div class="kpi-grid" id="logKpiGrid"></div>
-              <details class="report-details" open>
+              <details class="report-details">
                 <summary>查看完整文本验收报告</summary>
                 <pre class="code-preview" id="logRawReport"></pre>
               </details>
             </div>
           </div>
+</details>
         </section>
 
         <!-- TAB 7: App Diagnostics Logs (bf1bot_logs) -->
         <section class="tab-panel" id="tab-applogs">
           <div class="panel-header">
             <div>
-              <h1>运行诊断与全链路追溯日志（<code>bf1bot_logs/</code>）</h1>
-              <p>记录每次校验、编译、保存、部署、回滚与前后端异常，通过 <code>session_id</code> / <code>request_id</code> 定位问题根因；已自动脱敏，不收集用户名、邮箱、凭据与绝对隐私路径。</p>
+              <h1>诊断日志</h1>
+              <p>按时间查看最近事件，遇到问题可筛选错误或下载报告。</p>
             </div>
             <div class="panel-header-tools">
               <button id="btnRefreshAppLogs" class="btn btn-secondary btn-sm" type="button">刷新日志</button>
@@ -430,17 +445,20 @@
           <div class="card mb-16">
             <div class="card-head">
               <div>
-                <h3>日志存储与会话概览</h3>
+                <h3>本次会话</h3>
                 <p class="muted" id="appLogSessionMeta">加载中…</p>
               </div>
               <div class="diff-pills" id="appLogCountPills"></div>
             </div>
-            <div class="file-status-grid" id="appLogFilesGrid"></div>
+            <details class="fold" ><summary>查看日志文件</summary>
+<div class="file-status-grid" id="appLogFilesGrid"></div>
+</details>
+
           </div>
 
           <div class="card">
             <div class="card-head">
-              <h3>事件追踪流水（按时间倒序）</h3>
+              <h3>最近事件</h3>
               <span class="pill pill-info">自动隐私脱敏</span>
             </div>
             <div class="log-filter-bar">
@@ -453,13 +471,13 @@
               </select>
               <select id="logFilterCategory" title="按根因分类筛选">
                 <option value="">全部根因分类</option>
-                <option value="validation_error">validation_error · 参数校验</option>
-                <option value="config_parse_error">config_parse_error · 配置解析</option>
-                <option value="io_error">io_error · 文件读写</option>
-                <option value="security_guard">security_guard · 安全拦截</option>
-                <option value="subprocess_error">subprocess_error · 子进程失败</option>
-                <option value="client_error">client_error · 前端异常</option>
-                <option value="internal_error">internal_error · 内部错误</option>
+                <option value="validation_error">参数校验</option>
+                <option value="config_parse_error">配置解析</option>
+                <option value="io_error">文件读写</option>
+                <option value="security_guard">安全拦截</option>
+                <option value="subprocess_error">子进程失败</option>
+                <option value="client_error">前端异常</option>
+                <option value="internal_error">内部错误</option>
               </select>
               <input id="logFilterReqId" type="text" placeholder="按 request_id 精确过滤（如 req_...）">
               <input id="logFilterQuery" type="text" placeholder="关键词检索（事件 / 消息 / 阶段 / 根因）">

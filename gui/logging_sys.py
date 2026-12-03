@@ -3,7 +3,7 @@
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 import getpass
 import ipaddress
 import json
@@ -78,7 +78,8 @@ _URL_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
 def utc_timestamp():
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    # timezone.utc keeps the same output on 3.10; datetime.UTC only exists from 3.11.
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def elapsed_ms(start):

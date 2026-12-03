@@ -648,11 +648,27 @@ static void test_infantry_loadout(void) {
   }
   planned_class=2; table[4]=0; table[2]=0;
   assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==UINT32_MAX);
-  assert(!parse_weapon_ids(L"valid,") && !weapon_count);
-  assert(!parse_weapon_ids(L"bad/path") && !weapon_count);
-  assert(parse_weapon_ids(L"RemingtonM10, U_M1911") && weapon_count==2);
+  assert(!parse_id_list(L"valid,",banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && !weapon_count);
+  assert(!parse_id_list(L"bad/path",banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && !weapon_count);
+  assert(parse_id_list(L"RemingtonM10, U_M1911",banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && weapon_count==2);
   assert(weapon_is_banned("Gameplay/Weapons/SideArms/ColtM1911/U_M1911"));
   assert(!weapon_is_banned("Gameplay/Weapons/Shotguns/RemingtonM100/U_Other"));
+  /* The published list is no longer capped at 16 entries; overflow still invalidates. */
+  {
+    static WCHAR many[LOADOUT_MAX_WEAPONS*8];
+    many[0]=0;
+    for (unsigned i=0;i<LOADOUT_MAX_WEAPONS;i++) {
+      WCHAR item[24];
+      if (i) wcscat(many,L",");
+      swprintf(item,24,L"U_W%u",i);
+      wcscat(many,item);
+    }
+    assert(parse_id_list(many,banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && weapon_count==LOADOUT_MAX_WEAPONS);
+    assert(weapon_is_banned("Gameplay/Weapons/SMG/MP18/U_W255"));
+    wcscat(many,L",U_Extra");
+    assert(!parse_id_list(many,banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && !weapon_count);
+    assert(parse_id_list(L"RemingtonM10, U_M1911",banned_weapons,LOADOUT_MAX_WEAPONS,&weapon_count) && weapon_count==2);
+  }
 
   /* Enter the native candidate branch with its spawn-frame class slot set. */
   unsigned entry=0x206000;
@@ -667,6 +683,35 @@ static void test_infantry_loadout(void) {
     frame_gpr[R12]=slot; frame_gpr[R10]=kit;
     assert(run(entry)==(slot>=2 || kit>=4));
   }
+  /* The gadget list only vetoes the items it names, and only above slot 1. */
+  assert(parse_id_list(L"FlareGun, Mortar",banned_gadgets,LOADOUT_MAX_GADGETS,&gadget_count) && gadget_count==2);
+  plan_is_bot=true;
+  for (unsigned slot=0;slot<=5;slot++) {
+    reset_frame();
+    strcpy((char *)(bp+0x540),"Gameplay/Weapons/SMG/MP18/U_MP18");
+    frame_gpr[R12]=slot; frame_gpr[R10]=1;
+    assert(run(entry)==1);   /* an unlisted path is never vetoed */
+  }
+  for (unsigned slot=0;slot<=5;slot++) {
+    reset_frame();
+    strcpy((char *)(bp+0x540),"Gameplay/Gadgets/Support/Mortar/U_Mortar_HE");
+    frame_gpr[R12]=slot; frame_gpr[R10]=1;
+    assert(run(entry)==(slot<2));   /* the listed gadget is only dropped past slot 1 */
+  }
+  plan_is_bot=false;
+  reset_frame();
+  strcpy((char *)(bp+0x540),"Gameplay/Gadgets/Support/Mortar/U_Mortar_HE");
+  frame_gpr[R12]=2; frame_gpr[R10]=1;
+  assert(run(entry)==1);     /* the local player always keeps a stock build */
+  plan_is_bot=true;
+  assert(!bot_weapon_blocked("Gameplay/Weapons/SMG/MP18/U_MP18",0,1));
+  assert(!bot_weapon_blocked("Gameplay/Weapons/SMG/MP18/U_MP18",0,7));
+  assert(bot_weapon_blocked("Gameplay/Gadgets/Support/Mortar/U_Mortar_HE",2,1));
+  assert(bot_weapon_blocked("Xpack/Gameplay/Gadgets/Scout/FlareGun/U_FlareGun",5,1));
+  assert(!bot_weapon_blocked("Gameplay/Gadgets/Support/Ammo/U_AmmoBag",2,1));
+  assert(!bot_weapon_blocked("Gameplay/Gadgets/Support/Mortar/U_Mortar_HE",1,1));
+  assert(gadget_is_banned("Gameplay/Gadgets/Support/Mortar/U_Mortar_HE"));
+  assert(!weapon_is_banned("Gameplay/Gadgets/Support/Mortar/U_Mortar_HE"));
   /* A stock default may survive when both candidate passes find no weapon. */
   BYTE rows[2*0x60]={0}, primary[0x18]={0}, secondary[0x18]={0};
   FIELD(Addr,rows,8)=(Addr)primary;

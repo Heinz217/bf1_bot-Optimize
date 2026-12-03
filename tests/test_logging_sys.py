@@ -21,6 +21,13 @@ class DiagnosticLogTests(unittest.TestCase):
     def read_lines(self, name):
         return (self.directory / name).read_text(encoding="utf-8").splitlines()
 
+    def test_utc_timestamp_stays_rfc3339_on_python_310(self):
+        # datetime.UTC only exists from 3.11, so the shipped sources must not use it.
+        import re
+        value = logs.utc_timestamp()
+        self.assertRegex(value, r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$")
+        self.assertIsNone(getattr(logs, "UTC", None))
+
     def test_default_and_overridden_directories_utf8_and_schema(self):
         with patch.dict(os.environ, {"BF1BOT_LOG_DIR": ""}):
             logger = logs.DiagnosticLog(repo=self.root)
