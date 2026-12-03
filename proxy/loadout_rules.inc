@@ -61,16 +61,19 @@ static unsigned loadout_rules_config(void) {
   return (banned_classes?1u:0u) | (weapon_count?2u:0u) | (gadget_count?8u:0u);
 }
 
-/* The local player's kit must never be rewritten; only AI soldiers lose their
-   gadgets. Cache the identity per person so a spawn burst probes it once. */
+/* The loadout builder only ever equips AI soldiers, but a human identity must
+   never be rewritten. This runs once per loadout build inside the spawn burst,
+   so it uses guarded memory reads only (ReadProcessMemory): local_identity()
+   reaches into a native predicate, which is far too heavy for this path. */
 static Addr loadout_person_seen;
-static bool loadout_person_is_local;
-static bool loadout_person_local(Addr person) {
+static bool loadout_person_is_bot;
+static bool loadout_person_bot(Addr person) {
   if (person!=loadout_person_seen) {
     loadout_person_seen=person;
-    loadout_person_is_local=person && p1_mod && spot_game && local_identity(person);
+    Addr id=person?spot_ptr(person+0x38):0;
+    loadout_person_is_bot=id && (id>>8)==(UINT64_C(0x4246314400000000)>>8);
   }
-  return loadout_person_is_local;
+  return loadout_person_is_bot;
 }
 
 /* Match either the variant asset name (U_Mortar_HE) or its model folder (Mortar). */
@@ -107,7 +110,7 @@ static unsigned bot_infantry_class(Addr player,unsigned bot,Addr kits,unsigned p
   typedef unsigned (*PlanClass)(Addr,unsigned,Addr,unsigned);
   /* The class hook always runs once per loadout build, before the weapon slots,
      so this is the safe place to decide whether the soldier is an AI one. */
-  plan_is_bot=!loadout_person_local(player);
+  plan_is_bot=loadout_person_bot(player);
   unsigned planned=((PlanClass)(repair_mod+0x7c710))(player,bot,kits,preferred);
   if (planned>=4 || bot>=256) return planned;
   unsigned skip=banned_classes;
