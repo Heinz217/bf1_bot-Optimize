@@ -1,5 +1,6 @@
-version=12.4.7
-series=12.4
+version=3.6.7
+series=3.6
+package=12.4
 baseline=v3.5
 patches=113
 extensions=6
