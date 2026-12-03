@@ -144,6 +144,7 @@ const MOD_SWITCH_LABELS = {
   GeometryProbe: "几何探测（GeometryProbe）",
   VehicleProbe: "载具探测（VehicleProbe）",
   BayonetCharge: "刺刀冲锋（BayonetCharge）",
+  DefenderCounterattack: "防守方主动反击（关掉后防守交回原生 AI）",
 };
 
 const MODE_LABELS = {

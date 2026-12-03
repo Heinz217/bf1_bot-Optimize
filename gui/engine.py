@@ -61,7 +61,7 @@ BOT_SWITCHES = (
     "Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
     "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
     "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
-    "GeometryProbe", "VehicleProbe", "BayonetCharge",
+    "GeometryProbe", "VehicleProbe", "BayonetCharge", "DefenderCounterattack",
 )
 # MapList.txt is the only place the offline server accepts a game mode from.
 MAP_LINE = re.compile(r"([^;\r\n]*);([^;\r\n]*);(.*)")

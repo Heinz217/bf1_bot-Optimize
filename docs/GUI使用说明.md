@@ -69,7 +69,7 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
   | `spot_bot_cooldown_ms` | `6000` | `1000..30000` | 单个人机标记冷却（毫秒） |
   | `spot_target_cooldown_ms` | `7500` | `1000..30000` | 同一目标重复标记冷却（毫秒） |
   > 提示：如果修改了除 `enable_auto_spot` 之外的距离/冷却参数，请使用 MSYS2 ucrt64 重新运行 `proxy\build.ps1` 编译新版 `proxy\dinput8.dll` 并部署到游戏目录，旧版 DLL 只读取 `enable_auto_spot`。
-- **原模组配置（`config.txt` / `[Bots]`）**：初始人机数量写 `[Bots] Count`（`0–255`），另有 **20 项原生 `[Bots]` 子开关**（`Loadout` / `Spawn` / `Simulate` / `Navigate` / `Combat` / `Support` / `Grenades` / `Vehicles` / `VehicleDeploy` / `VehicleDrive` / `Aircraft` / `AircraftCombat` / `Cavalry` / `WaterTransport` / `Mortars` / `Behemoths` / `RandomClassRanks` / `GeometryProbe` / `VehicleProbe` / `BayonetCharge`），各项默认「保留原值」。仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
+- **原模组配置（`config.txt` / `[Bots]`）**：初始人机数量写 `[Bots] Count`（`0–255`），另有 **21 项原生 `[Bots]` 子开关**（含 `DefenderCounterattack`）（`Loadout` / `Spawn` / `Simulate` / `Navigate` / `Combat` / `Support` / `Grenades` / `Vehicles` / `VehicleDeploy` / `VehicleDrive` / `Aircraft` / `AircraftCombat` / `Cavalry` / `WaterTransport` / `Mortars` / `Behemoths` / `RandomClassRanks` / `GeometryProbe` / `VehicleProbe` / `BayonetCharge`），各项默认「保留原值」。仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
 - **对局模式（`MapList.txt`）**：模组**不读** `config.txt` 里的模式，离线服务端只从游戏目录的 `MapList.txt` 取模式（每行格式 `关卡路径;模式;重复次数`）。控制台选好模式后，部署时只替换每行第二段，关卡路径与重复次数原样保留；选「保留」时完全不碰该文件，回滚会一并还原。
 
 > 注：AI 模块的启动日志会打印 `offline_config_loaded … bots=N mode=…` 与 `offline_operations_tickets …`，可直接用来核对配置是否被真实读取。

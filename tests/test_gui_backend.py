@@ -449,7 +449,7 @@ class CompilerTests(unittest.TestCase):
         expected = ("Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
                     "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
                     "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
-                    "GeometryProbe", "VehicleProbe", "BayonetCharge")
+                    "GeometryProbe", "VehicleProbe", "BayonetCharge", "DefenderCounterattack")
         self.assertEqual(engine.BOT_SWITCHES, expected)
         self.assertEqual(engine.BOT_COUNT_KEY, "Count")
         schema = engine.get_schema()["mod_config"]["bots_switches"]
