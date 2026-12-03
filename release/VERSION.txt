@@ -1,4 +1,4 @@
-version=3.6.7
+version=3.6.8
 series=3.6
 package=12.4
 baseline=v3.5
