@@ -42,7 +42,7 @@ Write-Host ""
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $headers = @{ "User-Agent" = "bf1bot-updater"; Accept = "application/vnd.github+json" }
+    $headers = @{ "User-Agent" = "bf1bot-updater"; Accept = "application/vnd.github+json"; "Cache-Control" = "no-cache" }
     $url = "https://api.github.com/repos/$RepoOwner/$RepoName/releases?per_page=100"
     $releases = Invoke-RestMethod -Uri $url -Headers $headers -Method Get -TimeoutSec 30
 } catch {
