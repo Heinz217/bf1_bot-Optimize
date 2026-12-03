@@ -140,10 +140,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
 
 构建脚本会静态链接生成仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll` 的代理 DLL，并自动通过 `objdump` 校验导入表及 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准导出符号。
 
-征服分数插件单独编译，使用 Frosty Editor 1.0.6.3 目录内的 SDK。以下命令生成 `BF1ConquestScore.dll`：
+两个 Frosty 插件使用 Frosty Editor 1.0.6.3 随附的 SDK。精英兵插件还会读取编辑器自带的 MeshSetPlugin 和 AtlasTexturePlugin，用于解析装备依赖。以下命令分别生成 `BF1ConquestScore.dll` 和 `BF1EliteDeploy.dll`。
 
 ```powershell
 .\tools\conquest\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
+.\tools\elite_deploy\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
 ```
 
 ---
