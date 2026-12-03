@@ -31,7 +31,6 @@ PS = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershel
 def run(args, cwd, code, message):
     env = os.environ.copy()
     env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
-    env["PSModulePath"] = str(PS.parent / "Modules")
     p = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=35, text=True, encoding="utf-8", errors="replace")

@@ -7,6 +7,8 @@
 )
 
 $ErrorActionPreference = 'Stop'
+# Load Add-Type from the current host when the parent shell uses a different PowerShell version.
+Import-Module ([IO.Path]::Combine($PSHOME, 'Modules', 'Microsoft.PowerShell.Utility')) -Scope Local
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) }
 $packageRoot = Split-Path -Parent $PSScriptRoot
 
