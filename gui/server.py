@@ -503,7 +503,12 @@ def main(argv=None):
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            try:
+                opened = webbrowser.open(url)
+            except Exception:
+                opened = False
+            if not opened:
+                print(f"请在浏览器中手动打开 {url}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

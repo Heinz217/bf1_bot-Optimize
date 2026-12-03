@@ -62,10 +62,12 @@
 4. 启动 `BF1OFFLINE.exe`。
 
 ### 方式二：使用本地 Web 配置台
-需要 Python 3.10+。双击 `gui/launch_gui.bat`，或运行：
+完整解压 Windows x64 发布包，双击 `gui/launch_gui.bat` 即可。发布包自带 Python 运行时。若浏览器未自动打开，可复制控制台显示的本机地址。
+
+使用源码时需要 Python 3.10 或更高版本。也可以在仓库根目录运行以下命令。
 
 ```powershell
-python gui/server.py --port 18765
+.\gui\launch_gui.bat --port 18765
 ```
 
 如需部署仓库外部编译好的 `dinput8.dll`，可传入路径：

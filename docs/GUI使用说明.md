@@ -6,21 +6,17 @@
 
 ## 1. 快速启动
 
-依赖：**Python 3.10+**（已在 Python 3.14 实测通过，无需 `pip install` 任何第三方包）。
-
-任选以下一种方式启动：
+Windows x64 发布包自带运行时。先完整解压，再双击 `gui\launch_gui.bat`。源码版可使用本机 Python 3.10 或更高版本。以下两种命令也可以启动配置台。
 
 ```powershell
-# 方式 A：双击 gui\launch_gui.bat
-
-# 方式 B：PowerShell 启动
+# 从 PowerShell 启动
 powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 
-# 方式 C：命令行直接启动（可指定端口与游戏目录）
-python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
+# 指定端口和游戏目录
+.\gui\launch_gui.bat --port 18765 --game-dir "<BF1_GAME_DIR>"
 ```
 
-- 默认仅绑定本机回环地址 **`127.0.0.1:18765`**（端口被占用时自动回退可用端口），启动后会自动打开系统默认浏览器；传入 `--no-browser` 可禁止自动打开。
+- 默认地址为 **`127.0.0.1:18765`**。端口被占用时会自动选择可用端口。若浏览器未自动打开，可复制控制台显示的实际地址。传入 `--no-browser` 可手动打开页面。
 - 后端强制校验 `Host`、`Origin`、`Sec-Fetch-Site` 及静态路径防穿越，不对外网暴露。
 
 ---

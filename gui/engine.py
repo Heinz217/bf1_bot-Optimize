@@ -1065,11 +1065,16 @@ def _check_elite_profile(game, profile, expected):
         raise ConfigError(f"{profile.name} 的 Patch/mods.json 缺失或无法读取。请在 Frosty Mod Manager 中重新应用方案。") from exc
     if sorted(m["name"] for m in selected) != sorted(expected):
         raise ConfigError(f"{profile.name} 的资源组合与已部署的开关不符。此组合需要 {'、'.join(expected)}。")
+    versions = set()
     for mod in selected:
         # Frosty 1.0.6.3 includes the mod version when it decides to reuse ModData.
-        version = re.fullmatch(r"(\d{1,4})\.(\d{1,4})(?:\.\d{1,4}){0,2}", str(mod.get("version", "")).strip())
-        if not version or tuple(map(int, version.groups())) < (1, 1):
+        value = str(mod.get("version", "")).strip()
+        parts = tuple(map(int, value.split("."))) if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}", value) else ()
+        if parts < (1, 1):
             raise ConfigError(f"{profile.name} 仍引用旧版或未标版本的 {mod['name']}。请用新版插件导出并在 Frosty 中重新应用 1.1.0 或更高版本。")
+        versions.add(parts + (0,) * (4 - len(parts)))
+    if len(versions) > 1:
+        raise ConfigError(f"{profile.name} 的人机包和玩家包版本不一致。请在 Frosty 中重新应用同一版插件导出的两个包。")
     if not (profile / "Data").is_dir() or ((game / "Update").is_dir() and not (profile / "Update").is_dir()):
         raise ConfigError(f"{profile.name} 的 Data 或 Update 目录未连接到游戏资源。请从当前游戏目录重新应用此方案。")
     # Frosty links the base Data folder and copies Patch/initfs_win32 when present.

@@ -69,7 +69,14 @@
    用记事本打开 bf1bot_patches.txt，各功能均以「# ----」或「# [模块]」分块注释分隔。
    如需关闭某个模块，请把该分块下的**全部**「0x」开头数据行行首加上「#」整块关闭（切勿只注释掉跳板入口或代码洞穴的一半，否则会跳入全 0 内存崩溃）。
 
-在「对局设置 → 精英兵」分别设置人机和玩家权限，部署后从控制台启动游戏。首次使用：在 Frosty Mod Manager 复制原有模组方案，命名为 BF1Bot-Elite-AI，追加 BF1-Bot-Elite-Deploy.fbmod；再复制为 BF1Bot-Elite-Player，追加 BF1-Player-Elite-Menu.fbmod，分别应用生成 ModData。完整包内的两个文件位于 Frosty/Mods。
+使用配置台时，先完整解压发布包，再双击 gui\launch_gui.bat。Windows x64 运行时位于 gui\runtime。若默认浏览器没有打开，请复制窗口显示的本机地址。
+在「对局设置 → 精英兵」勾选人机或玩家。部署配置后，点击配置台的「启动游戏」。玩家可从「支援兵 → 主武器」列表末尾选择精英装备。
+在 Frosty Mod Manager 复制原有方案并保留原模组顺序。按需导入 1.1.0 或更高版本的精英兵包，再应用对应方案。
+  仅人机使用 BF1Bot-Elite-AI，追加 BF1-Bot-Elite-Deploy.fbmod。
+  仅玩家使用 BF1Bot-Elite-Player，追加 BF1-Player-Elite-Menu.fbmod。
+  两项全开使用 BF1Bot-Elite-Both，追加以上两个包。
+安装包如含 Frosty/Mods，可直接导入其中的资源。只有 Frosty/Plugins/BF1EliteDeploy.dll 时，用完整游戏数据在 Frosty Editor 1.0.6.3 的 Tools 菜单运行 Export BF1 bot elite deployment... 导出两个包。
+如需临时跳过该方案，在配置台部署页点击「按原方式启动本次游戏」，下次仍可使用已保存的精英兵设置。
 随机人机名在配置台的离线规则中开启。部署后完全退出游戏及其启动器，重新启动以创建使用新呼号的人机。
 
 七、一键卸载与还原

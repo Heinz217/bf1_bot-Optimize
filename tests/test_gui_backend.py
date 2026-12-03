@@ -128,6 +128,15 @@ class CompilerTests(unittest.TestCase):
 
             # Earlier releases used the Player profile for both mods. It remains usable for this combination only.
             write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+            manifest = both / "Patch/mods.json"
+            entries = engine.read_json(manifest)
+            entries[-1]["version"] = "1.2.0"
+            write_text(manifest, json.dumps(entries))
+            with self.assertRaisesRegex(engine.ConfigError, "版本不一致"):
+                engine.elite_launch_profile(game)
+            entries[-1]["version"] = "1.1"
+            write_text(manifest, json.dumps(entries))
+            self.assertEqual(engine.elite_launch_profile(game), both)
             (both / "Patch/layout.toc").write_bytes(b"")
             frosty_profile(game, human.name, engine.ELITE_PLAYER_MOD, engine.ELITE_AI_MOD)
             self.assertEqual(engine.elite_launch_profile(game), human)
