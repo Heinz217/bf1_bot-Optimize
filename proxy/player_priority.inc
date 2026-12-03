@@ -449,6 +449,91 @@ static bool team_tail_gone(const TeamRequest *r, unsigned owned) {
          spot_read(team_census.roster+8*r->tail_slot,&slot,sizeof(slot)) && slot!=r->tail;
 }
 
+/* Settle a temporary transfer the rollback could not undo. Dropping it with the
+   request would leave the server roster and the mod's per-bot team index out of
+   step until the level unloads, so keep it and retry on later roster passes. */
+typedef struct {
+  Addr tail, partner;
+  unsigned tail_index, partner_index, tail_from, to, attempts;
+  ULONGLONG expires;
+  bool tail_done, partner_done, active;
+} TeamUnwind;
+static TeamUnwind team_unwind;
+
+static void sync_bot_index(Addr bot, unsigned index) {
+  if (!bot || index >= 255 || !p1_mod || !spot_game) return;
+  if (spot_ptr(bot) != spot_game + PLAYER_VT) return;
+  unsigned actual = spot_int(bot + 0x1c34);
+  if (playing_team(actual)) *(unsigned *)(p1_mod + 0xbb23f0 + 4 * index) = actual;
+}
+
+/* TRUE when nothing is left to undo: the bot is back, despawned, or was moved
+   somewhere we can record. FALSE asks a later roster pass to retry. */
+static bool restore_bot_team(Addr bot, unsigned index, unsigned from, unsigned to) {
+  if (!bot || index >= 255 || !spot_game) return true;
+  if (spot_ptr(bot) != spot_game + PLAYER_VT) return true;
+  unsigned actual = spot_int(bot + 0x1c34);
+  if (actual == to) { sync_bot_index(bot, index); return true; }
+  if (actual != from) { sync_bot_index(bot, index); return true; }
+  if (assign_team_bot(bot, index, from, to)) return true;
+  if (spot_int(bot + 0x1c34) == to) { sync_bot_index(bot, index); return true; }
+  return false;
+}
+
+static void settle_unwind(ULONGLONG now) {
+  if (!team_unwind.active) return;
+  if (!team_unwind.tail_done)
+    team_unwind.tail_done = restore_bot_team(team_unwind.tail, team_unwind.tail_index,
+                                             team_unwind.to, team_unwind.tail_from);
+  if (!team_unwind.partner_done)
+    team_unwind.partner_done = restore_bot_team(team_unwind.partner, team_unwind.partner_index,
+                                                team_unwind.tail_from, team_unwind.to);
+  ++team_unwind.attempts;
+  if (team_unwind.tail_done && team_unwind.partner_done) {
+    plog("p1_team rollback_done attempts=%u", team_unwind.attempts);
+    team_unwind.active = false;
+  } else if (now >= team_unwind.expires) {
+    /* Give up on the transfer but never on the bookkeeping it left behind. */
+    sync_bot_index(team_unwind.tail, team_unwind.tail_index);
+    sync_bot_index(team_unwind.partner, team_unwind.partner_index);
+    plog("p1_team rollback_abandoned attempts=%u tail_done=%u partner_done=%u",
+         team_unwind.attempts, (unsigned)team_unwind.tail_done, (unsigned)team_unwind.partner_done);
+    team_unwind.active = false;
+  }
+}
+
+static void team_unwind_tick(ULONGLONG now) {
+  if (!__atomic_load_n((int *)&team_unwind.active, __ATOMIC_RELAXED)) return;
+  if (!TryAcquireSRWLockExclusive(&team_lock)) return;
+  settle_unwind(now);
+  ReleaseSRWLockExclusive(&team_lock);
+}
+
+/* Hand the two temporary transfers to the retry record. team_lock is held, so
+   the first attempt happens here and later roster passes take over. */
+static void start_unwind(const TeamRequest *r, bool tail) {
+  if (!r->swapped) return;
+  settle_unwind(GetTickCount64());
+  if (team_unwind.active) {
+    /* Another swap is still stuck: keep its record and settle this one inline. */
+    if (tail) restore_bot_team(r->tail, r->tail_index, r->to, r->tail_from);
+    restore_bot_team(r->partner, r->partner_index, r->tail_from, r->to);
+    plog("p1_team rollback_busy tail=%u", (unsigned)(tail && r->tail));
+    return;
+  }
+  team_unwind = (TeamUnwind){
+    .tail = tail ? r->tail : 0, .tail_index = r->tail_index, .tail_from = r->tail_from,
+    .partner = r->partner, .partner_index = r->partner_index, .to = r->to,
+    .expires = GetTickCount64() + 4 * TEAM_TIMEOUT_MS, .active = true};
+  team_unwind.tail_done = !tail ||
+      restore_bot_team(r->tail, r->tail_index, r->to, r->tail_from);
+  team_unwind.partner_done =
+      restore_bot_team(r->partner, r->partner_index, r->tail_from, r->to);
+  if (team_unwind.tail_done && team_unwind.partner_done) { team_unwind.active = false; return; }
+  plog("p1_team rollback_deferred tail_done=%u partner_done=%u",
+       (unsigned)team_unwind.tail_done, (unsigned)team_unwind.partner_done);
+}
+
 static void restore_request_squad(TeamRequest *r);
 
 static void finish_team_request(TeamRequest *r, bool success, bool same_map) {
@@ -456,9 +541,10 @@ static void finish_team_request(TeamRequest *r, bool success, bool same_map) {
   if (!success && same_map && r->previous_squad) restore_request_squad(r);
   if ((!success || !removed) && same_map && r->swapped) {
     /* If the tail was already removed, the builder fills the now smaller
-       side after release. Undo the surviving partner's temporary transfer. */
-    if (!removed) assign_team_bot(r->tail,r->tail_index,r->to,r->tail_from);
-    assign_team_bot(r->partner,r->partner_index,r->tail_from,r->to);
+       side after release. Undo the surviving partner's temporary transfer.
+       Each restore is verified; one the setter refuses is retried by the
+       roster passes instead of being forgotten with the request. */
+    start_unwind(r,!removed);
   }
   TeamChoice desired={r->identity,r->world,r->generation,r->to};
   if (same_map && local_identity(r->player) && spot_ptr(r->player+0x38)==r->identity) {
@@ -643,6 +729,9 @@ static void team_disabled_tick(Addr context,Addr manager) {
                           team_pending.generation==spot_int(p1_mod+MOD_GENERATION));
     ReleaseSRWLockExclusive(&team_lock);
   }
+  /* The normal roster path is suspended in this state, so retry a deferred
+     restore from the diagnostic tick that still runs once per second. */
+  team_unwind_tick(GetTickCount64());
   ((void (*)(Addr,Addr))(p1_mod+0x14db10))(context,manager);
 }
 
@@ -769,6 +858,8 @@ static void player_leave(const char *message) {
     }
     restore_failed=(TeamChoice){0};
     team_census=(TeamCensus){0};
+    /* The roster these transfers referred to is gone with the level. */
+    team_unwind=(TeamUnwind){0};
     ReleaseSRWLockExclusive(&team_lock);
   }
   remember_team((TeamChoice){0});
@@ -856,6 +947,7 @@ static void player_roster_tick(Addr manager, Addr roster, unsigned count) {
     if (changed) publish_team_state();
     ReleaseSRWLockExclusive(&team_lock);
     if (__atomic_load_n(&team_work_pending,__ATOMIC_ACQUIRE)) team_request_tick(player,world,generation,now);
+    team_unwind_tick(now);
     restore_team(player,world,generation,mode,now);
     first_team(player,identity,world,generation,now);
   }
