@@ -92,8 +92,28 @@ class CompilerTests(unittest.TestCase):
             self.assertIn("[elite_kits]\r\nenabled=0", saved)
             write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(parsed["elite_kits"], dict(enabled=True, max_per_team=256,
+            self.assertEqual(parsed["elite_kits"], dict(enabled=True, player_enabled=False, max_per_team=256,
                                                        respawn_cooldown_s=120, classes="Sentry"))
+
+    def test_elite_launch_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            self.assertEqual(engine.elite_launch_args(game), "")
+            for bots, player in ((True, False), (False, True), (True, True)):
+                cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
+                write_text(game / engine.TWEAK_FILE, engine.update_tweaks("", cfg))
+                name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
+                patch = game / "ModData" / name / "Patch"
+                patch.mkdir(parents=True, exist_ok=True)
+                (patch / "layout.toc").touch()
+                write_text(patch / "mods.json", "[]")
+                with self.assertRaises(engine.ConfigError):
+                    engine.elite_launch_args(game)
+                mods = [{"name": "BF1 Bot Elite Deployment"}]
+                if player:
+                    mods.append({"name": "BF1 Player Elite Menu"})
+                write_text(patch / "mods.json", json.dumps(mods))
+                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "ModData/{name}"')
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -367,7 +387,7 @@ class CompilerTests(unittest.TestCase):
             config["mortar_enabled"] = False
             config["modules"]["mortar_nerf"]["team_limit"] = 4
             engine.save_repo(config)
-            elite_default = "[elite_kits]\nenabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
+            elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
             expected = src.replace("= 1 ;", "= 0 ;").replace("=128", "=127") + elite_default.replace("\n", "\r\n")
             self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)

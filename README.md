@@ -76,11 +76,18 @@ python gui/server.py --port 18765
 
 详细用法见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
 
-#### 启用精英兵直接部署
+#### 分别控制人机与玩家的精英兵部署
 
-1. 将发布包的 `Frosty/Plugins/BF1EliteDeploy.dll` 放到 Frosty Editor 1.0.6.3 的 `Plugins` 目录。
-2. 用完整的《战地 1》安装目录打开空白 Frosty 工程，在 **Tools → Export BF1 bot elite deployment...** 导出 `BF1-Bot-Elite-Deploy.fbmod`。
-3. 在 Frosty Mod Manager 导入并启用导出的包。在配置台「对局设置与自动标记」启用「精英兵部署」、选择职业并部署。通过已应用该包的离线游戏启动对局。资源包可供使用相同游戏版本的协作者复用。
+在控制台「对局设置 → 精英兵」分别勾选人机和玩家权限，部署配置后，点击控制台的「启动游戏」。两项都关闭时沿用原启动方式。职业、每队名额和冷却只限制人机，不限制玩家。
+
+**首次准备**：在 Frosty Mod Manager 中复制平时使用的方案，保留原模组与顺序，另建并分别应用以下两个方案。完整补丁包的资源位于 `Frosty/Mods/`。
+
+- `BF1Bot-Elite-AI`：追加 `BF1-Bot-Elite-Deploy.fbmod`。
+- `BF1Bot-Elite-Player`：追加人机包和 `BF1-Player-Elite-Menu.fbmod`。是否允许人机部署仍由人机开关决定。
+
+从源码生成资源时，将 `BF1EliteDeploy.dll` 放入 Frosty Editor 1.0.6.3 的 Plugins 目录，用本机 BF1 数据打开空白工程，选择 **Tools → Export BF1 bot elite deployment...**。一次导出两个包。
+
+实机判断：玩家从部署界面选精英兵并重生后应持有对应装备；人机以当局补丁日志的同一条 `stage=spawned`、`primary_verified=1` 为准。仅出现 `stage=blueprint_selected` 不算成功。
 
 「随机人机名」在同一页的离线规则中开启。部署并重启游戏后，新建 AI 会显示本局的呼号。同一名册位置的呼号在本次游戏进程中固定。
 

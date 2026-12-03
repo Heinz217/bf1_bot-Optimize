@@ -5,6 +5,7 @@ import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import platform
 import re
@@ -29,7 +30,7 @@ CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "ac
 AUDIT_PATHS = frozenset({
     "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
-    "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
+    "/api/game/launch", "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
 AUDIT_METHODS = frozenset({"GET", "HEAD", "POST", "DELETE", "PUT", "PATCH", "OPTIONS", "CONNECT", "TRACE"})
 
@@ -413,6 +414,14 @@ class Handler(BaseHTTPRequestHandler):
         return dict(logged=written, event_id=event_id, request_id=self.request_id)
 
     def _post(self, path, body):
+        if path == "/api/game/launch":
+            if not self.server.game_dir:
+                raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
+            exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
+            if not exe.is_file():
+                raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
+            os.startfile(str(exe), arguments=engine.elite_launch_args(exe.parent), cwd=str(exe.parent))
+            return 200, {"launched": True}
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
