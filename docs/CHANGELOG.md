@@ -48,11 +48,14 @@
 - **修正：换边失败后的名册撤回**　`finish_team_request()` 原先把两次 `assign_team_bot()` 的返回值丢弃，随后立刻把请求清零：一旦 setter 拒绝（bot 状态已变、索引漂移、服务器正在 tick），目标队会**永久多出一个 AI**，模块的逐 bot 队伍表 `p1_mod+0xbb23f0` 与实际背离，而且没有任何日志。日志里的 `p1_team admission=released … physical_remove=0` 正是这条撤回路径；`runtime_44108` 在换边被拒 6 秒后无 EOR 直接卸图，`runtime_23672` 同样失败却继续打了 49 秒，符合「偶发、不必然」的表现。
   现改为**逐项验收 + 独立重试单**：未被接受时不清零，由名册 tick 重试；原生命册路径停摆（`0x7ee01e`）时由每秒一次的诊断 tick 继续驱动；越过 4×`TEAM_TIMEOUT_MS` 后放弃，并用 `sync_bot_index()` 把逐 bot 队伍表同步成实际队伍；换图/离开时清空重试单。新增日志 `rollback_done`/`rollback_deferred`/`rollback_abandoned`/`rollback_busy`。
   合成测试覆盖两种情形：setter 拒绝一次后由后续 tick 恢复；setter 持续拒绝时到期放弃并同步队伍表。**反向验证**：把撤回改回旧写法（丢弃返回值），第一个用例断言失败，确认测试有效。
+  **实机验证（2026-12-03 22:00）**：`runtime_37668` 中凡尔登行动正常进入 `round_phase=0`，连续换边三十余次全部 `p1_team admission=accepted`（每次 `physical_remove=1`，两队人数稳定在 31/32 互换），打满 192 秒，全程未再退回主界面。
 
 - 修复并完善 Frosty 资源识别逻辑，提升对 Frosty 相关资源的识别准确度。
 - 统一 README、部署说明、发行说明与问题反馈模板中的版本标识表述，消除旧开发编号残留与多处手写版本值不一致的问题。
 
 ### 已知问题
+
+- **开启精英兵会被踢出对局**：`[elite_kits] enabled` 或 `player_enabled` 打开后，进入行动模式会在过场动画阶段被踢回主界面。日志特征为 `sparta_battle_started` 之后 1.7–2.5 秒卸图、整局没有 `native_round_phase`、代理侧 `bot_loadout installed=4 mask=12`。关闭两项后同一张地图（凡尔登行动）可正常开局并打满整局。属未验收功能，发布包默认 `enabled=0`/`player_enabled=0`，请保持关闭。
 
 - 换边、集中出生与精英部署仍需在《战地 1》完整客户端中完成实机验证。
 - 本版本处于 Public Beta 阶段，功能与配置兼容性仍可能随后续迭代变化。
