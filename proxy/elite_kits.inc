@@ -29,12 +29,17 @@ static ULONGLONG elite_refused[2][5];
 typedef struct {
   Addr blueprint, body_data, weapon_asset, weapon_blueprint, weapon_data;
 } EliteResource;
-static struct {
+typedef struct {
+  unsigned carrier_match, ports, linked, blueprints, primaries, rule_blocked, available;
+} EliteResourceStatus;
+typedef struct {
   Addr base;
   ULONGLONG refresh;
-  unsigned available, reported;
+  bool checked;
+  EliteResourceStatus status;
   EliteResource types[5];
-} elite_resources;
+} EliteResources;
+static EliteResources elite_resources[2];
 
 typedef struct {
   Addr player, world, base, ordinary, kit, body;
@@ -171,7 +176,7 @@ static bool elite_asset_name(Addr asset, const char *expected) {
 
 /* SoldierBlueprint::Interface -> InterfaceDescriptorData::Fields. A duplicate
    id invalidates the contract even if it points back to the same object. */
-static Addr elite_reference(Addr blueprint, unsigned id) {
+static Addr elite_reference(Addr blueprint, unsigned id, bool *declared) {
   Addr descriptor = spot_ptr(blueprint + 0x28);
   Addr fields = descriptor ? spot_ptr(descriptor + 0x10) : 0, value = 0;
   unsigned count = fields ? spot_int(fields - 4) : 0;
@@ -179,6 +184,7 @@ static Addr elite_reference(Addr blueprint, unsigned id) {
   for (unsigned i = 0; i < count && count <= 256; i++) {
     Addr field = fields + i * 0x18;
     if (spot_int(field + 0x10) != id) continue;
+    if (declared) *declared = true;
     if (found || spot_int(field + 0x14) != 0) return 0; /* FieldAccessType_Source */
     found = true;
     value = spot_ptr(field + 8);
@@ -191,48 +197,64 @@ static bool elite_primary_asset(Addr asset, unsigned kind) {
   return elite_read_name(asset, path, sizeof path) && !_stricmp(path, elite_primary_paths[kind]);
 }
 
-static EliteResource elite_resource(Addr base, unsigned kind) {
+static EliteResource elite_resource(Addr base, unsigned kind, EliteResourceStatus *status) {
   EliteResource r = {0};
-  Addr clone = elite_reference(base, elite_fields[kind]);
+  unsigned bit = 1u << kind;
+  bool declared = false;
+  Addr clone = elite_reference(base, elite_fields[kind], &declared);
+  if (declared) status->ports |= bit;
+  if (!clone) return r;
+  status->linked |= bit;
   char name[64];
   snprintf(name, sizeof name, "BF1Bot/EliteDeploy/%s", elite_names[kind]);
-  if (!clone || clone == base || !spot_ptr(base) || spot_ptr(clone) != spot_ptr(base) ||
+  if (clone == base || !spot_ptr(base) || spot_ptr(clone) != spot_ptr(base) ||
       !elite_asset_name(clone, name)) return r;
   Addr body = spot_ptr(clone + 0x40);
-  Addr primary = elite_reference(clone, 0x12c41e34); /* BF1BotElitePrimary */
-  if (!body || body == spot_ptr(base + 0x40) || !primary ||
-      !elite_primary_asset(primary, kind) || weapon_is_banned(elite_primary_paths[kind])) return r;
+  if (!body || body == spot_ptr(base + 0x40)) return r;
+  status->blueprints |= bit;
+  Addr primary = elite_reference(clone, 0x12c41e34, NULL); /* BF1BotElitePrimary */
+  if (!primary || !elite_primary_asset(primary, kind)) return r;
+  status->primaries |= bit;
+  if (weapon_is_banned(elite_primary_paths[kind])) {
+    status->rule_blocked |= bit;
+    return r;
+  }
   Addr weapon_bp = spot_ptr(primary + 0xc8); /* SoldierWeaponUnlockAsset.NonStreamedBlueprint */
   Addr data = weapon_bp ? spot_ptr(weapon_bp + 0x40) : 0; /* ObjectBlueprint.Object */
-  if (data)
+  if (data) {
     r = (EliteResource){.blueprint=clone, .body_data=body, .weapon_asset=primary,
                         .weapon_blueprint=weapon_bp, .weapon_data=data};
+    status->available |= bit;
+  }
   return r;
 }
 
-/* Game resources can finish loading after the first bot deploys. Recheck
-   missing references periodically and report their mask once per world. */
-static void elite_resolve(Addr base, ULONGLONG now) {
-  if (base != elite_resources.base) {
-    elite_resources.base = base;
-    elite_resources.available = 0;
-    elite_resources.refresh = 0;
-    memset(elite_resources.types, 0, sizeof elite_resources.types);
-  }
-  if (now < elite_resources.refresh || elite_resources.available == elite_mask) return;
-  elite_resources.refresh = now + 30000;
-  elite_resources.available = 0;
-  if (elite_asset_name(base, "Gameplay/Characters/Soldiers/MpSoldier")) {
+/* Each faction can provide its own soldier blueprint. Recheck incomplete
+   references as assets stream in; report the observed stages when they change. */
+static void elite_resolve(EliteResources *resources, unsigned team, Addr base, ULONGLONG now) {
+  if (base != resources->base) *resources = (EliteResources){.base=base};
+  if (now < resources->refresh || resources->status.available == elite_mask) return;
+  resources->refresh = now + 30000;
+  EliteResourceStatus status = {0};
+  char name[64];
+  status.carrier_match = elite_read_name(base, name, sizeof name) &&
+                         !_stricmp(name, "Gameplay/Characters/Soldiers/MpSoldier");
+  if (status.carrier_match) {
     for (unsigned k = 0; k < 5; k++) {
       if (!(elite_mask & (1u << k))) continue;
-      elite_resources.types[k] = elite_resource(base, k);
-      if (elite_resources.types[k].blueprint) elite_resources.available |= 1u << k;
+      resources->types[k] = elite_resource(base, k, &status);
     }
   }
-  unsigned missing = elite_mask & ~elite_resources.available;
-  if (missing & ~elite_resources.reported) {
-    elite_resources.reported |= missing;
-    plog("elite_deployment companion_missing_mask=%u ordinary_deployment=1", missing);
+  if (!resources->checked || memcmp(&status, &resources->status, sizeof status)) {
+    unsigned missing = elite_mask & ~status.available;
+    if (missing)
+      plog("elite_deployment companion_missing_mask=%u ordinary_deployment=1 team=%u carrier_match=%u "
+           "port_mask=%u linked_mask=%u blueprint_mask=%u primary_mask=%u rule_blocked_mask=%u ready_mask=%u",
+           missing, team, status.carrier_match, status.ports, status.linked, status.blueprints,
+           status.primaries, status.rule_blocked, status.available);
+    else plog("elite_deployment companion_ready_mask=%u team=%u", status.available, team);
+    resources->status = status;
+    resources->checked = true;
   }
 }
 
@@ -312,14 +334,15 @@ static unsigned elite_choose(Addr p, unsigned bot, Addr kits, unsigned ordinary,
     memset(elite_seats, 0, sizeof elite_seats);
     memset(elite_cursor, 0, sizeof elite_cursor);
     memset(elite_refused, 0, sizeof elite_refused);
-    memset(&elite_resources, 0, sizeof elite_resources);
+    memset(elite_resources, 0, sizeof elite_resources);
     elite_world = world;
     elite_generation = generation;
   }
   ULONGLONG now = GetTickCount64();
-  elite_resolve(base, now);
+  EliteResources *resources = &elite_resources[team - 1];
+  elite_resolve(resources, team, base, now);
   struct EliteSeat *open = NULL;
-  for (unsigned t = 0; elite_resources.available && t < 2; t++) {
+  for (unsigned t = 0; resources->status.available && t < 2; t++) {
     for (unsigned j = 0; j < elite_limit; j++) {
       struct EliteSeat *s = &elite_seats[t][j];
       if (s->player && !elite_identity(s->player, s->bot, t + 1))
@@ -336,12 +359,12 @@ static unsigned elite_choose(Addr p, unsigned bot, Addr kits, unsigned ordinary,
     }
     for (unsigned j = 0; j < 5; j++) {
       unsigned k = (elite_cursor[team - 1] + j) % 5;
-      if (!kits_by_kind[k] || !(elite_resources.available & (1u << k)) || now < elite_refused[team-1][k]) continue;
+      if (!kits_by_kind[k] || !(resources->status.available & (1u << k)) || now < elite_refused[team-1][k]) continue;
       elite_cursor[team - 1] = (k + 1) % 5;
       a->kit = kits_by_kind[k];
       a->kind = k;
       a->seat = open;
-      a->resource = elite_resources.types[k];
+      a->resource = resources->types[k];
       *open = (struct EliteSeat){.player=p, .bot=bot};
       break;
     }

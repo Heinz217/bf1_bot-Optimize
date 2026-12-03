@@ -377,6 +377,65 @@ static BYTE menu_deploy(unsigned bot, bool registered) {
   return ready;
 }
 
+static unsigned count_reports(const char *text) {
+  FILE *file = _wfopen(g_logpath, L"rb");
+  assert(file);
+  char line[1024];
+  unsigned count = 0;
+  while (fgets(line, sizeof line, file)) if (strstr(line, text)) ++count;
+  fclose(file);
+  return count;
+}
+
+static void test_companion_detection(void) {
+  WCHAR dir[MAX_PATH];
+  assert(GetTempPathW(MAX_PATH, dir) && GetTempFileNameW(dir, L"ebx", 0, g_logpath));
+  new_map();
+  elite_mask = 31;
+  base_fields.count = 0;
+  /* As on PID 18528, every ordinary deployment succeeds with the stock carrier. */
+  for (unsigned i=0; i<242; i++) assert(menu_deploy(i % 63, true));
+  assert(builds == 242 && !selected_private && !elite_resources[0].status.available);
+  elite_resources[0].refresh = 0;
+  assert(menu_deploy(0, true));
+  assert(count_reports("companion_missing_mask=31 ordinary_deployment=1 team=1 carrier_match=1 "
+                       "port_mask=0 linked_mask=0 blueprint_mask=0 primary_mask=0 rule_blocked_mask=0 ready_mask=0") == 1);
+  for (unsigned i=1; i<63; i++) AT(Addr,repair_mod,0xbb1c00 + 8*i) = 0;
+
+  new_map();
+  elite_mask = 1;
+  base_fields.items[0].reference = 0;
+  assert(deploy() && !selected_private);
+  const EliteResourceStatus *stage = &elite_resources[0].status;
+  assert(stage->ports == 1 && !stage->linked && !stage->blueprints);
+  /* The second faction's unrelated carrier must not evict the first one. */
+  elite_resolve(&elite_resources[1], 2, (Addr)nodes[22], GetTickCount64());
+  assert(!elite_resources[1].status.carrier_match && stage->ports == 1);
+  base_fields.items[0].reference = (Addr)private_bp;
+  private_fields.count = 0;
+  elite_resources[0].refresh = 0;
+  assert(deploy() && !selected_private && stage->linked && stage->blueprints && !stage->primaries);
+  private_fields.count = 1;
+  strcpy(banned_weapons[0], "U_MaximMG0815"); weapon_count = 1;
+  elite_resources[0].refresh = 0;
+  assert(deploy() && !selected_private && stage->primaries && stage->rule_blocked && !stage->available);
+  weapon_count = 0;
+  AT(Addr,weapon_bp,0x40) = 0;
+  elite_resources[0].refresh = 0;
+  assert(deploy() && !selected_private && stage->primaries && !stage->rule_blocked && !stage->available);
+  AT(Addr,weapon_bp,0x40) = (Addr)weapon_data;
+  AT(Addr,nodes[4],0x10) = (Addr)"gameplay/characters/soldiers/mpsoldier";
+  elite_resources[0].refresh = 0;
+  assert(deploy() && selected_private == 1 && stage->available && !elite_pending[0].verified);
+  AT(Addr,person,0x1d18) = (Addr)soldier;
+  tick();
+  assert(elite_pending[0].verified && count_reports("companion_ready_mask=1 team=1") == 1);
+  AT(Addr,person,0x1d18) = 0; tick();
+  assert(DeleteFileW(g_logpath));
+  g_logpath[0] = 0;
+  puts("PASS stock-only world, per-team resource discovery, streamed references, weapon rules and native spawn confirmation");
+}
+
 static void test_player_menu_candidates(void) {
   static struct { unsigned pad, count; Addr items[261]; } menu;
   static struct MenuSample { Addr primary; unsigned n; BYTE tried[76]; } baseline[2][4][86];
@@ -480,6 +539,7 @@ int main(int argc, char **argv) {
   elite_mask=1; elite_limit=1; elite_cooldown=120000;
   test_five_resources();
   test_player_menu_candidates();
+  test_companion_detection();
 
   /* MP18 Trench is GERAssault's stock default. The same kit offers MP18 Burst. */
   new_map();
@@ -546,9 +606,9 @@ int main(int argc, char **argv) {
   assert(deploy() && !elite_watching[0] && AT(Addr,person,0x1db0)==(Addr)nodes[4]);
 
   new_map(); base_fields.count=0;
-  assert(deploy() && !elite_watching[0] && elite_resources.reported==1);
+  assert(deploy() && !elite_watching[0] && !elite_resources[0].status.ports);
   base_fields.count=1;
-  elite_resources.refresh=0;
+  elite_resources[0].refresh=0;
   assert(deploy() && selected_private==1 && elite_watching[0]);
 
   new_map(); refuse_all=true;
