@@ -28,6 +28,15 @@ frontline_task_invalidated navigation_stuck infantry_obstruction_probe vault_can
 route_local_recovery_begin route_local_recovery_result corridor_path_suspended alpha_infantry_spawn_actual""".split())
 SWITCH_MS = 30000
 
+def proxy_build_info(line):
+    """Read current release fields and the older (build N / vX.Y) attachment."""
+    legacy = re.search(r"proxy attach \(build (\d+) / ([^)]+)\)", line)
+    fields = dict(re.findall(r"(?:^|\s)(version|revision|commit)=([a-zA-Z0-9.+_-]+)(?=\s|$)", line))
+    commit = fields.get("commit", "")
+    return dict(build=int(legacy[1]) if legacy else None, version=fields.get("version") or (legacy[2] if legacy else None),
+                revision=fields.get("revision"), git_commit=commit if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) else None)
+
+
 def vehicle_class(model):
     if not model or model == "unknown":
         return "未知"
@@ -322,9 +331,10 @@ def main(path):
         starts = [i for i,line in enumerate(own) if "proxy attach" in line]
         own = own[starts[-1]:] if starts else []
         if own:
-            revision = re.search(r"\brevision=([\w-]+)", own[0])
+            info = proxy_build_info(own[0])
             hooks = next((m[1] for line in own if (m := re.search(r"\bv35_hooks installed=(\d+)", line))), None)
-            print(f"同 PID 代理提交 {revision[1] if revision else '未记录'}，载具与行动钩子数 {hooks or '未记录'}")
+            print(f"同 PID 代理版本 {info['version'] or '未记录'}，修订 {info['revision'] or '未记录'}，"
+                  f"Git 提交 {info['git_commit'] or '未记录'}，载具与行动钩子数 {hooks or '未记录'}")
         actual = next((m for line in own if (m := re.search(r"watchdog end: applied=(\d+) failed=0 total=\1\s*$", line))), None)
         if actual and not any("REVERTED" in line for line in own):
             n = int(actual[1])

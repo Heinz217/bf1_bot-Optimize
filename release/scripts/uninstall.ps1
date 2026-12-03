@@ -1,4 +1,4 @@
-﻿# BF1BOT AI 补丁 v3.5-r2-test 一键卸载还原脚本
+﻿# BF1BOT AI 补丁一键卸载还原脚本
 param(
     [string]$GameDir = "",
     [switch]$NonInteractive
@@ -164,7 +164,9 @@ function Test-DirWritable([string]$Dir) {
 }
 
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  BF1BOT AI 补丁 v3.5-r2-test 一键卸载还原程序" -ForegroundColor Cyan
+$versionFile = Join-Path $PackageRoot "VERSION"
+$label = if (Test-Path -LiteralPath $versionFile -PathType Leaf) { " v" + [IO.File]::ReadAllText($versionFile).Trim() } else { "" }
+Write-Host "  BF1BOT AI 补丁$label 一键卸载还原程序" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host ""
 

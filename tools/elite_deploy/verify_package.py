@@ -2,9 +2,10 @@
 
 import hashlib
 import mmap
-import re
 import struct
 from pathlib import Path
+
+from gui.elite_resources import LEGACY_PLAYER_MINIMUM, elite_resource_version
 
 
 MOD_TITLES = {
@@ -41,17 +42,6 @@ class _Records:
             raise ValueError("unterminated fbmod string")
         start, self.pos = self.pos, end + 1
         return self.data[start:end]
-
-
-def _version(raw):
-    # Frosty's version field is text. Match the numeric versions accepted by the GUI.
-    if not re.fullmatch(rb"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}", raw):
-        raise ValueError(f"invalid elite mod version {raw!r}")
-    parts = tuple(map(int, raw.split(b".")))
-    normalized = parts + (0,) * (4 - len(parts))
-    if normalized < (1, 2, 0, 0):
-        raise ValueError(f"elite mod version {raw!r} is older than 1.2.0")
-    return normalized
 
 
 def _resource_digests(records, format_version, data_count):
@@ -105,12 +95,13 @@ def _read(data, expected_title):
     if records.take(profile_length).lower() != b"bf1":
         raise ValueError("expected Battlefield 1 profile bf1")
     head = records.integer()
-    title, _, _, version, _ = (records.string() for _ in range(5))
+    title, _, category, version, _ = (records.string() for _ in range(5))
     if format_version >= 5:
         records.string()  # Mod page link.
     if title != expected_title:
         raise ValueError(f"expected mod title {expected_title!r}, found {title!r}")
-    version = _version(version)
+    version = elite_resource_version(version.decode("ascii"), category.decode("utf-8", errors="replace"),
+                                     LEGACY_PLAYER_MINIMUM)
     ebx = _resource_digests(records, format_version, data_count)
 
     for index in range(data_count):
@@ -124,7 +115,7 @@ def _read(data, expected_title):
     return head, version
 
 
-def verify_pair(directory: Path) -> None:
+def verify_pair(directory: Path, *, expected_release=None) -> None:
     """Require matching BF1 game heads and exporter versions before publishing either mod."""
     versions = []
     for filename, title in MOD_TITLES.items():
@@ -141,3 +132,5 @@ def verify_pair(directory: Path) -> None:
         raise ValueError("elite mods were exported from different BF1 game heads")
     if versions[0][1] != versions[1][1]:
         raise ValueError("elite mods have different exporter versions")
+    if expected_release is not None and versions[0][1] != expected_release:
+        raise ValueError(f"expected elite mods from project release {expected_release!r}")

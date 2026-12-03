@@ -1,4 +1,4 @@
-﻿# BF1BOT AI 补丁 v3.5-r3 一键安装脚本
+﻿# BF1BOT AI 补丁一键安装脚本
 param(
     [string]$GameDir = "",
     [switch]$NonInteractive,
@@ -245,19 +245,21 @@ function Ensure-BackupDir([string]$GameRoot, [string]$Stamp) {
     return $bk
 }
 
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  BF1BOT AI 补丁 v3.5-r3 一键安装程序" -ForegroundColor Cyan
-Write-Host "  (113 条 AI 行为补丁 + 原生自动标记 + v3.5-r3 兼容代理)" -ForegroundColor Cyan
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host ""
-
-foreach ($req in @($SrcProxy, $SrcPatches, $SrcSpotIni, $SrcTweaks)) {
+foreach ($req in @((Join-Path $PackageRoot "VERSION"), $SrcProxy, $SrcPatches, $SrcSpotIni, $SrcTweaks)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         Write-Err "[错误] 补丁包文件不完整，缺少：$req"
         Write-Err "请完整解压压缩包后再运行一键安装.bat。"
         exit 1
     }
 }
+
+$version = [IO.File]::ReadAllText((Join-Path $PackageRoot "VERSION")).Trim()
+$patchCount = @(Get-Content -LiteralPath $SrcPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9a-f]+\s*\|' }).Count
+Write-Host "======================================================" -ForegroundColor Cyan
+Write-Host "  BF1BOT AI 补丁 v$version 一键安装程序" -ForegroundColor Cyan
+Write-Host "  ($patchCount 条 AI 行为补丁 + 原生自动标记)" -ForegroundColor Cyan
+Write-Host "======================================================" -ForegroundColor Cyan
+Write-Host ""
 
 $targetDir = $null
 if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
@@ -403,13 +405,12 @@ if (-not ($okBot -and $okProxy -and $okPatches -and $okSpotIni -and $okTweaks)) 
 
 Write-Host ""
 Write-Ok "======================================================"
-$version = (Get-Content -LiteralPath (Join-Path $PackageRoot 'gui\VERSION') -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -First 1)
-Write-Ok "  [安装成功] BF1BOT AI 补丁 $version 已部署完成！"
+Write-Ok "  [安装成功] BF1BOT AI 补丁 v$version 已部署完成！"
 Write-Ok "======================================================"
 Write-Host "游戏目录：$targetDir"
 Write-Host "  - bf1bot.dll         (原版模组本体，已就绪)"
 Write-Host "  - dinput8.dll        (热补丁代理，SHA-256 校验通过)"
-Write-Host "  - bf1bot_patches.txt (113 条 AI 补丁表，SHA-256 校验通过)"
+Write-Host "  - bf1bot_patches.txt ($patchCount 条 AI 补丁表，SHA-256 校验通过)"
 Write-Host "  - bf1bot_spot.ini    (自动标记开关)"
 Write-Host "  - bf1bot_tweaks.ini  (投掷与载具接近设置)"
 if ($backupUsed) {
@@ -434,7 +435,7 @@ try {
 Write-Host "双击本包的「启动离线游戏.bat」开始游戏。开启精英兵时，它会自动使用已应用的 Frosty 方案。"
 Write-Host "进局后可在聊天栏输入 !setbot 数量。"
 Write-Host "验证生效：启动后可查看游戏目录 bf1bot_patch.log，正常应包含："
-Write-Host "          patch summary: ok=113 fail=0 skipped=0"
+Write-Host "          patch summary: ok=$patchCount fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"
 Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=17"
 Write-Host "          spot_engine ready native_active=0x153DC00"

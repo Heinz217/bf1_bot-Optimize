@@ -3,6 +3,7 @@ param(
     [string]$PlayerMod
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\..\component_version.ps1')
 $editor = (Resolve-Path -LiteralPath $FrostyDirectory).Path
 $assetSource = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
@@ -27,8 +28,13 @@ try {
         'System.Xaml.dll','System.Windows.Forms.dll','Microsoft.CSharp.dll' | ForEach-Object { '/reference:' + (Join-Path $framework $_) }
     $sources = @(Get-ChildItem -LiteralPath $assetSource -Filter '*.cs' -File | Select-Object -ExpandProperty FullName)
     $executable = Join-Path $fixture 'CheckPlayerClasses.exe'
-    & "$framework\csc.exe" /nologo /target:exe /platform:x64 "/out:$executable" @references @sources (Join-Path $PSScriptRoot 'PlayerClassFixture.cs')
-    if ($LASTEXITCODE -ne 0) { throw "Fixture compiler failed ($LASTEXITCODE)" }
+    $assemblyInfo = New-AssemblyVersionSource
+    try {
+        & "$framework\csc.exe" /nologo /target:exe /platform:x64 "/out:$executable" @references $assemblyInfo @sources (Join-Path $PSScriptRoot 'PlayerClassFixture.cs')
+        if ($LASTEXITCODE -ne 0) { throw "Fixture compiler failed ($LASTEXITCODE)" }
+    } finally {
+        [IO.File]::Delete($assemblyInfo)
+    }
     Push-Location -LiteralPath $fixture
     try {
         & $executable @arguments

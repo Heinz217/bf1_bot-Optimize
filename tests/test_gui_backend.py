@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from gui import engine, logging_sys as diagnostics, server
+from gui.elite_resources import RELEASE_CATEGORY
 
 
 def write_text(path, text):
@@ -182,6 +183,34 @@ class CompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(engine.ConfigError, "initfs"):
                 engine.elite_launch_profile(game)
 
+    def test_applied_frosty_categories_distinguish_project_and_legacy_resource_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+            profile = frosty_profile(game, "我的方案", engine.ELITE_AI_MOD, engine.ELITE_PLAYER_MOD)
+            manifest = profile / "Patch/mods.json"
+            ai, player = engine.read_json(manifest)[1:]
+            for category, ai_version, player_version, ready in (
+                (RELEASE_CATEGORY, "0.3.0-beta.1", "0.3.0-beta.1", True),
+                (RELEASE_CATEGORY, "1.0.0", "1.0.0", True),
+                (RELEASE_CATEGORY, "1.2.0+local.1", "1.2.0+local.2", False),
+                (RELEASE_CATEGORY, "1.2.0-beta.01", "1.2.0-beta.01", False),
+                (RELEASE_CATEGORY, "1.2", "1.2", False),
+                ("Gameplay", "1.0.0", "1.0.0", False),
+                ("Gameplay", "0.3.0-beta.1", "0.3.0-beta.1", False),
+                ("Gameplay", "1.1.0", "1.1.0", False),
+                ("Gameplay", "1.2", "1.2.0.0", True),
+                ("", "1.2", "1.2.0", True),
+                ("Other", "1.2", "1.2", False),
+            ):
+                with self.subTest(category=category, ai=ai_version, player=player_version):
+                    mods = [ai | dict(category=category, version=ai_version), player | dict(category=category, version=player_version)]
+                    write_text(manifest, json.dumps(mods))
+                    self.assertIs(engine.elite_profile_status(game)["ready"], ready)
+            write_text(manifest, json.dumps([ai, player | dict(category=RELEASE_CATEGORY)]))
+            with self.assertRaisesRegex(engine.ConfigError, "版本不一致"):
+                engine.elite_launch_profile(game)
+
     def test_custom_elite_profiles_and_deployed_readiness(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
@@ -292,7 +321,7 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(len(rows), 113)
         self.assertEqual(spec["area"], "all_v3_5")
         self.assertEqual(spec["patches"], rows)
-        self.assertEqual(text.splitlines()[0], "# BF1BOT v0.3 / v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY")
+        self.assertEqual(text.splitlines()[0], "# Target BF1BOT v0.3 / patch baseline v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY")
         self.assertIn("# [模块] 翻越阈值优化", text.splitlines())
         self.assertEqual(engine.parse_patch_text(text), rows)
         preview = self.round_trip(engine.default_config())
@@ -312,6 +341,8 @@ class CompilerTests(unittest.TestCase):
             with self.subTest(off=off):
                 config = {"modules": {key: {"enabled": False} for key in off}}
                 result = self.round_trip(config)
+                self.assertEqual(result["files"][engine.PATCH_FILE].splitlines()[0],
+                                 f"# Target BF1BOT v0.3 / patch baseline v3.5 / {expected} entries: RVA | EXPECT | BYTES | WHY")
                 self.assertEqual(result["row_count"], expected)
                 cave = result["cave_map"]
                 self.assertEqual(cave["size"], 0x227FFF - 0x22725C + 1)
@@ -417,7 +448,8 @@ class CompilerTests(unittest.TestCase):
             root = Path(temp)
             for version in ("v3.2", "v3.3"):
                 with self.subTest(version=version):
-                    write_text(root / engine.PATCH_FILE, legacy.replace("v3.5 / 113 entries", f"{version} / 97 entries", 1))
+                    _, newline, rows = legacy.partition("\n")
+                    write_text(root / engine.PATCH_FILE, f"# BF1BOT v0.3 / {version} / 97 entries: RVA | EXPECT | BYTES | WHY" + newline + rows)
                     config = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
                     self.assertFalse(config["modules"]["vault_optimization"]["enabled"])
                     self.assertTrue(all(settings["enabled"] for name, settings in config["modules"].items()
@@ -936,7 +968,7 @@ class HTTPTests(unittest.TestCase):
 
     def test_conquest_export_preference(self):
         path = self.state_path.parent / "BF1BotPatch" / "conquest-target.txt"
-        with patch.dict(engine.os.environ, LOCALAPPDATA=str(self.state_path.parent)):
+        with patch.object(engine.os, "environ", engine.os.environ | {"LOCALAPPDATA": str(self.state_path.parent)}):
             self.assertEqual(self.request("GET", "/api/conquest-target"), {"target": 1000})
             self.assertFalse(path.exists())
             for score in (1, 100000, 1500):
@@ -956,6 +988,11 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.httpd.RequestHandlerClass.server_version, "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v"))
         self.assertEqual(schema["release"], engine.RELEASE_VERSION)
         self.assertEqual(schema["version"], "v3.5")
+        self.assertEqual(schema["patch_baseline"], schema["version"])
+        self.assertEqual(schema["config_schema"], 1)
+        self.assertEqual(schema["upstream_compatibility"], "BF1BOT_3779779 Pre-Alpha v0.3")
+        self.assertEqual(schema["build"]["version"], (engine.REPO / "VERSION").read_text("ascii").strip())
+        self.assertEqual(schema["build"]["tag"], schema["release"])
         self.assertEqual(schema["baseline_rows"], 113)
         self.assertEqual(schema["default_config"], engine.default_config())
         vault = schema["modules"]["vault_optimization"]
@@ -1015,6 +1052,9 @@ class HTTPTests(unittest.TestCase):
         start = next(event for event in events if event["event"] == "server_start")
         self.assertIsNone(start["request_id"])
         self.assertEqual(start["app_version"], engine.RELEASE_VERSION)
+        self.assertEqual(start["build"], engine.BUILD_INFO)
+        self.assertEqual(start["patch_baseline"], "v3.5")
+        self.assertEqual(start["config_schema"], 1)
         self.assertEqual(start["baseline_rows"], 113)
         self.assertEqual(start["config_source"], "repo")
         self.assertEqual(start["port"], self.httpd.server_address[1])
@@ -1141,6 +1181,31 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(inspect["patch_log"]["watchdog"]["applied"], 96)
         self.assertTrue(inspect["files"][engine.LOG_FILE])
 
+    def test_runtime_proxy_version_and_commit_in_inspection_report_and_diagnostics(self):
+        game = {"game_dir": str(self.game_dir)}
+        fixture_logs(self.game_dir)
+        commit = "0123456789abcdef" * 4
+        version, revision = "0.3.0-beta.9+test.2", commit[:12] + "-dirty"
+        with (self.game_dir / engine.LOG_FILE).open("a", encoding="utf-8") as stream:
+            stream.write(f"[13:00:00.000 pid=42] === dinput8 proxy attach revision={revision} version={version} commit={commit} ===\n")
+            stream.write("[13:00:01.000 pid=41] patch summary: ok=97 fail=0 skipped=0\n")
+        expected = dict(pid=42, version=version, revision=revision, git_commit=commit, build=None)
+        inspection, req = self.traced_request("POST", "/api/game-dir/inspect", game)
+        self.assertEqual(engine.proxy_identity(inspection["patch_log"]), expected)
+        event = next(e for e in self.events_for(req) if e["event"] == "game_inspect")
+        self.assertEqual(engine.proxy_identity(event["patch_log"]), expected)
+        verification = self.request("POST", "/api/logs/verify", game)
+        self.assertEqual(engine.proxy_identity(verification["patch_log"]), expected)
+        self.assertIn(version, verification["report"])
+        self.assertIn(commit, verification["report"])
+        report = self.request("GET", "/api/app-logs/export")
+        self.assertEqual(report["versions"]["runtime_proxy"], expected)
+        self.assertEqual(report["versions"]["build"], engine.BUILD_INFO)
+        self.assertIn(commit, report["text"].splitlines()[0])
+        self.assertIn(version, report["text"].splitlines()[0])
+        (self.game_dir / engine.LOG_FILE).unlink()
+        self.assertIsNone(self.request("GET", "/api/app-logs/export")["versions"]["runtime_proxy"])
+
     def test_runtime_verifier_and_unexpected_exception_details(self):
         game = {"game_dir": str(self.game_dir)}
         fixture_logs(self.game_dir)
@@ -1149,6 +1214,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(entry["pid"], 42)
         self.assertEqual(entry["active_minutes"], 1.0)
         self.assertEqual(entry["exit_code"], 0)
+        self.assertEqual(entry["runtime_proxy"]["version"], "v3.3")
         with patch.object(engine.subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], 7, "", "irrelevant output\nCookie: session=private-verifier\n")):
             error, req = self.traced_request("POST", "/api/logs/verify", game, status=400)

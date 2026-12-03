@@ -1,4 +1,4 @@
-"""Compile, validate and deploy BF1BOT v3.5 configurations using the standard library."""
+"""Compile, validate and deploy configurations for the BF1BOT patch baseline."""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -20,12 +20,15 @@ import threading
 import uuid
 
 from gui import logging_sys as diagnostics
+from gui.elite_resources import LEGACY_AI_MINIMUM, LEGACY_PLAYER_MINIMUM, RELEASE_CATEGORY, elite_resource_version
 from gui.frosty_layout import patch_head
+from gui.release_version import CONFIG_SCHEMA_VERSION, UPSTREAM_COMPATIBILITY, build_info
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
-RELEASE_VERSION = (GUI / "VERSION").read_text("ascii").strip()
 REPO = GUI.parent
+BUILD_INFO = build_info(REPO)
+RELEASE_VERSION = BUILD_INFO["tag"]
 PACKAGED = not (REPO / "patches").is_dir() and (REPO / "files" / "bf1bot_patches.txt").is_file()
 PATCHES = REPO / ("files" if PACKAGED else "patches")
 PRESETS = GUI / "presets"
@@ -810,17 +813,21 @@ def _line_ending(path):
 
 def format_patch_text(rows, config=None):
     line_ending = _line_ending(PATCHES / PATCH_FILE)
+    snapshot = _baseline()
+    layout = snapshot["text_layout"]
+    # The original snapshot records which upstream mod these bytes target.
+    target = layout["0"][0].removeprefix("# ").partition(" / ")[0]
+    header = f"# Target {target} / patch baseline {snapshot['version']} / {len(rows)} entries: RVA | EXPECT | BYTES | WHY"
     if rows == baseline_rows():
-        # Keep the canonical table headings and row order on a full reset.
-        layout = _baseline()["text_layout"]
+        # Keep the section headings and row order on a full reset.
         lines = []
         for index, row in enumerate(rows):
             lines.extend(layout.get(str(index), ()))
             lines.append(_patch_line(row))
         lines.extend(layout.get(str(len(rows)), ()))
+        lines[0] = header
         return line_ending.join([*lines, ""])
-    version = _baseline()["version"]
-    lines = [f"# BF1BOT v0.3 / {version} / {len(rows)} entries: RVA | EXPECT | BYTES | WHY"]
+    lines = [header]
     if config:
         for name, fields in PARAMETERS.items():
             settings = config["modules"][name]
@@ -1215,14 +1222,18 @@ def _check_elite_profile(game, profile, expected, selected):
     if sorted(m["name"] for m in selected) != sorted(expected):
         raise ConfigError(f"{profile.name} 的资源组合与已部署的开关不符。此组合需要 {'、'.join(expected)}。")
     versions = set()
+    minimum = LEGACY_PLAYER_MINIMUM if ELITE_PLAYER_MOD in expected else LEGACY_AI_MINIMUM
     for mod in selected:
-        # Frosty 1.0.6.3 includes the mod version when it decides to reuse ModData.
-        value = str(mod.get("version", "")).strip()
-        parts = tuple(map(int, value.split("."))) if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,3}", value) else ()
-        minimum = (1, 2) if mod["name"] == ELITE_PLAYER_MOD else (1, 1)
-        if parts < minimum:
-            raise ConfigError(f"{profile.name} 的 {mod['name']} 需要 {minimum[0]}.{minimum[1]}.0 或更高版本。请用随包工具重新生成资源，并在 Frosty 中重新应用。")
-        versions.add(parts + (0,) * (4 - len(parts)))
+        category = mod.get("category")
+        value = mod.get("version", "")
+        if category != RELEASE_CATEGORY:
+            value = str(value).strip()  # Older applied profiles used numeric strings and numbers.
+        try:
+            versions.add(elite_resource_version(value, category, minimum))
+        except ValueError as exc:
+            required = ("有效的项目 SemVer 发行号" if category == RELEASE_CATEGORY else
+                        f"受支持的旧资源分类和 {'.'.join(map(str, minimum))} 或更高的旧资源版本")
+            raise ConfigError(f"{profile.name} 的 {mod['name']} 需要{required}。请用随包工具重新生成资源，并在 Frosty 中重新应用。") from exc
     if len(versions) > 1:
         raise ConfigError(f"{profile.name} 的人机包和玩家包版本不一致。请在 Frosty 中重新应用同一版插件导出的两个包。")
     if not (profile / "Data").is_dir() or ((game / "Update").is_dir() and not (profile / "Update").is_dir()):
@@ -1345,11 +1356,16 @@ def load_game_config(game_dir):
         return dict(game_dir=str(game_dir), config=config)
 
 
+def version_metadata():
+    return dict(release=RELEASE_VERSION, build=BUILD_INFO.copy(), patch_baseline=_baseline()["version"],
+                config_schema=CONFIG_SCHEMA_VERSION, upstream_compatibility=UPSTREAM_COMPATIBILITY)
+
+
 def get_schema():
     extensions = _load_extensions()
     return {
-        "version": _baseline()["version"],
-        "release": RELEASE_VERSION,
+        "version": _baseline()["version"],  # Existing API clients read the patch baseline here.
+        **version_metadata(),
         "baseline_rows": len(_baseline()["patches"]),
         "modules": {
             name: dict(title=MODULE_LABELS[name], default_enabled=True, patch_count=_baseline()["modules"][name],
@@ -1432,7 +1448,6 @@ _verify_baseline()
 BACKUP_ROOT = ".bf1bot_gui_backups"
 BACKUP_ID = re.compile(r"[0-9]{8}_[0-9]{6}(?:_[0-9]{3,})?")
 PATCH_HEAD = re.compile(r"^\[(?P<time>\d{2}:\d{2}:\d{2}\.\d{3}) pid=(?P<pid>\d+)]\s*(?P<body>.*)$")
-ATTACH = re.compile(r"proxy attach \(build (\d+) / ([^)]+)\)")
 RUNTIME_NAME = re.compile(r"runtime_(\d+)\.log")
 
 
@@ -1750,12 +1765,9 @@ def read_patch_log(path, pid=None):
             body, current_pid = match["body"], int(match["pid"])
             attach = body.startswith("=== dinput8 proxy attach")
             if attach or current_pid not in sessions:
-                build = ATTACH.search(body) if attach else None
-                revision = re.search(r"\brevision=([\w.-]+)", body) if attach else None
                 sessions[current_pid] = dict(
-                    pid=current_pid, build=int(build[1]) if build else None,
-                    version=build[2] if build else None, patch_summary=None, watchdog=None, reverted=[],
-                    revision=revision[1] if revision else None, elite_startup=None, elite_deployment=None,
+                    pid=current_pid, **runtime.proxy_build_info(body if attach else ""),
+                    patch_summary=None, watchdog=None, reverted=[], elite_startup=None, elite_deployment=None,
                     spot_engine=None, spot_hooks=None, spot_config=None, spot_stats=None, spot_stats_samples=[],
                 )
             latest = sessions[current_pid]
@@ -1795,6 +1807,12 @@ def read_patch_log(path, pid=None):
     return attached or latest
 
 
+def proxy_identity(patch):
+    if patch is None:
+        return None
+    return {key: patch[key] for key in ("pid", "version", "build", "revision", "git_commit")}
+
+
 def _file_info(path):
     try:
         info = path.stat()
@@ -1823,7 +1841,7 @@ def inspect_game_dir(game_dir):
         summary = None
         if patch:
             hooks = patch["spot_hooks"]
-            summary = dict(pid=patch["pid"], build=patch["build"], revision=patch["revision"], watchdog=patch["watchdog"],
+            summary = dict(**proxy_identity(patch), watchdog=patch["watchdog"],
                            reverted_count=len(patch["reverted"]),
                            spot_hooks=dict(installed=hooks["installed"], watchdog=hooks["watchdog"],
                                            status="installed" if hooks["installed"] else "reported") if hooks else None)
@@ -1859,6 +1877,7 @@ def _analyze_runtime_log(log_path_or_game_dir, game_dir, op):
     op.fields.update(game_dir="<GAME_DIR>", pid=pid)
     op.stage, op.category = "parse", "config_parse_error"
     patch_log = read_patch_log(game_dir / LOG_FILE, pid) if pid is not None else None
+    op.fields["runtime_proxy"] = proxy_identity(patch_log)
     count, detail, objectives, points, ranges, movement = Counter(), [], Counter(), Counter(), [], []
     air_deployment = []
     try:

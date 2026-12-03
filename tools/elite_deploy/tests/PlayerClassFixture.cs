@@ -78,7 +78,10 @@ internal static partial class Deploy {
     static void CheckRealPlayerMod(string path) {
         var mod=new FrostyMod(path);
         var rows=mod.Resources.Where(r=>r.Type!=ModResourceType.Embedded).ToDictionary(r=>r.Name,Names);
-        Need(mod.ModDetails.Version==Version && mod.ModDetails.Title=="BF1 Player Elite Menu" &&
+        // The optional readback also covers player packages from the previous exporter.
+        bool current=mod.ModDetails.Category==ResourceCategory && mod.ModDetails.Version==Version;
+        bool previous=mod.ModDetails.Category=="Gameplay" && mod.ModDetails.Version=="1.2.0";
+        Need((current || previous) && mod.ModDetails.Title=="BF1 Player Elite Menu" &&
             rows.Count==Factions.Length*Kinds.Length,"Unexpected player package or class count.");
         var ids=new Dictionary<string,Guid>(Names) {
             {"Sentry",new Guid("0b575357-b536-45ff-bc1b-386560ae2163")},

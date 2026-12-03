@@ -1,36 +1,47 @@
-"""Build the BF1BOT public preview for Windows x64."""
+"""Build or verify a versioned BF1BOT AI Patch package for Windows x64."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import io
+import json
+import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.request import urlopen
-from zipfile import ZIP_DEFLATED, ZipFile
-
-if __package__:
-    from .elite_deploy.verify_package import MOD_TITLES, verify_pair
-else:
-    from elite_deploy.verify_package import MOD_TITLES, verify_pair
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 REPO = Path(__file__).resolve().parent.parent
-ROOT_FOLDER = "BF1BOT-AI-Patch-" + (REPO / "gui/VERSION").read_text("ascii").strip()
-PREVIEW_NAME = re.compile(r"BF1BOT-AI-Patch-v[0-9]+\.[0-9]+-r[1-9][0-9]*-preview[1-9][0-9]*")
-DEFAULT_OUT = Path.home() / "Desktop" / f"{ROOT_FOLDER}.zip"
+if not __package__:
+    sys.path.insert(0, str(REPO))
+
+from gui.release_version import CONFIG_SCHEMA_VERSION, FULL_SHA, UPSTREAM_COMPATIBILITY, build_info, manifest_build_info
+from tools.elite_deploy.verify_package import MOD_TITLES, verify_pair
+
+PROJECT = "BF1BOT AI Patch"
+CHECKSUM_NAME = "SHA256SUMS.txt"
 DEFAULT_OBJDUMP = Path(r"C:\msys64\ucrt64\bin\objdump.exe")
+BASELINE = "gui/baseline_v35.json"
 GUI_FILES = (
-    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", "gui/baseline_v35.json", "gui/VERSION",
-    "gui/launch_gui.bat", "gui/launch_gui.ps1", "gui/static/index.html", "gui/static/app.js",
-    "gui/static/styles.css", "gui/presets/v34_default.json", "gui/presets/no_mortar_infantry.json",
-    "gui/presets/vanilla_conservative.json", "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
+    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", BASELINE,
+    "gui/release_version.py", "gui/elite_resources.py", "gui/launch_gui.bat", "gui/launch_gui.ps1",
+    "gui/static/index.html", "gui/static/app.js", "gui/static/styles.css", "gui/presets/v34_default.json",
+    "gui/presets/no_mortar_infantry.json", "gui/presets/vanilla_conservative.json",
+    "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
 )
 CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
 ELITE_PLUGIN = "Frosty/Plugins/BF1EliteDeploy.dll"
 ELITE_PREPARE = "Frosty/Tools/BF1ElitePrepare.exe"
+PROXY = "files/dinput8.dll"
 ELITE_PREPARE_SCRIPTS = ("准备精英兵资源.bat", "scripts/prepare_elite.ps1")
 GAME_LAUNCHER = "启动离线游戏.bat"
 GUI_LAUNCHER = "参数控制台.bat"
+RELEASE_FILES = ("一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, "安装与回退说明.txt",
+                 "scripts/install.ps1", "scripts/uninstall.ps1")
+PATCH_FILES = ("all.json", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini")
 GUI_RUNTIME_URL = "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
 GUI_RUNTIME_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 # Digest of the sorted upstream filenames and their individual SHA-256 values.
@@ -47,10 +58,6 @@ def gui_runtime_files(local_zip: Path | None) -> dict[str, bytes]:
         raise ValueError(f"配置台运行时校验失败。请使用官方 Windows x64 嵌入包 {GUI_RUNTIME_URL}")
     with ZipFile(io.BytesIO(data)) as archive:
         return {name: archive.read(name) for name in archive.namelist()}
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest().upper()
 
 
 def verify_proxy_pe(dll_path: Path, objdump_path: Path) -> None:
@@ -77,7 +84,7 @@ def verify_proxy_pe(dll_path: Path, objdump_path: Path) -> None:
             raise AssertionError(f"Missing or mismatched export @{ordinal} {name}")
 
 
-def verify_patches(patches_path: Path, spot_ini_path: Path) -> None:
+def verify_patches(patches_path: Path, spot_ini_path: Path, expected_count: int) -> None:
     if not patches_path.is_file():
         raise FileNotFoundError(f"Missing patch table: {patches_path}")
     if not spot_ini_path.is_file():
@@ -92,8 +99,8 @@ def verify_patches(patches_path: Path, spot_ini_path: Path) -> None:
         for line in text.splitlines()
         if line.strip() and not line.strip().startswith("#") and not line.strip().startswith(";")
     ]
-    if len(active_rows) != 113:
-        raise AssertionError(f"Expected 113 active patches in {patches_path}, got {len(active_rows)}")
+    if len(active_rows) != expected_count:
+        raise AssertionError(f"Expected {expected_count} active patches in {patches_path}, got {len(active_rows)}")
 
     spot_text = spot_ini_path.read_text("utf-8")
     if "enable_auto_spot=1" not in spot_text:
@@ -125,99 +132,346 @@ def verify_release_text_files(release_dir: Path) -> None:
             raise AssertionError(f"File must use CRLF: {p}")
 
 
-def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None,
-              elite_plugin: Path | None = None, elite_mods: Path | None = None, gui_runtime: Path | None = None,
-              elite_prepare: Path | None = None) -> None:
-    patches_txt = REPO / "patches" / "bf1bot_patches.txt"
-    spot_ini = REPO / "patches" / "bf1bot_spot.ini"
-    release_dir = REPO / "release"
+def archive_folder(info: dict, development: bool = False) -> str:
+    suffix = "-development" if development else ""
+    return f"BF1BOT-AI-Patch-{info['tag']}-win-x64{suffix}"
 
-    verify_proxy_pe(proxy_dll, objdump_path)
-    verify_patches(patches_txt, spot_ini)
-    verify_release_text_files(release_dir)
 
-    folder = ROOT_FOLDER
-    if PREVIEW_NAME.fullmatch(out_path.stem) and out_path.stem != folder:
-        raise ValueError(f"发布包文件名和配置台版本不一致，当前版本的文件名为 {folder}.zip")
-    entries = {
-        f"{folder}/一键安装.bat": release_dir / "一键安装.bat",
-        f"{folder}/一键卸载还原.bat": release_dir / "一键卸载还原.bat",
-        f"{folder}/{GAME_LAUNCHER}": release_dir / GAME_LAUNCHER,
-        f"{folder}/{GUI_LAUNCHER}": release_dir / GUI_LAUNCHER,
-        f"{folder}/安装与回退说明.txt": release_dir / "安装与回退说明.txt",
-        f"{folder}/scripts/install.ps1": release_dir / "scripts" / "install.ps1",
-        f"{folder}/scripts/uninstall.ps1": release_dir / "scripts" / "uninstall.ps1",
-        f"{folder}/files/dinput8.dll": proxy_dll,
-        f"{folder}/files/bf1bot_patches.txt": patches_txt,
-        f"{folder}/files/bf1bot_spot.ini": spot_ini,
-        f"{folder}/files/bf1bot_tweaks.ini": REPO / "patches" / "bf1bot_tweaks.ini",
+def source_info(root: Path, tag: str | None, *, require_tag: bool) -> dict:
+    info = build_info(root)
+    if tag is None:
+        if require_tag:
+            raise ValueError("A release build requires --tag v<VERSION> pointing at HEAD")
+        return info
+    if tag != info["tag"]:
+        raise ValueError(f"The release tag must match VERSION exactly: {info['tag']}")
+    if not (root / ".git").exists() or not FULL_SHA.fullmatch(info["git_commit"] or ""):
+        raise ValueError("A release build requires an identified Git checkout at HEAD")
+    if info["dirty"] is not False:
+        raise ValueError("A release build requires a clean Git working tree")
+    result = subprocess.run(
+        ["git", "-c", f"safe.directory={root.as_posix()}", "-C", str(root),
+         "rev-parse", "--show-toplevel", "--verify", f"refs/tags/{tag}^{{commit}}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != 2 or Path(lines[0]).resolve() != root.resolve() or lines[1] != info["git_commit"]:
+        raise ValueError(f"Git tag {tag} must exist and point at HEAD ({info['git_commit']})")
+    return info
+
+
+def patch_metadata(root: Path) -> dict:
+    snapshot = json.loads((root / BASELINE).read_text("utf-8"))
+    table = json.loads((root / "patches/all.json").read_text("utf-8"))
+    count = len(snapshot["patches"])
+    if table["area"] != snapshot["area"] or len(table["patches"]) != count:
+        raise ValueError("Patch table area or count does not match the GUI baseline")
+    verify_patches(root / "patches/bf1bot_patches.txt", root / "patches/bf1bot_spot.ini", count)
+    return dict(upstream_compatibility=UPSTREAM_COMPATIBILITY, config_schema=CONFIG_SCHEMA_VERSION,
+                patch_baseline=snapshot["version"], patch_count=count)
+
+
+def verify_binary_versions(paths: list[Path], info: dict) -> None:
+    # Read version resources without loading project code or resolving Frosty assemblies.
+    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = """
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$paths = ConvertFrom-Json ([Console]::In.ReadToEnd())
+$versions = @(foreach ($path in $paths) {
+    $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    [PSCustomObject]@{
+        FileVersion = $v.FileVersion
+        FixedFileVersion = '{0}.{1}.{2}.{3}' -f $v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart
+        ProductVersion = $v.ProductVersion
+        Comments = $v.Comments
     }
+})
+ConvertTo-Json -InputObject $versions -Compress
+"""
+    result = subprocess.run([str(ps), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                            input=json.dumps([str(path.resolve()) for path in paths]), capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", check=True)
+    versions = json.loads(result.stdout)
+    expected = dict(FileVersion=info["windows_version"], FixedFileVersion=info["windows_version"],
+                    ProductVersion=info["version"],
+                    Comments=f"git={info['git_commit'] or 'unknown'} revision={info['revision']}")
+    for path, version in zip(paths, versions, strict=True):
+        for field, value in expected.items():
+            if version.get(field) != value:
+                raise ValueError(f"{path.name}: expected {field} {value!r}, found {version.get(field)!r}")
 
-    entries.update({f"{folder}/{name}": REPO / name for name in GUI_FILES})
-    entries[f"{folder}/files/all.json"] = REPO / "patches" / "all.json"
-    for entry, plugin in ((CONQUEST_PLUGIN, conquest_plugin), (ELITE_PLUGIN, elite_plugin)):
-        if plugin is not None:
-            if plugin.name != Path(entry).name or not plugin.is_file():
-                raise ValueError(f"Expected a compiled {Path(entry).name}")
-            entries[f"{folder}/{entry}"] = plugin
+
+def sha256_stream(stream) -> str:
+    digest = hashlib.sha256()
+    for data in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def checksum_line(archive: Path) -> str:
+    with archive.open("rb") as source:
+        return f"{sha256_stream(source)}  {archive.name}\n"
+
+
+def package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elite_plugin,
+                   elite_prepare, elite_mods, development):
+    if not development and (conquest_plugin is None or elite_plugin is None):
+        raise ValueError("Release packages require both --conquest-plugin and --elite-plugin, and the elite helper")
     if elite_prepare is not None and elite_plugin is None:
         raise ValueError("BF1ElitePrepare.exe requires BF1EliteDeploy.dll")
-    if elite_plugin is not None:
-        helper_name = Path(ELITE_PREPARE).name
-        helper = elite_prepare or elite_plugin.with_name(helper_name)
-        if helper.name != helper_name or not helper.is_file():
-            raise ValueError(f"Expected the compiled {helper_name} next to the elite plugin or via --elite-prepare")
-        entries[f"{folder}/{ELITE_PREPARE}"] = helper
-        entries.update({f"{folder}/{name}": release_dir / name for name in ELITE_PREPARE_SCRIPTS})
-    mod_entries = {f"{folder}/Frosty/Mods/{name}": name for name in MOD_TITLES}
+    if elite_plugin is not None and elite_prepare is None:
+        elite_prepare = elite_plugin.with_name(Path(ELITE_PREPARE).name)
+
+    # Copy external inputs before inspecting them so an overlapping build cannot swap a validated binary.
+    binaries = {PROXY: proxy_dll}
+    for name, path in ((CONQUEST_PLUGIN, conquest_plugin), (ELITE_PLUGIN, elite_plugin), (ELITE_PREPARE, elite_prepare)):
+        if path is not None:
+            if path.name != Path(name).name:
+                raise ValueError(f"Expected a compiled {Path(name).name}")
+            binaries[name] = path
+    entries = {}
+    for name, path in binaries.items():
+        dest = staging / Path(name).name
+        shutil.copyfile(path, dest)
+        entries[name] = dest
+    verify_proxy_pe(entries[PROXY], objdump_path)
+    verify_binary_versions(list(entries.values()), info)
+
     if elite_mods is not None:
-        verify_pair(elite_mods)
-        entries.update({entry: elite_mods / name for entry, name in mod_entries.items()})
-    runtime_entries = {f"{folder}/gui/runtime/{name}": data for name, data in gui_runtime_files(gui_runtime).items()}
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(out_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
-        for arc_name, src in entries.items():
-            zf.write(src, arc_name)
-        for arc_name, data in runtime_entries.items():
-            zf.writestr(arc_name, data)
+        mods_dir = staging / "mods"
+        mods_dir.mkdir()
+        for name in MOD_TITLES:
+            dest = mods_dir / name
+            shutil.copyfile(elite_mods / name, dest)
+            entries[f"Frosty/Mods/{name}"] = dest
+        if development:
+            verify_pair(mods_dir)
+        else:
+            verify_pair(mods_dir, expected_release=info["version"])
 
-    with ZipFile(out_path, "r") as zf:
-        bad_member = zf.testzip()
-        if bad_member is not None:
-            raise AssertionError(f"Corrupted zip entry: {bad_member}")
-        infos = zf.infolist()
-        expected_names = entries.keys() | runtime_entries.keys()
-        if len(infos) != len(expected_names) or set(zf.namelist()) != expected_names:
-            raise AssertionError("Package contents do not match the selected release files")
-        for info in infos:
-            if info.filename in runtime_entries:
-                continue
-            low = info.filename.lower()
-            forbidden = low.endswith(("bf1bot.dll", ".log")) or (low.endswith(".exe") and info.filename != f"{folder}/{ELITE_PREPARE}")
-            if forbidden or (info.file_size > 500_000 and info.filename not in mod_entries):
-                raise AssertionError(f"Forbidden or oversized archive entry: {info.filename} ({info.file_size} B)")
-            if low.count("/") == 1 and low.endswith(".dll"):
-                raise AssertionError(f"Proxy DLL must live under files/, not package root: {info.filename}")
-
-    print(f"Created: {out_path} ({out_path.stat().st_size} bytes)")
-    with ZipFile(out_path, "r") as zf:
-        for info in zf.infolist():
-            print(f"  {info.filename:48s} {info.file_size:7d} B  SHA256={sha256_bytes(zf.read(info.filename))}")
+    release = REPO / "release"
+    entries.update({name: release / name for name in RELEASE_FILES})
+    if elite_plugin is not None:
+        entries.update({name: release / name for name in ELITE_PREPARE_SCRIPTS})
+    entries.update({name: REPO / name for name in ("VERSION", *GUI_FILES)})
+    entries.update({f"files/{name}": REPO / "patches" / name for name in PATCH_FILES})
+    return entries
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=f"Build {ROOT_FOLDER}.zip")
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output zip path")
+def verified_manifest(archive: ZipFile, folder: str) -> dict:
+    """Validate identity, file layout and every payload digest before callers extract anything."""
+    manifest = json.loads(archive.read(f"{folder}/manifest.json"))
+    version = archive.read(f"{folder}/VERSION").decode("ascii").splitlines()
+    if not isinstance(manifest, dict) or len(version) != 1 or version[0] != manifest.get("version"):
+        raise ValueError("Packaged VERSION and manifest disagree")
+    if manifest.get("project") != PROJECT or type(manifest.get("development")) is not bool:
+        raise ValueError("Invalid project or development flag in manifest")
+    info = manifest_build_info(version[0], manifest)
+    if any(key not in manifest or manifest[key] != value for key, value in info.items()):
+        raise ValueError("Incomplete or inconsistent package identity in manifest")
+    if folder != archive_folder(info, manifest["development"]):
+        raise ValueError("Archive name, package directory and manifest version must match")
+
+    baseline = json.loads(archive.read(f"{folder}/{BASELINE}"))
+    table = json.loads(archive.read(f"{folder}/files/all.json"))
+    rows = archive.read(f"{folder}/files/bf1bot_patches.txt").decode("utf-8").splitlines()
+    count = sum(1 for row in rows if row.strip() and not row.lstrip().startswith(("#", ";")))
+    if (manifest.get("upstream_compatibility") != UPSTREAM_COMPATIBILITY or
+            type(manifest.get("config_schema")) is not int or manifest["config_schema"] != CONFIG_SCHEMA_VERSION or
+            manifest.get("patch_baseline") != baseline["version"] or table["area"] != baseline["area"] or
+            type(manifest.get("patch_count")) is not int or
+            not (manifest["patch_count"] == count == len(table["patches"]) == len(baseline["patches"]))):
+        raise ValueError("Manifest compatibility, schema, patch baseline or patch count is inconsistent")
+    timestamp = manifest.get("build_time_utc")
+    if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+        raise ValueError("Manifest requires a UTC build timestamp")
+    datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+
+    prefix = folder + "/"
+    names = archive.namelist()
+    if len(names) != len(set(names)) or any(not name.startswith(prefix) for name in names):
+        raise ValueError("Archive contains duplicate entries or more than one root")
+    contents = {name[len(prefix):] for name in names}
+    contents.remove("manifest.json")
+    hashes = manifest.get("files")
+    if not isinstance(hashes, dict) or hashes.keys() != contents:
+        raise ValueError("Manifest file list must contain exactly every payload file")
+    required = {"VERSION", *GUI_FILES, *RELEASE_FILES, *(f"files/{name}" for name in PATCH_FILES), PROXY}
+    if not manifest["development"]:
+        required.update((CONQUEST_PLUGIN, ELITE_PLUGIN))
+    if ELITE_PLUGIN in contents:
+        required.update((ELITE_PLUGIN, ELITE_PREPARE, *ELITE_PREPARE_SCRIPTS))
+    mods = {f"Frosty/Mods/{name}" for name in MOD_TITLES}
+    if contents & mods:
+        required.update(mods)
+    optional = {CONQUEST_PLUGIN}
+    for path in contents:
+        runtime = path.startswith("gui/runtime/")
+        if "\\" in path or ":" in path or any(part in ("", ".", "..") for part in path.split("/")):
+            raise ValueError(f"Unsafe archive path: {path}")
+        if runtime:
+            continue
+        if path not in required | optional:
+            raise ValueError(f"Unexpected archive member: {path}")
+        if path not in mods and archive.getinfo(prefix + path).file_size > 500_000:
+            raise ValueError(f"Oversized archive member: {path}")
+    if not required <= contents:
+        raise ValueError(f"Missing archive members: {sorted(required - contents)}")
+    runtime_digest = hashlib.sha256()
+    for path, expected in sorted(hashes.items()):
+        with archive.open(prefix + path) as source:
+            if sha256_stream(source) != expected:
+                raise ValueError(f"Payload SHA-256 mismatch: {path}")
+        if path.startswith("gui/runtime/"):
+            runtime_name = path.removeprefix("gui/runtime/")
+            runtime_digest.update(runtime_name.encode("ascii") + b"\0" + bytes.fromhex(expected))
+    if runtime_digest.hexdigest() != GUI_RUNTIME_CONTENTS:
+        raise ValueError("Embedded runtime differs from the pinned Windows x64 distribution")
+    return manifest
+
+
+def verify_archive(zip_path: Path) -> dict:
+    if zip_path.suffix != ".zip":
+        raise ValueError("Expected a versioned .zip archive")
+    sums = zip_path.with_name(CHECKSUM_NAME)
+    if sums.read_text("ascii") != checksum_line(zip_path):
+        raise ValueError(f"{CHECKSUM_NAME} does not match the complete ZIP and its filename")
+    with ZipFile(zip_path) as archive:
+        return verified_manifest(archive, zip_path.stem)
+
+
+def publish_file(source, dest):
+    # Windows rename and POSIX hard-link creation both fail if the destination exists.
+    if os.name == "nt":
+        os.rename(source, dest)
+    else:
+        os.link(source, dest)
+
+
+def publish_pair(staged_dir: Path, out_path: Path) -> None:
+    if not out_path.parent.exists():
+        try:
+            staged_dir.rename(out_path.parent)
+            return
+        except OSError:
+            if not out_path.parent.is_dir():
+                raise
+    checksum = out_path.with_name(CHECKSUM_NAME)
+    staged_sum = staged_dir / CHECKSUM_NAME
+    own_stat = staged_sum.stat()
+    publish_file(staged_sum, checksum)
+    try:
+        publish_file(staged_dir / out_path.name, out_path)
+    except BaseException:
+        if os.path.samestat(own_stat, checksum.lstat()):
+            checksum.unlink()
+        raise
+
+
+def staging_parent(out_path: Path) -> Path:
+    parent = out_path.parent
+    candidate = parent if parent.is_dir() else parent.parent
+    if not parent.is_relative_to(REPO.resolve()):
+        return candidate
+
+    def ignored(path):
+        result = subprocess.run(["git", "-c", f"safe.directory={REPO.as_posix()}", "-C", str(REPO),
+                                 "check-ignore", "--quiet", "--", str(path.relative_to(REPO))], check=False)
+        return result.returncode == 0
+
+    # Keep both final files and temporary build data out of Git status.
+    scratch = ".bf1bot-pack-staging"
+    if not all(ignored(p) for p in (out_path, out_path.with_name(CHECKSUM_NAME), parent / scratch)):
+        raise ValueError("Use an output directory outside the checkout or a Git-ignored directory such as out/")
+    if candidate != parent and ignored(candidate / scratch):
+        return candidate  # A new version directory can be published with a single rename.
+    return parent
+
+
+def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None,
+              elite_plugin: Path | None = None, elite_mods: Path | None = None, gui_runtime: Path | None = None,
+              elite_prepare: Path | None = None, *, tag: str | None = None, development: bool = False) -> None:
+    if development and tag is not None:
+        raise ValueError("--development and --tag cannot be combined")
+    info = source_info(REPO, tag, require_tag=not development)
+    folder = archive_folder(info, development)
+    out_path = out_path.expanduser().absolute()
+    if out_path.name != f"{folder}.zip":
+        raise ValueError(f"Expected archive filename {folder}.zip")
+    # Keep the final path component intact to protect dangling output symlinks.
+    out_path = out_path.parent.resolve() / out_path.name
+    for target in (out_path, out_path.with_name(CHECKSUM_NAME)):
+        if os.path.lexists(target):
+            raise FileExistsError(f"Release output already exists: {target}")
+
+    patches = patch_metadata(REPO)
+    verify_release_text_files(REPO / "release")
+    parent = staging_parent(out_path)
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bf1bot-pack-", dir=parent) as directory:
+        staging = Path(directory)
+        staged_pair = staging / "package"
+        staged_pair.mkdir()
+        staged_zip = staged_pair / out_path.name
+        entries = package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elite_plugin,
+                                 elite_prepare, elite_mods, development)
+        runtime = gui_runtime_files(gui_runtime)
+        with ZipFile(staged_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+            for path, source in sorted(entries.items()):
+                archive.write(source, f"{folder}/{path}")
+            for name, data in sorted(runtime.items()):
+                archive.writestr(f"{folder}/gui/runtime/{name}", data)
+        with ZipFile(staged_zip, "a", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+            hashes = {}
+            for name in archive.namelist():
+                with archive.open(name) as source:
+                    hashes[name.removeprefix(folder + "/")] = sha256_stream(source)
+            manifest = dict(project=PROJECT, **info, **patches, development=development,
+                            build_time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), files=hashes)
+            archive.writestr(f"{folder}/manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        (staged_pair / CHECKSUM_NAME).write_text(checksum_line(staged_zip), encoding="ascii", newline="\n")
+        verify_archive(staged_zip)
+        if source_info(REPO, tag, require_tag=not development) != info:
+            raise ValueError("Source version or revision changed while the archive was being built")
+        publish_pair(staged_pair, out_path)
+    print(f"Created {out_path} and {out_path.with_name(CHECKSUM_NAME)}")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="Check source version and patch metadata without building")
+    modes.add_argument("--development", action="store_true", help="Build a distinctly named local development ZIP")
+    modes.add_argument("--verify", type=Path, metavar="ZIP", help="Verify an existing ZIP and its adjacent SHA256SUMS.txt")
+    parser.add_argument("--tag", help="Exact Git release tag v<VERSION> at a clean HEAD")
+    parser.add_argument("--out", type=Path, help="Full output ZIP path in a separate directory for this release")
     parser.add_argument("--objdump", type=Path, default=DEFAULT_OBJDUMP, help="Path to objdump.exe")
-    parser.add_argument("--proxy", type=Path, default=REPO / "proxy" / "dinput8.dll", help="Compiled proxy DLL")
-    parser.add_argument("--conquest-plugin", type=Path, help="Optional compiled Frosty Editor plugin")
-    parser.add_argument("--elite-plugin", type=Path, help="Optional compiled Frosty elite deployment plugin")
-    parser.add_argument("--elite-prepare", type=Path, help="Compiled BF1ElitePrepare.exe (defaults to the plugin directory)")
-    parser.add_argument("--elite-mods", type=Path, help="Directory containing both exported elite .fbmod files")
-    parser.add_argument("--gui-runtime", type=Path, help="Local copy of the official Python x64 embeddable ZIP for offline packaging")
-    args = parser.parse_args()
-    build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin, args.elite_plugin, args.elite_mods, args.gui_runtime,
-              args.elite_prepare)
+    parser.add_argument("--proxy", type=Path, default=REPO / "proxy/dinput8.dll", help="Compiled proxy DLL")
+    parser.add_argument("--conquest-plugin", type=Path, help="Compiled BF1ConquestScore.dll")
+    parser.add_argument("--elite-plugin", type=Path, help="Compiled BF1EliteDeploy.dll")
+    parser.add_argument("--elite-prepare", type=Path, help="Compiled BF1ElitePrepare.exe (defaults to the elite plugin directory)")
+    parser.add_argument("--elite-mods", type=Path, help="Optional directory containing both exported elite .fbmod files")
+    parser.add_argument("--gui-runtime", type=Path, help="Local official Windows x64 embeddable ZIP for offline packaging")
+    args = parser.parse_args(argv)
+    try:
+        if args.verify:
+            if args.tag or args.out:
+                parser.error("--verify takes only the archive path")
+            manifest = verify_archive(args.verify)
+            print(f"Verified {args.verify.name} ({manifest['revision']}, {len(manifest['files'])} payload files)")
+        elif args.check:
+            if args.out:
+                parser.error("--check does not write an output archive")
+            info = source_info(REPO, args.tag, require_tag=False)
+            print(json.dumps(info | patch_metadata(REPO), indent=2))
+        else:
+            if not args.out:
+                parser.error("building requires --out with the versioned ZIP filename")
+            build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin, args.elite_plugin,
+                      args.elite_mods, args.gui_runtime, args.elite_prepare, tag=args.tag, development=args.development)
+    except (OSError, ValueError, KeyError, BadZipFile, subprocess.SubprocessError, AssertionError) as exc:
+        parser.exit(1, f"{exc}\n")
     return 0
 
 

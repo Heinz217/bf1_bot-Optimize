@@ -105,6 +105,15 @@ class LocalServer(ThreadingHTTPServer):
                 return result | dict(config=engine.default_config(), config_source="baseline")
             return result | dict(config=config, config_source="repo")
 
+    def diagnostic_report(self):
+        game_dir = self.game_dir
+        try:
+            patch = engine.read_patch_log(Path(game_dir) / engine.LOG_FILE) if game_dir else None
+        except (ValueError, OSError):
+            patch = None
+        versions = engine.version_metadata() | {"runtime_proxy": engine.proxy_identity(patch)}
+        return self.diagnostics.export(versions=versions)
+
     def server_close(self):
         try:
             super().server_close()
@@ -200,7 +209,8 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
         except Exception:
             proxy = dict(exists=None, needs_recompile=None)
         log.emit("server", "server_start", "Loopback server ready", stage="startup",
-                 duration_ms=diagnostics.elapsed_ms(started_at), app_version=engine.RELEASE_VERSION, baseline_rows=len(engine.baseline_rows()),
+                 duration_ms=diagnostics.elapsed_ms(started_at), app_version=engine.RELEASE_VERSION, **engine.version_metadata(),
+                 baseline_rows=len(engine.baseline_rows()),
                  python_version=platform.python_version(), os_platform=sys.platform, machine=platform.machine(),
                  port=server.server_address[1], config_source=config_source, proxy=proxy)
         server._started = True
@@ -208,7 +218,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BF1BOT-GUI/" + engine.RELEASE_VERSION.removeprefix("v")
+    server_version = "BF1BOT-GUI/" + engine.BUILD_INFO["version"]
 
     def handle_one_request(self):
         self.request_id = "req_" + uuid.uuid4().hex[:12]
@@ -421,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/app-logs":
                 return 200, self.server.diagnostics.query(**self._log_filters())
             if path == "/api/app-logs/export":
-                return 200, self.server.diagnostics.export()
+                return 200, self.server.diagnostic_report()
         if method == "DELETE" and path.startswith("/api/presets/"):
             ident = path.removeprefix("/api/presets/")
             engine.delete_preset(ident)
@@ -614,7 +624,7 @@ def main(argv=None):
             server.config_source = None
         url = f"http://{server.authority}/"
         print(f"BF1BOT GUI: {url}", flush=True)
-        print(f"BF1BOT 配置台 {engine.RELEASE_VERSION}", flush=True)
+        print(f"BF1BOT 配置台 {engine.RELEASE_VERSION} · 修订 {engine.BUILD_INFO['revision']}", flush=True)
         if args.port and args.port != server.server_address[1]:
             print(f"端口 {args.port} 已被占用。请使用上方网址打开本次配置台，已有的浏览器标签仍指向原端口。", flush=True)
         if not args.no_browser:

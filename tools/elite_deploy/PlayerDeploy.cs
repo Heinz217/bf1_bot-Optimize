@@ -137,11 +137,11 @@ internal static partial class Deploy {
         try {
             foreach(var card in cards) {staged.Add(card.Entry); am.ModifyEbx(card.Entry.Name,card.Asset);}
             new FrostyProject().WriteToMod(tmp,new ModSettings {Title="BF1 Player Elite Menu",Author="BF1 Bot Patch",
-                Category="Gameplay",Version=Version,Description="Five stock elite classes in the deployment class row, each with its original faction loadout."},
+                Category=ResourceCategory,Version=Version,Description="Five stock elite classes in the deployment class row, each with its original faction loadout."},
                 false,CancellationToken.None);
             var mod=new FrostyMod(tmp);
             var rows=mod.Resources.Where(r=>r.Type!=ModResourceType.Embedded).ToDictionary(r=>r.Name,Names);
-            Need(mod.NewFormat && mod.GameVersion==App.FileSystem.Head && mod.ModDetails.Version==Version &&
+            Need(mod.NewFormat && mod.GameVersion==App.FileSystem.Head && mod.ModDetails.Version==Version && mod.ModDetails.Category==ResourceCategory &&
                 rows.Count==cards.Count && rows.Values.All(r=>r.Type==ModResourceType.Ebx && r.IsModified &&
                     !r.IsAdded && !r.HasHandler && !r.AddedBundles.Any()),"玩家包应仅含现有阵营的原版精英职业。");
             foreach(var card in cards) {

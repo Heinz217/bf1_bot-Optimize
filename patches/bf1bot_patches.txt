@@ -1,4 +1,4 @@
-# BF1BOT v0.3 / v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY
+# Target BF1BOT v0.3 / patch baseline v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY
 
 # ---- v2 基础 (32) ----
 0x227800 | 00 00 00 00 | 00 00 BE 42 | 自建常量池槽0 = 95.0f，供 P1 重定向（.text 尾部填充区，稳定全 0）

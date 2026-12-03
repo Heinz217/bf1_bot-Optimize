@@ -16,10 +16,9 @@ using FrostySdk.Ebx;
 using FrostySdk.IO;
 using FrostySdk.Managers;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 [assembly: PluginDisplayName("BF1 Elite Deployment")]
 [assembly: PluginAuthor("BF1 Bot Patch")]
-[assembly: PluginVersion("1.2.0")]
+[assembly: PluginVersion(BF1Bot.ReleaseInfo.Version)]
 [assembly: PluginValidForProfile((int)ProfileVersion.Battlefield1)]
 [assembly: RegisterMenuExtension(typeof(BF1EliteDeploy.Menu))]
 
@@ -54,7 +53,8 @@ public sealed class Menu : MenuExtension {
 }
 
 internal static partial class Deploy {
-    internal const string Version = "1.2.0";
+    internal const string Version = BF1Bot.ReleaseInfo.Version;
+    internal const string ResourceCategory = "BF1BOT Elite Resources";
     internal const string Soldier = "Gameplay/Characters/Soldiers/MpSoldier";
     internal const string PostSpawn = "Gameplay/Characters/Soldiers/MPSoldier_PostSpawnInputRestriction";
     internal const string Gameplay = "Gameplay/Characters/Soldiers/MPSoldier_GameplayPrefab";
@@ -381,11 +381,11 @@ internal static partial class Deploy {
                 foreach(int id in pair.Value) pair.Key.AddToBundle(id);
             }
             progress("导出 BF1 模组资源",90);
-            var settings=new ModSettings {Title="BF1 Bot Elite Deployment",Author="BF1 Bot Patch",Category="Gameplay",Version=Version,
+            var settings=new ModSettings {Title="BF1 Bot Elite Deployment",Author="BF1 Bot Patch",Category=ResourceCategory,Version=Version,
                 Description="Server field-kit equipment on assignment of the owning bot's private multiplayer soldier blueprint."};
             new FrostyProject().WriteToMod(tmp,settings,false,CancellationToken.None);
             var mod=new FrostyMod(tmp);
-            Need(mod.NewFormat && mod.GameVersion==App.FileSystem.Head && mod.ModDetails.Version==Version,"精英兵包不是当前游戏或导出器版本。");
+            Need(mod.NewFormat && mod.GameVersion==App.FileSystem.Head && mod.ModDetails.Version==Version && mod.ModDetails.Category==ResourceCategory,"精英兵包不是当前游戏或导出器版本。");
             var files=mod.Resources.Where(r=>r.Type!=ModResourceType.Embedded).ToList();
             Need(files.Count==copies.Length+p.OriginalEdits.Count+bundleOnly.Count && files.All(r=>!r.HasHandler),"精英兵包资源列表与原版改动范围不符。");
             foreach(var e in bundleOnly.Keys) {

@@ -112,6 +112,11 @@ code {
   white-space: nowrap;
 }
 
+#appLogBuildMeta {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 .brand-emblem {
   width: 36px;
   height: 36px;

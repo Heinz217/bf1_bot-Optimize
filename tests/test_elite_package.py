@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from gui.elite_resources import RELEASE_CATEGORY
 from tools import pack_release
 from tools.elite_deploy.verify_package import verify_pair
 
@@ -40,8 +41,8 @@ def record(kind=1, index=0, name=b"gameplay/test", data=DATA, fmt=5):
     return row
 
 
-def fbmod(title, *, version=b"1.2.0", head=156695147, profile=b"bf1", fmt=5, rows=None, blobs=(DATA,)):
-    details = [title, b"BF1 Bot Patch", b"Gameplay", version, b"Description"]
+def fbmod(title, *, version=b"1.2.0", category=b"Gameplay", head=156695147, profile=b"bf1", fmt=5, rows=None, blobs=(DATA,)):
+    details = [title, b"BF1 Bot Patch", category, version, b"Description"]
     if fmt >= 5:
         details.append(b"")  # Mod page link.
     rows = [record(fmt=fmt)] if rows is None else rows
@@ -94,6 +95,39 @@ class ElitePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "title"):
             verify_pair(self.root)
 
+    def test_project_resource_pair_uses_exact_release_identity(self):
+        category = RELEASE_CATEGORY.encode("ascii")
+        for version in (b"0.3.0-beta.1", b"1.0.0", b"1.2.0", b"2.0.1-rc.10+sdk.4"):
+            with self.subTest(version=version):
+                self.ai.write_bytes(fbmod(AI_TITLE, category=category, version=version))
+                self.player.write_bytes(fbmod(PLAYER_TITLE, category=category, version=version))
+                verify_pair(self.root, expected_release=version.decode("ascii"))
+                with self.assertRaisesRegex(ValueError, "expected elite mods from project release"):
+                    verify_pair(self.root, expected_release="1.3.0")
+        for ai_version, player_version in ((b"1.2.0", b"1.2.0+rebuild"), (b"0.3.0-beta.1", b"0.3.0-beta.2")):
+            self.ai.write_bytes(fbmod(AI_TITLE, category=category, version=ai_version))
+            self.player.write_bytes(fbmod(PLAYER_TITLE, category=category, version=player_version))
+            with self.assertRaisesRegex(ValueError, "different exporter versions"):
+                verify_pair(self.root)
+        for invalid in (b"1.0", b"01.2.3", b"0.3.0-beta.01", b"v1.2.3", b"1.2.0 "):
+            with self.subTest(invalid=invalid):
+                self.ai.write_bytes(fbmod(AI_TITLE, category=category, version=invalid))
+                with self.assertRaisesRegex(ValueError, "invalid elite project release"):
+                    verify_pair(self.root)
+        self.ai.write_bytes(fbmod(AI_TITLE, version=b"1.2"))
+        self.player.write_bytes(fbmod(PLAYER_TITLE, category=category))
+        with self.assertRaisesRegex(ValueError, "different exporter versions"):
+            verify_pair(self.root)
+        self.player.write_bytes(fbmod(PLAYER_TITLE))
+        verify_pair(self.root)
+        with self.assertRaisesRegex(ValueError, "expected elite mods from project release"):
+            verify_pair(self.root, expected_release="1.2.0")
+        self.ai.write_bytes(fbmod(AI_TITLE, category=b""))
+        verify_pair(self.root)
+        self.ai.write_bytes(fbmod(AI_TITLE, category=b"Other"))
+        with self.assertRaisesRegex(ValueError, "unknown elite mod category"):
+            verify_pair(self.root)
+
     def test_truncated_metadata_manifest_and_resources_fail_before_use(self):
         good = self.ai.read_bytes()
         manifest = struct.unpack_from("<q", good, 12)[0]
@@ -131,31 +165,38 @@ class ElitePackageTests(unittest.TestCase):
         verify_pair(self.root)
 
     def test_release_preserves_existing_output_and_optional_mods(self):
-        out = self.root / "release.zip"
+        folder = pack_release.archive_folder(pack_release.build_info(pack_release.REPO), development=True)
+        out = self.root / (folder + ".zip")
         out.write_bytes(b"previous release")
         proxy = self.root / "dinput8.dll"
         proxy.write_bytes(b"test-only proxy")
         self.player.unlink()
         with (patch.object(pack_release, "verify_proxy_pe"), patch.object(pack_release, "verify_patches"),
-              patch.object(pack_release, "verify_release_text_files"),
+              patch.object(pack_release, "verify_binary_versions"), patch.object(pack_release, "verify_release_text_files"),
               patch.object(pack_release, "gui_runtime_files", return_value={}) as runtime,
+              patch.object(pack_release, "GUI_RUNTIME_CONTENTS", hashlib.sha256(b"").hexdigest()),
               redirect_stdout(io.StringIO())):
-            with self.assertRaises(FileNotFoundError):
-                pack_release.build_zip(out, proxy, proxy, elite_mods=self.root)
+            with self.assertRaises(FileExistsError):
+                pack_release.build_zip(out, proxy, proxy, elite_mods=self.root, development=True)
             self.assertEqual(out.read_bytes(), b"previous release")
+            out.unlink()
+            with self.assertRaises(FileNotFoundError):
+                pack_release.build_zip(out, proxy, proxy, elite_mods=self.root, development=True)
             self.player.write_bytes(fbmod(PLAYER_TITLE, version=b"1.0"))
             with self.assertRaisesRegex(ValueError, "older"):
-                pack_release.build_zip(out, proxy, proxy, elite_mods=self.root)
-            self.assertEqual(out.read_bytes(), b"previous release")
+                pack_release.build_zip(out, proxy, proxy, elite_mods=self.root, development=True)
+            self.assertFalse(out.exists())
+            self.assertFalse((self.root / pack_release.CHECKSUM_NAME).exists())
             runtime.assert_not_called()
-            pack_release.build_zip(out, proxy, proxy)
+            pack_release.build_zip(out, proxy, proxy, development=True)
             with ZipFile(out) as archive:
                 self.assertFalse(any(name.endswith(".fbmod") for name in archive.namelist()))
             self.player.write_bytes(fbmod(PLAYER_TITLE))
-            pack_release.build_zip(out, proxy, proxy, elite_mods=self.root)
-            with ZipFile(out) as archive:
+            with_mods = self.root / "with-mods" / out.name
+            pack_release.build_zip(with_mods, proxy, proxy, elite_mods=self.root, development=True)
+            with ZipFile(with_mods) as archive:
                 for path in (self.ai, self.player):
-                    self.assertEqual(archive.read(f"{pack_release.ROOT_FOLDER}/Frosty/Mods/{path.name}"), path.read_bytes())
+                    self.assertEqual(archive.read(f"{folder}/Frosty/Mods/{path.name}"), path.read_bytes())
 
 
 if __name__ == "__main__":

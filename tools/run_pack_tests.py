@@ -1,6 +1,5 @@
 """Exercise the actual release ZIP against isolated fake game directories on Windows."""
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -11,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
-from pack_release import (CONQUEST_PLUGIN, ELITE_PLUGIN, ELITE_PREPARE, ELITE_PREPARE_SCRIPTS,
-                          GAME_LAUNCHER, GUI_LAUNCHER, GUI_FILES, GUI_RUNTIME_CONTENTS, PREVIEW_NAME, verify_pair)
+from pack_release import (CONQUEST_PLUGIN, ELITE_PLUGIN, ELITE_PREPARE, GAME_LAUNCHER, PROXY, verify_archive,
+                          verify_binary_versions, verify_pair)
 
 INSTALL = "一键安装.bat"
 UNINSTALL = "一键卸载还原.bat"
@@ -43,7 +42,7 @@ def bat(package, name, code, message, in_game=False):
         package, code, message)
 
 
-def check_portable_gui(package):
+def check_portable_gui(package, manifest):
     system32 = Path(os.environ["SystemRoot"]) / "System32"
     env = os.environ | {"PATH": str(system32), "BF1BOT_LOG_DIR": str(package.parent / "gui-logs")}
     log = package.parent / "gui-start.txt"
@@ -60,7 +59,12 @@ def check_portable_gui(package):
                     url = ready.group().decode("ascii")
                     with urlopen(url + "api/schema", timeout=5) as response:
                         schema = json.load(response)
-                        assert schema["baseline_rows"] == 113 and schema["release"] == package.name.removeprefix("BF1BOT-AI-Patch-")
+                        assert schema["baseline_rows"] == manifest["patch_count"]
+                        assert schema["release"] == manifest["tag"]
+                        for key in ("config_schema", "patch_baseline", "upstream_compatibility"):
+                            assert schema[key] == manifest[key], key
+                        for key in ("version", "channel", "git_commit", "revision", "dirty", "windows_version"):
+                            assert schema["build"][key] == manifest[key], key
                     with urlopen(url + "api/app-logs?event=server_start", timeout=5) as response:
                         events = json.load(response)["events"]
                     assert any(row.get("python_version") == "3.14.10" for row in events), events
@@ -79,34 +83,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip_path", type=Path)
     args = parser.parse_args()
-    names = {INSTALL, UNINSTALL, GAME_LAUNCHER, GUI_LAUNCHER, "安装与回退说明.txt", "scripts/install.ps1",
-             "scripts/uninstall.ps1", "files/all.json", *GUI_FILES, *("files/" + x for x in FILES)}
-
+    manifest = verify_archive(args.zip_path)
+    names = set(manifest["files"]) | {"manifest.json"}
+    package = args.zip_path.stem
     with ZipFile(args.zip_path) as z, TemporaryDirectory(prefix="bf1bot-pack-") as workspace:
         root = Path(workspace)
-        package = z.namelist()[0].split("/")[0]
         archive_entries = set(z.namelist())
-        runtime_prefix = f"{package}/gui/runtime/"
-        runtime_entries = sorted(name for name in archive_entries if name.startswith(runtime_prefix))
-        contents = hashlib.sha256()
-        for name in runtime_entries:
-            leaf = name.removeprefix(runtime_prefix)
-            contents.update(leaf.encode("ascii") + b"\0" + hashlib.sha256(z.read(name)).digest())
-            names.add(f"gui/runtime/{leaf}")
-        assert contents.hexdigest() == GUI_RUNTIME_CONTENTS, "Embedded runtime differs from the official Windows x64 distribution"
-        for plugin in (CONQUEST_PLUGIN, ELITE_PLUGIN):
-            if f"{package}/{plugin}" in archive_entries:
-                names.add(plugin)
-        if ELITE_PLUGIN in names:
-            names.update((ELITE_PREPARE, *ELITE_PREPARE_SCRIPTS))
-        elite_mod_entries = {f"{package}/{mod}" for mod in ELITE_MODS}
-        if elite_mod_entries <= archive_entries:
-            names.update(ELITE_MODS)
-        assert PREVIEW_NAME.fullmatch(package), package
-        if PREVIEW_NAME.fullmatch(args.zip_path.stem):
-            assert package == args.zip_path.stem, (package, args.zip_path.stem)
-        assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
-        assert z.testzip() is None
+        runtime_entries = {name for name in archive_entries if name.startswith(f"{package}/gui/runtime/")}
+        elite_mod_entries = {f"{package}/{name}" for name in ELITE_MODS}
         for member in z.infolist():
             if member.filename in runtime_entries:
                 continue
@@ -127,14 +111,17 @@ def main():
                 assert not re.search(leak_pattern, text), member.filename
         z.extractall(root)
         unpacked = root / package
+        binaries = [unpacked / name for name in (PROXY, CONQUEST_PLUGIN, ELITE_PLUGIN, ELITE_PREPARE) if name in names]
+        verify_binary_versions(binaries, manifest)
         if ELITE_PREPARE in names:
             run([str(unpacked / ELITE_PREPARE), "--help"], unpacked, 0, "--output")
         if elite_mod_entries <= archive_entries:
-            verify_pair(unpacked / "Frosty/Mods")
-        check_portable_gui(unpacked)
+            expected = None if manifest["development"] else manifest["version"]
+            verify_pair(unpacked / "Frosty/Mods", expected_release=expected)
+        check_portable_gui(unpacked, manifest)
         print("PASS 无系统 Python 的双击启动入口与配置台首页接口")
         src = {name: (unpacked / "files" / name).read_bytes() for name in FILES}
-        assert sum(line.startswith(b"0x") for line in src["bf1bot_patches.txt"].splitlines()) == 113
+        assert sum(line.startswith(b"0x") for line in src["bf1bot_patches.txt"].splitlines()) == manifest["patch_count"]
 
         def game(name):
             path = root / name

@@ -29,10 +29,10 @@ class DiagnosticLogTests(unittest.TestCase):
         self.assertIsNone(getattr(logs, "UTC", None))
 
     def test_default_and_overridden_directories_utf8_and_schema(self):
-        with patch.dict(os.environ, {"BF1BOT_LOG_DIR": ""}):
+        with patch.object(os, "environ", os.environ | {"BF1BOT_LOG_DIR": ""}):
             logger = logs.DiagnosticLog(repo=self.root)
         self.assertTrue(self.directory.is_dir())
-        with patch.dict(os.environ, {"BF1BOT_LOG_DIR": str(self.root / "from-env")}):
+        with patch.object(os, "environ", os.environ | {"BF1BOT_LOG_DIR": str(self.root / "from-env")}):
             self.assertEqual(logs.DiagnosticLog(repo=self.root).directory, self.root / "from-env")
             self.assertEqual(logs.DiagnosticLog(self.directory).directory, self.directory)
         with logs.bind(logger, request_id="req_0123456789ab"):
@@ -51,8 +51,8 @@ class DiagnosticLogTests(unittest.TestCase):
 
     def test_recursive_privacy_error_chain_and_bounded_fields(self):
         game = self.root / "custom-private-install"
-        with patch.dict(os.environ, {"USERNAME": "SensitiveUser", "USER": "SensitiveUser",
-                                      "COMPUTERNAME": "LOCAL-DEVICE", "PRIVATE_TEST_ENV": "env-value"}):
+        with patch.object(os, "environ", os.environ | {"USERNAME": "SensitiveUser", "USER": "SensitiveUser",
+                                                       "COMPUTERNAME": "LOCAL-DEVICE", "PRIVATE_TEST_ENV": "env-value"}):
             logger = logs.DiagnosticLog(self.directory, repo=self.root)
         values = [
             r"C:\Users\secret_alice\Games\BF1", r"C:\\Users\\escaped_alice\\Games\\BF1",

@@ -1048,7 +1048,7 @@ function renderSpotAndModTab() {
   eliteCard.innerHTML = `
     <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">玩家在游戏部署界面的职业栏中选择精英兵，与突击兵、医疗兵等常规职业同一排。修改开关后点「一键部署」。</p></div></div>
     <details class="fold"><summary>首次准备 Frosty 资源方案</summary>
-      <p>双击补丁包顶层的「准备精英兵资源.bat」查看准备步骤。使用配套的 1.2.0 资源，在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组和顺序。</p>
+      <p>双击补丁包顶层的「准备精英兵资源.bat」生成本版资源。在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组和顺序。沿用旧资源时，仅开人机需要旧资源 1.1.0 或更高，玩家菜单需要旧资源 1.2.0 或更高。同时开启时，两个包必须出自同一版导出器。</p>
       <ul><li>只开人机时，给 <code>BF1Bot-Elite-AI</code> 追加 <code>BF1-Bot-Elite-Deploy.fbmod</code>。</li>
       <li>只开玩家时，给 <code>BF1Bot-Elite-Player</code> 追加 <code>BF1-Player-Elite-Menu.fbmod</code>。</li>
       <li>同时开启时，给 <code>BF1Bot-Elite-Both</code> 追加两个包。</li></ul>
@@ -1451,7 +1451,7 @@ function renderCaveAndDiff() {
     const eliteChanges = Object.entries(p.config.elite_kits).filter(([k, v]) => v !== app.schema.default_config.elite_kits[k]);
     diffDetail.innerHTML = chips.length
       ? chips.join("")
-      : `<span class="muted">当前补丁表与 ${escapeHtml(app.schema.version)} ${app.schema.baseline_rows} 条标准基线逐字节一致。</span>`;
+      : `<span class="muted">当前补丁表与补丁基线 ${escapeHtml(app.schema.patch_baseline)} 的 ${app.schema.baseline_rows} 条记录逐字节一致。</span>`;
     for (const [key, value] of eliteChanges) {
       const chip = document.createElement("span");
       chip.className = "rva-chip";
@@ -1542,9 +1542,14 @@ function renderGameInspection() {
     const ss = pl.spot_stats
       ? `总计 ${pl.spot_stats.total}（步 ${pl.spot_stats.infantry} / 车 ${pl.spot_stats.vehicle} / AA ${pl.spot_stats.aa}）`
       : "暂无采样";
-    const version = pl.revision ? "revision " + pl.revision : pl.version || "build " + (pl.build ?? "?");
+    const version = [
+      pl.version && `版本 ${pl.version}`,
+      pl.revision && `修订 ${pl.revision}`,
+      pl.build != null && `build ${pl.build}`,
+    ].filter(Boolean).join(" · ") || "版本未记录";
     logBox.innerHTML = `
       <div><strong>最新代理日志（PID ${escapeHtml(pl.pid ?? "?")} · ${escapeHtml(version)}）</strong></div>
+      ${pl.git_commit ? `<div>代理 Git 提交 <code>${escapeHtml(pl.git_commit)}</code></div>` : ""}
       <div>Watchdog：<code>${escapeHtml(wd)}</code> · 还原告警：<code>${pl.reverted.length}</code></div>
       <div>标记钩子：<code>${escapeHtml(sh)}</code> · 引擎：<code>${escapeHtml(pl.spot_engine || "—")}</code></div>
       <div>生效参数：<code>${escapeHtml(sc)}</code></div>
@@ -1659,7 +1664,7 @@ function renderLogVerification(res) {
       sub: mv.stall_median_seconds != null ? `中位 ${mv.stall_median_seconds.toFixed(2)} s` : "无卡死记录",
     },
     {
-      label: "v3.4 翻越接受 / 绕路",
+      label: "翻越接受 / 绕路",
       value: mv.vault ? `${mv.vault.accepted ?? 0} / ${mv.vault.detours ?? 0}` : "—",
       sub: mv.vault
         ? `${mv.vault.vault_ratio != null ? `翻越占 ${(mv.vault.vault_ratio * 100).toFixed(1)}% · ` : ""}${mv.vault.candidate_to_accept?.median_seconds != null ? `候选→接受中位 ${(mv.vault.candidate_to_accept.median_seconds * 1000).toFixed(0)} ms` : `候选 ${mv.vault.candidates ?? 0}`}`
@@ -1956,7 +1961,7 @@ function bindEvents() {
     app.config = deepClone(app.schema.default_config);
     renderAllControls();
     schedulePreview();
-    toast(`已恢复 ${app.schema.version} 默认配置`);
+    toast(`已恢复补丁基线 ${app.schema.patch_baseline} 的默认配置`);
   });
   document.getElementById("btnSaveRepo").addEventListener("click", saveToRepo);
   document.getElementById("btnSaveRepoSecondary").addEventListener("click", saveToRepo);
@@ -2183,7 +2188,10 @@ async function init() {
 
     document.title = `BF1BOT AI 配置台 · ${schema.release}`;
     document.getElementById("brandSub").textContent =
-      `配置台 ${schema.release} · ${schema.baseline_rows} 条热补丁 · 适配 BF1BOT v0.3`;
+      `配置台 ${schema.release} · 修订 ${schema.build.revision}`;
+    document.getElementById("appLogBuildMeta").textContent =
+      `配置台 ${schema.release} · Git 提交 ${schema.build.git_commit || "未记录"} · 修订 ${schema.build.revision}\n` +
+      `适配 ${schema.upstream_compatibility} · 补丁基线 ${schema.patch_baseline}（${schema.baseline_rows} 条） · 配置格式 ${schema.config_schema}`;
     const destination = app.configDir === "files" ? "补丁包" : "仓库";
     document.getElementById("btnSaveRepo").textContent = "保存到" + destination;
     document.getElementById("btnSaveRepoSecondary").textContent = `仅保存到${destination} ${app.configDir}/`;

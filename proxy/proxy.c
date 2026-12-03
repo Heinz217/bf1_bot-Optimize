@@ -1,4 +1,4 @@
-// dinput8.dll proxy loader + byte patcher for BF1BOT mod (v3.4.2)
+// dinput8.dll proxy loader + byte patcher for BF1BOT mod
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
@@ -23,6 +23,12 @@ typedef int (WINAPI *PFN_MessageBoxW)(HWND, LPCWSTR, LPCWSTR, UINT);
 #define PATH_CAP 32768
 #ifndef BF1BOT_PATCH_REV
 #define BF1BOT_PATCH_REV unknown
+#endif
+#ifndef BF1BOT_PRODUCT_VERSION
+#define BF1BOT_PRODUCT_VERSION "unknown"
+#endif
+#ifndef BF1BOT_GIT_COMMIT
+#define BF1BOT_GIT_COMMIT "unknown"
 #endif
 #define PATCH_STRING_INNER(value) #value
 #define PATCH_STRING(value) PATCH_STRING_INNER(value)
@@ -94,7 +100,8 @@ static bool append_log(const WCHAR *path, const char *buf, DWORD length) {
 }
 
 static void plog(const char *fmt, ...) {
-  char buf[1280];
+  /* The attach line includes the complete SemVer build metadata. */
+  char buf[1280 + sizeof(BF1BOT_PRODUCT_VERSION)];
   SYSTEMTIME st;
   GetLocalTime(&st);
   int n = snprintf(buf, sizeof(buf) - 2, "[%02u:%02u:%02u.%03u pid=%lu] ",
@@ -3286,7 +3293,8 @@ static void init_mod(void) {
     OutputDebugStringW(L"BF1BOT: proxy path unavailable; System32 passthrough");
     return;
   }
-  plog("=== dinput8 proxy attach revision=%s ===",PATCH_STRING(BF1BOT_PATCH_REV));
+  plog("=== dinput8 proxy attach revision=%s version=%s commit=%s ===",
+       PATCH_STRING(BF1BOT_PATCH_REV), BF1BOT_PRODUCT_VERSION, BF1BOT_GIT_COMMIT);
 
   HMODULE pinned = NULL;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

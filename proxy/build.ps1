@@ -10,25 +10,33 @@ if (-not (Test-Path -LiteralPath $Gcc)) {
     if ($cand) { $Gcc = $cand.Source } else { throw "gcc not found: $Gcc" }
 }
 $Gcc = (Resolve-Path -LiteralPath $Gcc).Path
-$objdump = Join-Path (Split-Path -Parent $Gcc) "objdump.exe"
-if (-not (Test-Path -LiteralPath $objdump)) {
-    throw "objdump not found: $objdump"
+$toolDirectory = Split-Path -Parent $Gcc
+$objdump = Join-Path $toolDirectory "objdump.exe"
+$windres = Join-Path $toolDirectory "windres.exe"
+foreach ($tool in @($objdump, $windres)) {
+    if (-not (Test-Path -LiteralPath $tool)) { throw "Binutils tool not found: $tool" }
 }
-Push-Location $PSScriptRoot
+. (Join-Path $PSScriptRoot '..\tools\component_version.ps1')
+$info = Get-ComponentBuildInfo
+$tempDir = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ("bf1-proxy-" + [Guid]::NewGuid().ToString('N')))).FullName
+$header = Join-Path $tempDir 'bf1bot_build.h'
+$resource = Join-Path $tempDir 'version.o'
+$compilerPath = $env:PATH
+Push-Location -LiteralPath $PSScriptRoot
 try {
-    $revision = 'unknown'
-    $repoRoot = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
-    $safeRoot = 'safe.directory=' + $repoRoot.Replace('\','/')
-    if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
-        $gitRevision = & git -c $safeRoot -C $repoRoot rev-parse --short=12 HEAD
-        if ($LASTEXITCODE -eq 0 -and $gitRevision -match '^[0-9a-f]{12,40}$') {
-            $revision = $gitRevision
-            # Source edits to the proxy distinguish local builds of the same commit.
-            $changes = & git -c $safeRoot -C $repoRoot status --porcelain -- proxy/
-            if ($changes) { $revision += '-dirty' }
-        }
-    }
-    & $Gcc -O2 -Wall -Wextra -Wno-cast-function-type -shared -static -static-libgcc '-mcrtdll=ucrtbase' "-DBF1BOT_PATCH_REV=$revision" -o $Out proxy.c repair.S dinput8.def
+    $env:PATH = "$toolDirectory;$compilerPath"
+    $defines = @"
+#define BF1BOT_PATCH_REV $($info.revision)
+#define BF1BOT_GIT_COMMIT "$($info.git_commit)"
+#define BF1BOT_PRODUCT_VERSION "$($info.version)"
+#define BF1BOT_FILE_VERSION $($info.windows_version.Replace('.', ','))
+#define BF1BOT_FILE_VERSION_TEXT "$($info.windows_version)"
+#define BF1BOT_BUILD_COMMENT "git=$($info.git_commit) revision=$($info.revision)"
+"@
+    [IO.File]::WriteAllText($header, $defines, [Text.Encoding]::ASCII)
+    & $windres -I $tempDir -i version.rc -O coff -o $resource
+    if ($LASTEXITCODE -ne 0) { throw "windres exited with $LASTEXITCODE" }
+    & $Gcc -O2 -Wall -Wextra -Wno-cast-function-type -shared -static -static-libgcc '-mcrtdll=ucrtbase' -include $header -o $Out proxy.c repair.S dinput8.def $resource
     if ($LASTEXITCODE -ne 0) { throw "gcc exited with $LASTEXITCODE" }
 
     $pe = & $objdump -p $Out
@@ -60,4 +68,10 @@ try {
     $outSize = (Get-Item -LiteralPath $outPath).Length
     Write-Host "built $outPath ($outSize bytes)"
     foreach ($dll in $deps) { Write-Host "DLL Name: $dll" }
-} finally { Pop-Location }
+} finally {
+    Pop-Location
+    $env:PATH = $compilerPath
+    [IO.File]::Delete($header)
+    [IO.File]::Delete($resource)
+    [IO.Directory]::Delete($tempDir)
+}

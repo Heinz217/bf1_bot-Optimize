@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\component_version.ps1')
 $editor = (Resolve-Path -LiteralPath $FrostyDirectory).Path
 $framework = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $refs = @(
@@ -15,9 +16,14 @@ $refs = @(
 $folder = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $output = Join-Path $folder 'BF1EliteDeploy.dll'
 $sources = Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' -File | Sort-Object Name | Select-Object -ExpandProperty FullName
-& "$framework\csc.exe" /nologo /target:library /platform:x64 "/out:$output" @refs @sources
-if ($LASTEXITCODE -ne 0) { throw "C# compiler failed ($LASTEXITCODE)" }
-$helper = Join-Path $folder 'BF1ElitePrepare.exe'
-& "$framework\csc.exe" /nologo /target:exe /platform:x64 "/out:$helper" "/reference:$output" @refs (Join-Path $PSScriptRoot 'prepare\Program.cs')
-if ($LASTEXITCODE -ne 0) { throw "C# helper compiler failed ($LASTEXITCODE)" }
+$assemblyInfo = New-AssemblyVersionSource
+try {
+    & "$framework\csc.exe" /nologo /target:library /platform:x64 "/out:$output" @refs $assemblyInfo @sources
+    if ($LASTEXITCODE -ne 0) { throw "C# compiler failed ($LASTEXITCODE)" }
+    $helper = Join-Path $folder 'BF1ElitePrepare.exe'
+    & "$framework\csc.exe" /nologo /target:exe /platform:x64 "/out:$helper" "/reference:$output" @refs $assemblyInfo (Join-Path $PSScriptRoot 'prepare\Program.cs')
+    if ($LASTEXITCODE -ne 0) { throw "C# helper compiler failed ($LASTEXITCODE)" }
+} finally {
+    [IO.File]::Delete($assemblyInfo)
+}
 Get-Item -LiteralPath $output, $helper

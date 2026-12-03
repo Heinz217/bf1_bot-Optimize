@@ -22,6 +22,8 @@ import traceback
 from urllib.parse import unquote
 import uuid
 
+from gui.release_version import FULL_SHA
+
 _REPO_ABSOLUTE = Path(__file__).absolute().parent.parent
 REPO = Path(__file__).resolve().parent.parent
 TEXT_FILE = "bf1bot_gui.log"
@@ -73,6 +75,7 @@ _IDENTITY_ASSIGNMENT = re.compile(
 )
 _HOME = re.compile(r"(?P<prefix>[/\\]+(?:users|home)[/\\]+)(?!<USER>)[^/\\<>\r\n]+", re.I)
 _HEX_BLOB = re.compile(r"(?i)\b(?:[0-9a-f]{2}[ ,\t]+){23,}[0-9a-f]{2}\b|\b(?:0x)?[0-9a-f]{64,}\b")
+_BUILD_FIELDS = {"git_commit": FULL_SHA, "windows_version": re.compile(r"(?:[0-9]{1,5}\.){3}0")}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _URL_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
@@ -242,7 +245,12 @@ class Sanitizer:
                             key.isupper() and self.env_assignment and self.env_assignment.fullmatch(key + "=")):
                         continue
                     name = key if depth == 0 and key in _ENVELOPE else self._text(key, paths, 100)
-                    result[name] = child if name == "level" and child in LEVELS else walk(child, depth + 1)
+                    # A Git SHA-256 object ID and a dotted Windows resource version
+                    # resemble a hex dump and an IPv4 address in unstructured text.
+                    if name in _BUILD_FIELDS and isinstance(child, str) and _BUILD_FIELDS[name].fullmatch(child):
+                        result[name] = child
+                    else:
+                        result[name] = child if name == "level" and child in LEVELS else walk(child, depth + 1)
                 return result
             if isinstance(item, (list, tuple)):
                 return [walk(child, depth + 1) for child in item[:32] if remaining > 0]
@@ -443,11 +451,16 @@ class DiagnosticLog:
                 except (ValueError, RecursionError):
                     continue
 
-    def export(self):
+    def export(self, *, versions=None):
         report = self.query(limit=MAX_EVENTS)
-        return dict(filename="bf1bot_gui_diagnostics.txt", generated_at=utc_timestamp(), session_id=self.session_id,
-                    summary=report["counts"] | {"included": len(report["events"])},
-                    text="\n".join(map(_human, reversed(report["events"]))))
+        output = dict(filename="bf1bot_gui_diagnostics.txt", generated_at=utc_timestamp(), session_id=self.session_id,
+                      summary=report["counts"] | {"included": len(report["events"])})
+        lines = []
+        if versions is not None:
+            output["versions"] = self.sanitizer.clean(versions)
+            lines.append("BF1BOT 版本信息 " + _json(output["versions"]))
+        lines.extend(map(_human, reversed(report["events"])))
+        return output | {"text": "\n".join(lines)}
 
 
 @contextmanager

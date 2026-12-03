@@ -17,7 +17,7 @@ using FrostySdk.Managers;
 
 [assembly: PluginDisplayName("BF1 Conquest Score")]
 [assembly: PluginAuthor("BF1 Bot Patch")]
-[assembly: PluginVersion("1.0.0")]
+[assembly: PluginVersion(BF1Bot.ReleaseInfo.Version)]
 [assembly: PluginValidForProfile((int)ProfileVersion.Battlefield1)]
 [assembly: RegisterMenuExtension(typeof(BF1ConquestScore.Menu))]
 
@@ -173,10 +173,10 @@ internal static class Score {
         var staged = new List<EbxAssetEntry>();
         try {
             for (int i=0; i<copies.Count; ++i) { staged.Add(layouts[i]); am.ModifyEbx(layouts[i].Name,copies[i]); }
-            var settings = new ModSettings {Title = "BF1 Conquest " + score, Author = "BF1 Bot Patch", Category = "Gameplay", Version = "1.0", Description = "Conquest base TargetScore " + score + ", with native server ticket scale."};
+            var settings = new ModSettings {Title = "BF1 Conquest " + score, Author = "BF1 Bot Patch", Category = "Gameplay", Version = BF1Bot.ReleaseInfo.Version, Description = "Conquest base TargetScore " + score + ", with native server ticket scale."};
             new FrostyProject().WriteToMod(tmp, settings, false, CancellationToken.None);
             var mod = new FrostyMod(tmp);
-            Need(mod.NewFormat && mod.GameVersion == App.FileSystem.Head, "生成的 Frosty 包版本不匹配。");
+            Need(mod.NewFormat && mod.GameVersion == App.FileSystem.Head && mod.ModDetails.Version == BF1Bot.ReleaseInfo.Version, "生成的 Frosty 包版本不匹配。");
             var files = mod.Resources.Where(e => e.Type != ModResourceType.Embedded).ToList();
             Need(files.Count == 2 && files.All(e => e.Type == ModResourceType.Ebx && e.IsModified && !e.IsAdded && !e.HasHandler && !e.AddedBundles.Any()), "生成包包含额外资源。");
             foreach (var layout in layouts) {
