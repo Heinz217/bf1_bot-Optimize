@@ -1,7 +1,8 @@
-﻿# BF1BOT AI 补丁 v3.5-r2-test 一键安装脚本
+﻿# BF1BOT AI 补丁 v3.5-r3 一键安装脚本
 param(
     [string]$GameDir = "",
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [switch]$DetectOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,14 +85,35 @@ function Find-BF1GameDir {
     Add-CandidateDir $candidates $RootHint
     Add-CandidateDir $candidates (Split-Path -Parent $RootHint)
 
-    # 2. EA / Origin 注册表
+    # 2. EA / Origin 注册表（EA App 与 Origin 两套键名都试）
     foreach ($regPath in @(
         "HKLM:\SOFTWARE\EA Games\Battlefield 1",
-        "HKLM:\SOFTWARE\WOW6432Node\EA Games\Battlefield 1"
+        "HKLM:\SOFTWARE\WOW6432Node\EA Games\Battlefield 1",
+        "HKCU:\SOFTWARE\EA Games\Battlefield 1",
+        "HKLM:\SOFTWARE\Origin Games\Battlefield 1",
+        "HKLM:\SOFTWARE\WOW6432Node\Origin Games\Battlefield 1",
+        "HKCU:\SOFTWARE\Origin Games\Battlefield 1"
     )) {
         try {
             $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-            if ($props."Install Dir") { Add-CandidateDir $candidates $props."Install Dir" }
+            foreach ($key in @("Install Dir", "InstallDir", "InstallLocation")) {
+                if ($props.$key) { Add-CandidateDir $candidates $props.$key }
+            }
+        } catch {}
+    }
+
+    # 2b. 卸载记录里的安装位置：大部分非标准安装（含绿色版解压后注册过卸载项的）都能在这里找到
+    foreach ($un in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )) {
+        try {
+            foreach ($entry in Get-ItemProperty -Path $un -ErrorAction SilentlyContinue) {
+                if ($entry.DisplayName -match "Battlefield\s*1" -and $entry.InstallLocation) {
+                    Add-CandidateDir $candidates $entry.InstallLocation
+                }
+            }
         } catch {}
     }
 
@@ -126,26 +148,56 @@ function Find-BF1GameDir {
         }
     }
 
-    # 4. 常见盘符默认目录
-    foreach ($drv in @("C", "D", "E", "F", "G", "H")) {
-        $root = "${drv}:\"
-        if (Test-Path -LiteralPath $root) {
-            Add-CandidateDir $candidates "${drv}:\SteamLibrary\steamapps\common\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\Program Files (x86)\Steam\steamapps\common\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\Program Files\EA Games\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\Program Files (x86)\Origin Games\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\Origin Games\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\EA Games\Battlefield 1"
-            Add-CandidateDir $candidates "${drv}:\Games\Battlefield 1"
+    # 4. 每个固定/移动磁盘的常见位置（不再只限 C-H）
+    $drives = @()
+    try {
+        foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+            if ($d.IsReady -and ($d.DriveType -eq [System.IO.DriveType]::Fixed -or $d.DriveType -eq [System.IO.DriveType]::Removable)) {
+                $drives += $d.Name.TrimEnd("\")
+            }
         }
+    } catch {}
+    $subDirs = @(
+        "SteamLibrary\steamapps\common\Battlefield 1",
+        "Steam\steamapps\common\Battlefield 1",
+        "Program Files (x86)\Steam\steamapps\common\Battlefield 1",
+        "Program Files\Steam\steamapps\common\Battlefield 1",
+        "Program Files\EA Games\Battlefield 1",
+        "Program Files (x86)\EA Games\Battlefield 1",
+        "Program Files (x86)\Origin Games\Battlefield 1",
+        "Program Files\Origin Games\Battlefield 1",
+        "Origin Games\Battlefield 1",
+        "EA Games\Battlefield 1",
+        "Games\Battlefield 1",
+        "Games\BF1",
+        "Battlefield 1",
+        "BF1"
+    )
+    foreach ($drv in $drives) {
+        foreach ($sub in $subDirs) { Add-CandidateDir $candidates (Join-Path $drv $sub) }
     }
 
+    # 只要求是战地1离线目录（含 BF1OFFLINE.exe）。原版模组是否已装由后面的安装步骤判断，
+    # 这样「全新安装」和「配置台自动探测」都能先找到游戏目录。
     foreach ($dir in $candidates) {
-        if (Test-Path -LiteralPath (Join-Path $dir "BF1OFFLINE.exe") -PathType Leaf) {
-            return $dir
-        }
+        if (Test-Path -LiteralPath (Join-Path $dir "BF1OFFLINE.exe") -PathType Leaf) { return $dir }
+    }
+
+    # 5. 兜底：在磁盘根目录浅层搜 BF1OFFLINE.exe（最多 3 层，跳过系统目录）
+    foreach ($drv in $drives) {
+        try {
+            $hit = Get-ChildItem -LiteralPath $drv -Filter "BF1OFFLINE.exe" -File -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                   Where-Object { $_.FullName -notmatch "\\(Windows|ProgramData|\$Recycle)" } |
+                   Select-Object -First 1
+            if ($hit) { return (Split-Path -Parent $hit.FullName) }
+        } catch {}
     }
     return $null
+}
+
+if ($DetectOnly) {
+    Find-BF1GameDir -RootHint $PackageRoot
+    return
 }
 
 function Select-GameDirManually {
@@ -192,8 +244,8 @@ function Ensure-BackupDir([string]$GameRoot, [string]$Stamp) {
 }
 
 Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "  BF1BOT AI 补丁 v3.5-r2-test 一键安装程序" -ForegroundColor Cyan
-Write-Host "  (113 条 AI 行为补丁 + 原生自动标记 + v3.5-r2-test 兼容代理)" -ForegroundColor Cyan
+Write-Host "  BF1BOT AI 补丁 v3.5-r3 一键安装程序" -ForegroundColor Cyan
+Write-Host "  (113 条 AI 行为补丁 + 原生自动标记 + v3.5-r3 兼容代理)" -ForegroundColor Cyan
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -221,13 +273,22 @@ if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
             $targetDir = Select-GameDirManually
         }
     } else {
-        Write-Warn "未自动检测到战地1游戏目录，请在弹出窗口中选择 BF1OFFLINE.exe..."
+        Write-Warn "未自动检测到战地1游戏目录（已扫描注册表、Steam 库和所有磁盘的常见位置）。"
+        Write-Warn "请在接下来的弹窗里选择游戏根目录下的 BF1OFFLINE.exe；取消则退出。"
         $targetDir = Select-GameDirManually
     }
 }
 
 if ([string]::IsNullOrWhiteSpace($targetDir) -or -not (Test-Path -LiteralPath $targetDir -PathType Container)) {
     Write-Err "[取消] 未指定有效的战地1游戏目录。"
+    Write-Err ""
+    Write-Err "常见原因与处理办法："
+    Write-Err "  1. 还没安装原版离线模组：游戏根目录里必须有 BF1OFFLINE.exe（不是 bf1.exe）。"
+    Write-Err "  2. 游戏装在非常规位置：自动检测只扫常见路径与磁盘根目录三层以内，"
+    Write-Err "     这种情况请重新运行本程序，在弹窗里手动选中游戏根目录下的 BF1OFFLINE.exe。"
+    Write-Err "  3. 想跳过检测：把本补丁包整个解压到游戏根目录里再运行「一键安装.bat」。"
+    Write-Err "  4. 也可以直接在命令行指定目录："
+    Write-Err '     一键安装.bat -GameDir "D:\Games\Battlefield 1"'
     exit 1
 }
 
@@ -340,11 +401,11 @@ if (-not ($okBot -and $okProxy -and $okPatches -and $okSpotIni -and $okTweaks)) 
 
 Write-Host ""
 Write-Ok "======================================================"
-Write-Ok "  [安装成功] BF1BOT AI 补丁 v3.5-r2-test 已部署完成！"
+Write-Ok "  [安装成功] BF1BOT AI 补丁 v3.5-r3 已部署完成！"
 Write-Ok "======================================================"
 Write-Host "游戏目录：$targetDir"
 Write-Host "  - bf1bot.dll         (原版模组本体，已就绪)"
-Write-Host "  - dinput8.dll        (v3.5-r2-test 热补丁代理，SHA-256 校验通过)"
+Write-Host "  - dinput8.dll        (v3.5-r3 热补丁代理，SHA-256 校验通过)"
 Write-Host "  - bf1bot_patches.txt (113 条 AI 补丁表，SHA-256 校验通过)"
 Write-Host "  - bf1bot_spot.ini    (自动标记开关)"
 Write-Host "  - bf1bot_tweaks.ini  (投掷与载具接近设置)"
