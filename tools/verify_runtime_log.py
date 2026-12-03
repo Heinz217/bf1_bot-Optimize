@@ -33,8 +33,12 @@ def proxy_build_info(line):
     legacy = re.search(r"proxy attach \(build (\d+) / ([^)]+)\)", line)
     fields = dict(re.findall(r"(?:^|\s)(version|revision|commit)=([a-zA-Z0-9.+_-]+)(?=\s|$)", line))
     commit = fields.get("commit", "")
-    return dict(build=int(legacy[1]) if legacy else None, version=fields.get("version") or (legacy[2] if legacy else None),
-                revision=fields.get("revision"), git_commit=commit if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) else None)
+    return {
+        "build": int(legacy[1]) if legacy else None,
+        "version": fields.get("version") or (legacy[2] if legacy else None),
+        "revision": fields.get("revision"),
+        "git_commit": commit if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) else None,
+    }
 
 
 def vehicle_class(model):

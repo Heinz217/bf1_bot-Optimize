@@ -816,7 +816,7 @@ def format_patch_text(rows, config=None):
     snapshot = _baseline()
     layout = snapshot["text_layout"]
     # The original snapshot records which upstream mod these bytes target.
-    target = layout["0"][0].removeprefix("# ").partition(" / ")[0]
+    target = layout["0"][0].partition(" / ")[0].removeprefix("# ").removeprefix("Target ")
     header = f"# Target {target} / patch baseline {snapshot['version']} / {len(rows)} entries: RVA | EXPECT | BYTES | WHY"
     if rows == baseline_rows():
         # Keep the section headings and row order on a full reset.
@@ -1227,7 +1227,7 @@ def _check_elite_profile(game, profile, expected, selected):
         category = mod.get("category")
         value = mod.get("version", "")
         if category != RELEASE_CATEGORY:
-            value = str(value).strip()  # Older applied profiles used numeric strings and numbers.
+            value = str(value).strip()  # Preserve the legacy reader's numeric coercion and whitespace handling.
         try:
             versions.add(elite_resource_version(value, category, minimum))
         except ValueError as exc:

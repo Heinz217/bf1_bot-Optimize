@@ -21,8 +21,8 @@ def elite_resource_version(value, category, minimum):
         except ValueError as exc:
             raise ValueError(f"invalid elite project release version {value!r}") from exc
         return value
-    # The original exporters wrote Gameplay. Some older applied manifests omit
-    # the category or retain an empty string.
+    # The original exporters wrote Gameplay. Retain compatibility with legacy
+    # manifests that omit the category or leave it empty.
     if category not in (None, "", "Gameplay"):
         raise ValueError(f"unknown elite mod category {category!r}")
     if not isinstance(value, str) or not _LEGACY_VERSION.fullmatch(value):
