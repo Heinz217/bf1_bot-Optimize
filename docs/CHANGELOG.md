@@ -24,9 +24,9 @@
 
 - 暂无。
 
-## [0.3.0-beta.1]（待发布）
+## [0.3.0-beta.1] — 2026-12-03（Public Beta 构建）
 
-> 本版本为 SemVer 2.0.0 规范下的首个 **Public Beta（公开测试）** 基线，当前处于**待发布**状态且尚未公开发布，待维护者发布后方可下载。对应 Git Tag 为 `v0.3.0-beta.1`，唯一发行版本值以根目录 [`VERSION`](../VERSION)（无 `v` 前缀）为准。本次迭代在推进版本标识规范化、构建可追溯性、兼容保留与 Frosty 资源识别完善之外，还纳入了上一次公开版本 `v3.5-r3` 之后合并的 AI 配装身份判定与换边失败后 AI 名册撤回两项修复，相关改动均尚未在公开实机环境中完成验证。
+> 本版本是 SemVer 2.0.0 规范下的首个 **Public Beta** 基线，对应标签 `v0.3.0-beta.1`，版本号以根目录 [`VERSION`](../VERSION)（无 `v` 前缀）为准。本次在规范版本与构建元数据之外，还纳入配装身份判定与换边失败后名册撤回两项 AI 修复，均仍待真实对局验证。
 
 ### 版本管理体系重置
 
@@ -39,7 +39,7 @@
 - 发行产物内置 `manifest.json`，记录 `version`、`git_commit`、`revision`、`dirty`、`channel` 等构建元数据，提升版本核对与问题排查可追溯性。
 - 本地 Web 配置台页头与诊断导出展示当前发行 tag 及构建标识，便于用户确认实际运行版本。
 - 规范 Windows 版本资源：文件版本（FileVersion）采用四段数字 `M.m.p.0`（本基线为 `0.3.0.0`），产品版本（ProductVersion）保留完整发行版本字符串。
-- 同步更新配套文档与反馈模板为 Public Beta 口径，说明通过根目录 `VERSION`、`manifest.json` 及发行同页 `SHA256SUMS.txt` 核验压缩包的方式（待发布后提供）。
+- 同步更新配套文档与反馈模板为 Public Beta 口径，说明用 `VERSION` 与 `manifest.json` 查询版本和提交，并用 `SHA256SUMS.txt` 校验整包。
 
 ### 修复
 
@@ -54,12 +54,12 @@
 
 ### 已知问题
 
-- **尚未实机确认**：本次版本标识规范化、构建元数据展示及 Frosty 资源识别相关调整，**尚未在《战地 1》实机环境中完成验证**，需待后续实机验证与维护者正式发布进一步确认。
-- 本版本目前为待发布的 Public Beta 预发行状态，公开测试期间部分功能与配置细节仍可能随后续迭代调整。
+- 换边、集中出生与精英部署仍需在《战地 1》完整客户端中完成实机验证。
+- 本版本处于 Public Beta 阶段，功能与配置兼容性仍可能随后续迭代变化。
 
 ### 升级说明
 
-- 本版本尚未发布，待维护者发布后可前往 [v0.3.0-beta.1 发行页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 下载压缩包及同页 `SHA256SUMS.txt`；当前已发布的旧开发编号版本仍位于 [v3.5-r3](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v3.5-r3)。
+- 当前标签对应的 GitHub 发行页为 [v0.3.0-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1)，获取压缩包后可通过配套 `SHA256SUMS.txt` 校验附件完整性。上一公开版本对应的 GitHub 发行页为 [v3.5-r3](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v3.5-r3)。
 - 配置格式版本保持为 `1`，从旧 `3.x`（如 `v3.5-r3`）升级至新基线时可保留既有自定义 INI 配置；为稳妥起见，升级前仍建议先备份原有文件与配置。
 - 完整解压后可通过发行包根目录的 `VERSION`、`manifest.json` 或本地 Web 配置台页头确认当前发行版本与构建标识。
 
