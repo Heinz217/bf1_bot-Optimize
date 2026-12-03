@@ -415,13 +415,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, path, body):
         if path == "/api/game/launch":
-            if not self.server.game_dir:
-                raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
-            exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
-            if not exe.is_file():
-                raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
-            os.startfile(str(exe), arguments=engine.elite_launch_args(exe.parent), cwd=str(exe.parent))
-            return 200, {"launched": True}
+            regular = body.get("original_resources", False)
+            if not isinstance(regular, bool):
+                raise HTTPError(400, "original_resources 需要布尔值。")
+            with engine.WRITE_LOCK:
+                if not self.server.game_dir:
+                    raise HTTPError(400, "请先在部署页扫描游戏目录。")
+                if body.get("game_dir", self.server.game_dir) != self.server.game_dir:
+                    raise HTTPError(409, "配置台当前选择的游戏目录已改变，请重新扫描后再启动。")
+                exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
+                if not exe.is_file():
+                    raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
+                profile = None if regular else engine.elite_launch_profile(exe.parent)
+                args = f'-dataPath "{profile}"' if profile else ""
+                os.startfile(str(exe), arguments=args, cwd=str(exe.parent))
+                self.server.diagnostics.emit("server", "game_launch", "Offline launcher started", stage="launch",
+                                             profile=profile.name if profile else None, original_resources=regular)
+            return 200, {"launched": True, "profile": profile.name if profile else None}
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":

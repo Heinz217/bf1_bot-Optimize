@@ -20,6 +20,7 @@ import threading
 import uuid
 
 from gui import logging_sys as diagnostics
+from gui.frosty_layout import patch_head
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
@@ -160,7 +161,7 @@ RULE_PARAMETERS = {
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
     "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
-    "player_enabled": boolean(False, "在玩家的部署界面显示精英兵。人机名额和冷却不影响玩家。"),
+    "player_enabled": boolean(False, "可从部署界面的「支援兵 → 主武器」列表末尾选择精英装备。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
@@ -819,6 +820,14 @@ def _win32_int(value):
     return _win32_uint(value) == 1
 
 
+def _elite_classes(value):
+    # The native reader rejects a full 159-character buffer and separates kit names with commas.
+    if len(value) >= 159:
+        return ""
+    names = {token.strip().casefold() for token in value.split(",")}
+    return ",".join(name for name in ELITE_CLASSES if name.casefold() in names)
+
+
 def parse_spot_ini(text):
     spot = defaults(SPOT_PARAMETERS) | {"enable_auto_spot": False}
     seen = set()
@@ -997,11 +1006,12 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 key, value = match[2].lower(), _unquote(match[3])
                 if key in ELITE_PARAMETERS and key not in seen_elite:
                     if key == "classes":
-                        tokens = set(re.findall(r"[^, \t]+", value[:127].lower()))
-                        elite[key] = ",".join(k for k in ELITE_CLASSES if k.lower() in tokens)
+                        elite[key] = _elite_classes(value)
+                    elif ELITE_PARAMETERS[key]["type"] == "bool":
+                        elite[key] = _win32_int(value)
                     else:
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
-                        elite[key] = bool(number) if ELITE_PARAMETERS[key]["type"] == "bool" else min(number, ELITE_PARAMETERS[key]["max"])
+                        elite[key] = min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
@@ -1040,23 +1050,90 @@ def load_repo_config():
         return config
 
 
-def elite_launch_args(game):
+ELITE_AI_MOD = "BF1 Bot Elite Deployment"
+ELITE_PLAYER_MOD = "BF1 Player Elite Menu"
+
+
+def _check_elite_profile(game, profile, expected):
+    patch = profile / "Patch"
+    try:
+        mods = read_json(patch / "mods.json")
+        if not isinstance(mods, list) or not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in mods):
+            raise ValueError("invalid Frosty mod list")
+        selected = [m for m in mods if m["name"] in (ELITE_AI_MOD, ELITE_PLAYER_MOD)]
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ConfigError(f"{profile.name} 的 Patch/mods.json 缺失或无法读取。请在 Frosty Mod Manager 中重新应用方案。") from exc
+    if sorted(m["name"] for m in selected) != sorted(expected):
+        raise ConfigError(f"{profile.name} 的资源组合与已部署的开关不符。此组合需要 {'、'.join(expected)}。")
+    for mod in selected:
+        # Frosty 1.0.6.3 includes the mod version when it decides to reuse ModData.
+        version = re.fullmatch(r"(\d{1,4})\.(\d{1,4})(?:\.\d{1,4}){0,2}", str(mod.get("version", "")).strip())
+        if not version or tuple(map(int, version.groups())) < (1, 1):
+            raise ConfigError(f"{profile.name} 仍引用旧版或未标版本的 {mod['name']}。请用新版插件导出并在 Frosty 中重新应用 1.1.0 或更高版本。")
+    if not (profile / "Data").is_dir() or ((game / "Update").is_dir() and not (profile / "Update").is_dir()):
+        raise ConfigError(f"{profile.name} 的 Data 或 Update 目录未连接到游戏资源。请从当前游戏目录重新应用此方案。")
+    # Frosty links the base Data folder and copies Patch/initfs_win32 when present.
+    # A detached link can leave both mods.json and the patched layout on disk.
+    files = [Path("Patch/layout.toc")]
+    for relative in ("Data/layout.toc", "Patch/initfs_win32"):
+        if (game / relative).is_file():
+            files.append(Path(relative))
+    for relative in files:
+        target = profile / relative
+        try:
+            with target.open("rb") as stream:
+                if stream.read(1):
+                    continue
+        except OSError:
+            pass
+        raise ConfigError(f"{profile.name} 的 {relative.as_posix()} 缺失、为空或无法读取。请在 Frosty 中重新应用此方案。")
+    source_head = patch_head(game / "Patch" / "layout.toc")
+    if source_head is not None:
+        profile_head = patch_head(patch / "layout.toc")
+        if profile_head is not None and source_head != profile_head:
+            raise ConfigError(f"{profile.name} 的游戏补丁版本与当前安装不同。请用当前游戏目录在 Frosty 中重新应用方案。")
+
+
+def elite_launch_profile(game):
     tweaks = game / TWEAK_FILE
-    switches = {}
+    values = {}
     if tweaks.is_file():
         for section, m, _ in _ini_lines(_read_ini(tweaks)):
-            if section == "elite_kits" and m and m[2].lower() in ("enabled", "player_enabled"):
-                switches.setdefault(m[2].lower(), _win32_int(m[3]))
-    player = switches.get("player_enabled", False)
-    if not player and not switches.get("enabled"):
-        return ""
-    profile = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
-    patch = game / "ModData" / profile / "Patch"
-    if (patch / "mods.json").is_file() and (patch / "layout.toc").is_file():
-        names = {item["name"] for item in read_json(patch / "mods.json")}
-        if "BF1 Bot Elite Deployment" in names and ("BF1 Player Elite Menu" in names) == player:
-            return f'-dataPath "ModData/{profile}"'
-    raise ConfigError(f"缺少已应用的精英兵资源方案 {profile}。请按「对局设置 → 精英兵」的首次准备说明生成后再启动。")
+            if section == "elite_kits" and m:
+                values.setdefault(m[2].lower(), _unquote(m[3]))
+    expected = []
+    capacity = _win32_uint(values.get("max_per_team", ""), 1)
+    classes = _elite_classes(values.get("classes", ELITE_PARAMETERS["classes"]["default"]))
+    if _win32_int(values.get("enabled", "")) and 0 < capacity <= 256 and classes:
+        expected.append(ELITE_AI_MOD)
+    if _win32_int(values.get("player_enabled", "")):
+        expected.append(ELITE_PLAYER_MOD)
+    if not expected:
+        return None
+    if len(expected) == 2:
+        # Releases before 1.1 used this second name for the combined pack.
+        names = ("BF1Bot-Elite-Both", "BF1Bot-Elite-Player")
+    else:
+        names = ("BF1Bot-Elite-Player",) if ELITE_PLAYER_MOD in expected else ("BF1Bot-Elite-AI",)
+    first_error = None
+    for name in names:
+        profile = game / "ModData" / name
+        if profile.is_dir():
+            try:
+                _check_elite_profile(game, profile, expected)
+            except ConfigError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            return profile.absolute()
+    if first_error is not None:
+        raise first_error
+    raise ConfigError(f"未找到已应用的 {names[0]}。请在 Frosty Mod Manager 中应用对应的资源包。")
+
+
+def elite_launch_args(game):
+    profile = elite_launch_profile(game)
+    return f'-dataPath "{profile}"' if profile else ""
 
 
 def load_game_config(game_dir):

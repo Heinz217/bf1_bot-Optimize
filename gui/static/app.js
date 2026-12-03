@@ -872,11 +872,12 @@ function renderSpotAndModTab() {
   const eliteCard = document.getElementById("eliteCard");
   eliteCard.innerHTML = `
     <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">分别选择谁可以直接部署。修改后点「部署到游戏」，再从控制台启动游戏。</p></div></div>
-    <details class="fold"><summary>首次准备：Frosty 资源方案</summary>
-      <p>如果本机还没有方案，在 Frosty Mod Manager 中复制平时使用的模组组合，保留原有模组和顺序。使用补丁包 Frosty/Mods 下的两个文件：</p>
-      <ul><li><code>BF1Bot-Elite-AI</code>：只追加 BF1-Bot-Elite-Deploy.fbmod。</li>
-      <li><code>BF1Bot-Elite-Player</code>：追加上述人机包和 BF1-Player-Elite-Menu.fbmod。</li></ul>
-      <p>按上述名称分别应用方案，生成 ModData 后即可在这里切换。两项都关闭时沿用原启动方式。</p>
+    <details class="fold"><summary>首次准备 Frosty 资源方案</summary>
+      <p>在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组和顺序。按勾选项准备相应方案，人机包和玩家包均需 1.1.0 或更高版本。</p>
+      <ul><li>只开人机时，给 <code>BF1Bot-Elite-AI</code> 追加 <code>BF1-Bot-Elite-Deploy.fbmod</code>。</li>
+      <li>只开玩家时，给 <code>BF1Bot-Elite-Player</code> 追加 <code>BF1-Player-Elite-Menu.fbmod</code>。</li>
+      <li>同时开启时，给 <code>BF1Bot-Elite-Both</code> 追加两个包。</li></ul>
+      <p>人机名额设为 0 或职业全未勾选时，按关闭人机处理。在 Frosty 中应用方案后即可从配置台启动。两项都关闭时沿用原启动方式。需要暂时跳过方案时，可在部署页点「按原方式启动本次游戏」。</p>
     </details>`;
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
@@ -1575,23 +1576,28 @@ function bindEvents() {
   });
 
   const launch = document.getElementById("btnLaunchGame");
-  launch.addEventListener("click", async () => {
+  const launchOriginal = document.getElementById("btnLaunchOriginal");
+  async function launchGame(originalResources) {
     if (!app.gameDir || document.getElementById("gameDirInput").value.trim() !== app.gameDir) {
       switchTab("deploy");
       document.getElementById("gameDirInput").focus();
       toast("请先扫描要启动的游戏目录", "warn");
       return;
     }
-    launch.disabled = true;
+    launch.disabled = launchOriginal.disabled = true;
     try {
-      await api("POST", "/api/game/launch", {});
-      toast("已请求启动离线游戏");
+      const {profile} = await api("POST", "/api/game/launch", {
+        game_dir: app.gameDir, original_resources: originalResources,
+      });
+      toast(profile ? `已请求使用 ${profile} 启动离线游戏` : "已请求按原方式启动离线游戏");
     } catch (err) {
       toast(err.message, "danger");
     } finally {
-      launch.disabled = false;
+      launch.disabled = launchOriginal.disabled = false;
     }
-  });
+  }
+  launch.addEventListener("click", () => launchGame(false));
+  launchOriginal.addEventListener("click", () => launchGame(true));
 
   // Quick weapon toolbar buttons
   document.getElementById("btnToggleBanMortar").addEventListener("click", () => {

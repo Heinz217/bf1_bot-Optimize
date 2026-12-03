@@ -23,6 +23,17 @@ def rows_at(rows):
     return {int(row["rva"], 16): row for row in rows}
 
 
+def frosty_profile(game, name, *titles):
+    profile = game / "ModData" / name
+    (profile / "Data").mkdir(parents=True, exist_ok=True)
+    patch_dir = profile / "Patch"
+    patch_dir.mkdir(exist_ok=True)
+    (patch_dir / "layout.toc").write_bytes(b"\x82\x0b\x08head\0" + struct.pack("<i", 32) + b"\0")
+    mods = [{"name": title, "version": "1.1.0"} for title in titles]
+    write_text(patch_dir / "mods.json", json.dumps([{"name": "Other mod", "version": "1.0"}] + mods))
+    return profile
+
+
 def fixture_logs(directory):
     reports = directory / "reports"
     reports.mkdir()
@@ -90,30 +101,77 @@ class CompilerTests(unittest.TestCase):
             saved = engine.update_tweaks(legacy, config)
             self.assertTrue(saved.startswith(legacy))
             self.assertIn("[elite_kits]\r\nenabled=0", saved)
-            write_text(tweaks, "[elite_kits]\nenabled=2\nmax_per_team=500\nclasses=unknown,sentry\n")
+            write_text(tweaks, "[elite_kits]\nenabled=2\nplayer_enabled=-1\nmax_per_team=500\nclasses=unknown,sentry\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(parsed["elite_kits"], dict(enabled=True, player_enabled=False, max_per_team=256,
+            self.assertEqual(parsed["elite_kits"], dict(enabled=False, player_enabled=False, max_per_team=256,
                                                        respawn_cooldown_s=120, classes="Sentry"))
+            self.assertIsNone(engine.elite_launch_profile(root))
 
     def test_elite_launch_profiles(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             self.assertEqual(engine.elite_launch_args(game), "")
-            for bots, player in ((True, False), (False, True), (True, True)):
+            ai = frosty_profile(game, "BF1Bot-Elite-AI", engine.ELITE_AI_MOD)
+            human = frosty_profile(game, "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD)
+            both = frosty_profile(game, "BF1Bot-Elite-Both", engine.ELITE_AI_MOD, engine.ELITE_PLAYER_MOD)
+            for bots, player, profile in ((True, False, ai), (False, True, human), (True, True, both), (False, False, None)):
                 cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
                 write_text(game / engine.TWEAK_FILE, engine.update_tweaks("", cfg))
-                name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
-                patch = game / "ModData" / name / "Patch"
-                patch.mkdir(parents=True, exist_ok=True)
-                (patch / "layout.toc").touch()
-                write_text(patch / "mods.json", "[]")
-                with self.assertRaises(engine.ConfigError):
-                    engine.elite_launch_args(game)
-                mods = [{"name": "BF1 Bot Elite Deployment"}]
-                if player:
-                    mods.append({"name": "BF1 Player Elite Menu"})
-                write_text(patch / "mods.json", json.dumps(mods))
-                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "ModData/{name}"')
+                self.assertEqual(engine.elite_launch_args(game), f'-dataPath "{profile}"' if profile else "")
+
+            for setting in ("max_per_team=0", "max_per_team=257", "classes=", "classes=Sentry Medic"):
+                with self.subTest(setting=setting):
+                    write_text(game / engine.TWEAK_FILE, f"[elite_kits]\nenabled=1\nplayer_enabled=1\n{setting}\n")
+                    self.assertEqual(engine.elite_launch_profile(game), human)
+                    write_text(game / engine.TWEAK_FILE, f"[elite_kits]\nenabled=1\n{setting}\n")
+                    self.assertIsNone(engine.elite_launch_profile(game))
+
+            # Earlier releases used the Player profile for both mods. It remains usable for this combination only.
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+            (both / "Patch/layout.toc").write_bytes(b"")
+            frosty_profile(game, human.name, engine.ELITE_PLAYER_MOD, engine.ELITE_AI_MOD)
+            self.assertEqual(engine.elite_launch_profile(game), human)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nplayer_enabled=1\n")
+            with self.assertRaisesRegex(engine.ConfigError, "资源组合"):
+                engine.elite_launch_profile(game)
+
+    def test_elite_launch_rejects_stale_or_incomplete_frosty_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nplayer_enabled=1\n")
+            name, title = "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD
+            profile = frosty_profile(game, name, title)
+            manifest = profile / "Patch/mods.json"
+            for data in ("{", "{}", "[{}]", "[]", json.dumps([{"name": title}]),
+                         json.dumps([{"name": title, "version": "1.0"}]),
+                         json.dumps([{"name": title, "version": "1.1.0"}] * 2)):
+                with self.subTest(data=data), self.assertRaises(engine.ConfigError):
+                    write_text(manifest, data)
+                    engine.elite_launch_profile(game)
+            for relative in ("Data", "Patch/layout.toc", "Patch/mods.json"):
+                with self.subTest(relative=relative), self.assertRaises(engine.ConfigError):
+                    frosty_profile(game, name, title)
+                    path = profile / relative
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    engine.elite_launch_profile(game)
+            frosty_profile(game, name, title)
+            (game / "Patch").mkdir()
+            layout = (profile / "Patch/layout.toc").read_bytes()
+            (game / "Patch/layout.toc").write_bytes(layout[:-5] + struct.pack("<i", 33) + b"\0")
+            with self.assertRaisesRegex(engine.ConfigError, "补丁版本"):
+                engine.elite_launch_profile(game)
+            (game / "Patch/layout.toc").write_bytes(layout)
+            self.assertEqual(engine.elite_launch_profile(game), profile)
+            (game / "Update").mkdir()
+            with self.assertRaisesRegex(engine.ConfigError, "Update"):
+                engine.elite_launch_profile(game)
+            (profile / "Update").mkdir()
+            (game / "Patch/initfs_win32").write_bytes(b"initfs")
+            with self.assertRaisesRegex(engine.ConfigError, "initfs"):
+                engine.elite_launch_profile(game)
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -637,6 +695,36 @@ class HTTPTests(unittest.TestCase):
             self.last_request_id = response.getheader("X-Request-Id")
             self.assertRegex(self.last_request_id or "", r"^req_[0-9a-f]{12}$")
             return json.loads(content) if content and response.getheader("Content-Type").startswith("application/json") else content
+
+    def test_game_launch_uses_deployed_profile_and_one_time_original(self):
+        game = self.game_dir / "离线 游戏"
+        game.mkdir()
+        body = {"game_dir": str(game)}
+        self.request("POST", "/api/game-dir/inspect", body)
+        route = "/api/game/launch"
+        with patch.object(server.os, "startfile", create=True) as start:
+            self.request("POST", route, body, status=404)
+            exe = game / "BF1OFFLINE.exe"
+            exe.touch()
+            self.request("POST", route, {"game_dir": str(self.game_dir)}, status=409)
+            self.request("POST", route, body | {"original_resources": "1"}, status=400)
+            ini = game / engine.TWEAK_FILE
+            write_text(ini, "[elite_kits]\nplayer_enabled=1\n")
+            saved = ini.read_bytes()
+            self.request("POST", route, body, status=400)
+            start.assert_not_called()
+            self.assertIsNone(self.request("POST", route, body | {"original_resources": True})["profile"])
+            start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+            self.assertEqual(ini.read_bytes(), saved)
+            start.reset_mock()
+            profile = frosty_profile(game, "BF1Bot-Elite-Player", engine.ELITE_PLAYER_MOD)
+            self.assertEqual(self.request("POST", route, body)["profile"], profile.name)
+            start.assert_called_once_with(str(exe), arguments=f'-dataPath "{profile}"', cwd=str(game))
+            self.assertEqual(ini.read_bytes(), saved)
+            start.reset_mock()
+            write_text(ini, "[elite_kits]\nenabled=0\nplayer_enabled=0\n")
+            self.assertIsNone(self.request("POST", route, body)["profile"])
+            start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
 
     def test_conquest_export_preference(self):
         path = self.state_path.parent / "BF1BotPatch" / "conquest-target.txt"

@@ -12,7 +12,7 @@ DEFAULT_OUT = Path.home() / "Desktop" / "BF1BOT-AI-Patch-v3.5-r2-test.zip"
 DEFAULT_OBJDUMP = Path(r"C:\msys64\ucrt64\bin\objdump.exe")
 ROOT_FOLDER = "BF1BOT-AI-Patch-v3.5-r2-test"
 GUI_FILES = (
-    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/baseline_v35.json",
+    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", "gui/baseline_v35.json",
     "gui/launch_gui.bat", "gui/launch_gui.ps1", "gui/static/index.html", "gui/static/app.js",
     "gui/static/styles.css", "gui/presets/v34_default.json", "gui/presets/no_mortar_infantry.json",
     "gui/presets/vanilla_conservative.json", "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
