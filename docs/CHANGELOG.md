@@ -2,6 +2,15 @@
 
 > 补丁条数以 bf1bot_patches.txt 中实际条目为准；分组统计见文件内注释。
 
+## v3.5-r5 — 2026-12-03（补丁表不变，113 条）
+
+- **新增：凡尔登行动末区出生点修正的启动选项**　「部署与备份 → 启动选项」新增一个开关，勾选后「启动游戏」会带上 `-dataPath "ModData/BF1Bot-Frontline"`，加载 `Frosty/Mods/BF1-Verdun-Frontline.fbmod`。
+  - 该资源由上游分析交付：只移动**凡尔登行动第三战区的四个 `AlternateSpawnEntityData` 后场备用出生点**到实战日志中步兵真实走过的位置，不改通用寻路、速度与攻击性，也不影响其它地图。原始对局 `reports\runtime_47180.log` 中 44 号 AI 到第 44 次脱困仍停在约 `(180,110,-323)`、每次只移动约 1.3 米。
+  - 启动入口改为显式开关而不是隐式判断：`engine.frontline_profile()` 校验 `ModData/BF1Bot-Frontline/Patch/{mods.json,layout.toc}` 且方案里含 `BF1 Verdun Frontline Spawns`；`engine.launch_args(game, frontline)` 未就绪时抛出带操作指引的错误，就绪时返回 `-dataPath`。开关状态保存在 `gui/.gui_state.json`（与记忆的游戏目录同一文件）。
+  - 新增 `GET/POST /api/launch-options`；界面「启动选项」卡片显示「方案：已就绪 / 缺失」与缺失原因。
+  - **验收口径**（未完成实机复打）：取新 PID 的 `reports\runtime_<pid>.log`，确认进的是凡尔登末区、后方出生点不再落在旧坐标，且同一存活步兵能持续靠近当前攻防点或开始有效交火；要区分「已死亡 / 撤退 / 支援 / 炮位 / 移动中卡住」。资源导出成功不等于全图行为已修复。
+- **测试**　新增 `tests/test_launch_args.py`（方案缺失报错、方案不含修正项不选中、就绪返回 `-dataPath`、缺 `layout.toc` 不算就绪、精英兵入口恒空）；仓库套件 53/53 与三个随包脚本测试全部通过。
+
 ## v3.5-r4 / 12.4 优化版 — 2026-12-03（补丁表不变，113 条）
 
 本版以 **v3.5-r3 发布包**为唯一基线重做，目标是「少改、可验证、界面不乱」。三项改进 + 一项致命功能的移除。

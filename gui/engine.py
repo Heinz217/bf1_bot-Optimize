@@ -1230,11 +1230,51 @@ def load_repo_config():
         return config
 
 
-def elite_launch_args(game):
-    """Elite deployment is withdrawn; always launch with the stock data path.
+FRONTLINE_PROFILE = "BF1Bot-Frontline"
+FRONTLINE_MOD = "BF1 Verdun Frontline Spawns"
 
-    Kept as a function because the launch endpoint still asks for the arguments.
+
+def frontline_profile(game):
+    """Report whether the Verdun last-sector spawn fix is ready to launch.
+
+    The fix ships as Frosty/Mods/BF1-Verdun-Frontline.fbmod and only moves the
+    four rear AlternateSpawnEntityData of the third Verdun Breakthrough sector.
+    It has to be applied to a Frosty scheme named FRONTLINE_PROFILE; the console
+    only selects that scheme at launch, it never builds it.
     """
+    patch = Path(game) / "ModData" / FRONTLINE_PROFILE / "Patch"
+    path = str(patch.parent)
+    if not ((patch / "mods.json").is_file() and (patch / "layout.toc").is_file()):
+        return {"ready": False, "path": path, "reason": "缺少 ModData/BF1Bot-Frontline 方案"}
+    try:
+        names = {item.get("name") for item in read_json(patch / "mods.json") if isinstance(item, dict)}
+    except (OSError, ValueError) as exc:
+        return {"ready": False, "path": path, "reason": f"mods.json 无法解析：{exc}"}
+    if FRONTLINE_MOD not in names:
+        return {"ready": False, "path": path,
+                "reason": f"方案里没有 {FRONTLINE_MOD}，请追加 BF1-Verdun-Frontline.fbmod 后重新应用"}
+    return {"ready": True, "path": path, "reason": ""}
+
+
+def launch_args(game, frontline=False):
+    """Arguments for BF1OFFLINE.exe; empty string keeps the stock resources.
+
+    Only the withdrawn elite feature used to pass -dataPath. The Verdun spawn fix
+    is the one remaining scheme the console can select, and only when the player
+    turns it on and the scheme is actually present.
+    """
+    if not frontline:
+        return ""
+    status = frontline_profile(game)
+    if not status["ready"]:
+        raise ConfigError(f"凡尔登末区出生点修正不可用：{status['reason']}。"
+                          f"请在 Frosty Mod Manager 里把 BF1-Verdun-Frontline.fbmod 追加到"
+                          f"名为 {FRONTLINE_PROFILE} 的方案并重新应用。")
+    return f'-dataPath "ModData/{FRONTLINE_PROFILE}"'
+
+
+def elite_launch_args(game):
+    """Elite deployment is withdrawn; kept as an alias for older callers."""
     return ""
 
 

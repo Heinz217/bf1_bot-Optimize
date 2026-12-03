@@ -82,6 +82,7 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 ### 2.6 游戏部署、自动备份与日志验收
 - **扫描目录**：检查游戏根目录核心文件，并解析最新同 PID 的 `bf1bot_patch.log`（补丁汇总、`watchdog`、`spot_hooks`、`spot_config`、`spot_stats`）。
 - **原版离线模组导入**：还没装原版模组时，填入 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 的完整路径后点「导入原版模组」。会校验包内必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥1 MB 的 `dinput8.dll`，拒绝 `..` 路径穿越与超大包；解压后把模组 `dinput8.dll` 改名为 `bf1bot.dll`，随后照常「一键部署」（`POST /api/game-dir/import-mod`）。
+- **启动选项（凡尔登末区出生点修正）**：卡片内勾选后，启动游戏会带上 `-dataPath "ModData/BF1Bot-Frontline"`，加载 `Frosty/Mods/BF1-Verdun-Frontline.fbmod`——只移动凡尔登行动第三战区的四个后场备用出生点。控制台通过 `GET/POST /api/launch-options` 读写该开关（保存在 `gui/.gui_state.json`），并用 `engine.frontline_profile()` 校验 `ModData/BF1Bot-Frontline/Patch/{mods.json,layout.toc}` 与方案内的 `BF1 Verdun Frontline Spawns` 条目；缺失时标签显示「方案：缺失」并给出原因，启动会被拒绝而不是静默使用原版资源。
 - **首次纯净备份**：首次写入前把 `dinput8.dll`、`bf1bot.dll`、补丁表与各 ini 快照到 `<BF1_GAME_DIR>\bf1bot_vanilla_backup\`，**只创建一次、之后不覆盖**，刻意不含 `config.txt`（含账号密码）与 208 MB 的 `BF1OFFLINE.exe`。卡片右上角「纯净备份」标签显示状态（`GET /api/game-dir/vanilla`）。
 - **安全部署与回滚**：每次写入前自动备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\`，支持一键回滚；程序从不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
 - **对局遥测验收**：直接调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片 + 完整文本报告展示各项行为频次、前线切换耗时、卡死统计、v3.4 翻越接受/绕路比例与延迟，以及 `spot_stats`。

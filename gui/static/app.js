@@ -1779,6 +1779,44 @@ async function saveToRepo() {
   }
 }
 
+async function refreshLaunchOptions() {
+  const chk = document.getElementById("chkFrontline");
+  const pill = document.getElementById("frontlinePill");
+  const hint = document.getElementById("frontlineHint");
+  if (!app.gameDir) {
+    if (pill) pill.textContent = "方案：未扫描目录";
+    return;
+  }
+  try {
+    const res = await api("GET", "/api/launch-options");
+    if (chk) chk.checked = Boolean(res.frontline);
+    const ready = res.profile && res.profile.ready;
+    if (pill) {
+      pill.textContent = ready ? "方案：已就绪" : "方案：缺失";
+      pill.className = "pill pill-mono " + (ready ? "pill-ok" : "pill-warn");
+    }
+    if (hint) {
+      hint.textContent = ready
+        ? "启动时将带上 -dataPath \"ModData/BF1Bot-Frontline\"。"
+        : (res.profile && res.profile.reason ? res.profile.reason + "。" : "");
+    }
+  } catch (err) {
+    if (pill) pill.textContent = "方案：未知";
+  }
+}
+
+async function saveLaunchOptions() {
+  const chk = document.getElementById("chkFrontline");
+  try {
+    const res = await api("POST", "/api/launch-options", { frontline: Boolean(chk && chk.checked) });
+    toast(res.frontline ? "已启用凡尔登末区出生点修正" : "已关闭凡尔登末区出生点修正");
+    await refreshLaunchOptions();
+  } catch (err) {
+    if (chk) chk.checked = !chk.checked;
+    toast(err.message, "danger");
+  }
+}
+
 async function refreshVanillaStatus() {
   const pill = document.getElementById("vanillaPill");
   const dir = document.getElementById("gameDirInput").value.trim();
@@ -1986,6 +2024,7 @@ function bindEvents() {
   });
   document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
   document.getElementById("btnImportMod").addEventListener("click", importOfflineMod);
+  document.getElementById("chkFrontline").addEventListener("change", saveLaunchOptions);
   document.getElementById("chkCopyProxyDll").addEventListener("change", event => {
     event.target.dataset.userChoice = "1";
   });
@@ -2110,6 +2149,7 @@ async function init() {
     if (state.game_dir) {
       inspectGameDir(state.game_dir, false).catch(() => {});
       refreshVanillaStatus().catch(() => {});
+      refreshLaunchOptions().catch(() => {});
     }
   } catch (err) {
     showGlobalBanner([`初始化失败：${err.message}`]);
