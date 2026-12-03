@@ -1491,3 +1491,116 @@ input[type="range"]:disabled {
 #supportVehiclesGrid,#tacticsGrid {align-items:start}
 #tab-spot_mod>.fold {max-width:900px}
 #tab-deploy>.card + .fold {margin-top:16px}
+
+/* ---------- 搜索框 / 页内快捷导航（3.6.9 界面优化） ---------- */
+.side-search {
+  display: flex;
+  gap: 6px;
+  padding: 10px 12px 6px;
+  align-items: center;
+}
+
+.side-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-0);
+  padding: 7px 9px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.side-search input::placeholder {
+  color: var(--text-2);
+}
+
+.side-search input:focus {
+  border-color: var(--brass);
+}
+
+.side-search #btnClearSearch {
+  flex: 0 0 auto;
+  padding: 6px 9px;
+  line-height: 1;
+}
+
+.search-summary {
+  margin: 0 12px 8px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--info-dim);
+  color: var(--text-1);
+  font-size: 12px;
+  border: 1px solid rgba(83, 151, 201, 0.35);
+}
+
+.section-nav {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0 10px;
+  margin-bottom: 6px;
+  background: linear-gradient(to bottom, var(--bg-0) 70%, rgba(11, 14, 18, 0));
+  backdrop-filter: blur(2px);
+}
+
+.section-nav-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.section-nav-actions {
+  display: flex;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text-1);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-0);
+  border-color: var(--border-strong);
+}
+
+.chip.chip-active {
+  border-color: var(--brass);
+  color: var(--brass-bright);
+  background: var(--brass-dim);
+}
+
+.search-hidden {
+  display: none !important;
+}
+
+.nav-item.search-dim {
+  opacity: 0.35;
+}
+
+.nav-item.search-dim .nav-badge {
+  display: none;
+}

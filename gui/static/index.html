@@ -54,6 +54,11 @@
     <div class="workspace">
       <!-- Left Navigation Rail -->
       <aside class="sidebar" aria-label="功能导航">
+                <div class="side-search">
+          <input id="settingsSearch" type="search" placeholder="搜索设置…（如：防空炮 / 兵力 / 部署）" autocomplete="off" spellcheck="false">
+          <button id="btnClearSearch" class="btn btn-ghost btn-sm" type="button" title="清除搜索">×</button>
+        </div>
+        <div id="searchSummary" class="search-summary hidden"></div>
         <nav class="nav-list">
           <button class="nav-item active" data-tab="weapons" type="button">
             <span class="nav-icon" aria-hidden="true">
@@ -175,6 +180,7 @@
 
       <!-- Main Content Stage -->
       <main class="content" id="mainContent">
+        <div id="sectionNav" class="section-nav hidden" aria-label="页内快捷跳转"></div>
         <!-- TAB 1: Weapons & Equipment -->
         <section class="tab-panel active" id="tab-weapons">
           <div class="panel-header"><div><h1>武器禁用</h1><p>选择兵种，再勾选不允许 AI 使用的武器。副武器按型号统一禁用。</p></div></div>

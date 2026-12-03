@@ -171,6 +171,7 @@ const CAVE_COLORS = {
 };
 
 const app = {
+  searchQuery: "",
   schema: null,
   config: null,
   savedSignature: "",
@@ -327,8 +328,121 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${tabId}`);
   });
+  buildSectionNav();
+  if (app.searchQuery) applySearch(app.searchQuery);
   if (tabId === "applogs") {
     refreshAppLogs().catch(() => {});
+  }
+}
+
+
+/* ---------- 页内快捷导航 / 折叠控制 / 全局搜索 ---------- */
+function currentPanel() {
+  return document.getElementById(`tab-${app.activeTab}`);
+}
+
+function setFolds(open) {
+  const panel = currentPanel();
+  if (!panel) return;
+  panel.querySelectorAll("details.fold").forEach((d) => { d.open = open; });
+}
+
+function buildSectionNav() {
+  const nav = document.getElementById("sectionNav");
+  if (!nav) return;
+  const panel = currentPanel();
+  nav.replaceChildren();
+  if (!panel) { nav.classList.add("hidden"); return; }
+
+  const chips = [];
+  panel.querySelectorAll(":scope > details.fold > summary").forEach((sum) => {
+    const label = (sum.textContent || "").trim();
+    if (!label) return;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.textContent = label;
+    chip.title = "跳转到：" + label;
+    chip.addEventListener("click", () => {
+      const det = sum.parentElement;
+      if (det) det.open = true;
+      (det || sum).scrollIntoView({ behavior: "smooth", block: "start" });
+      chip.classList.add("chip-active");
+      setTimeout(() => chip.classList.remove("chip-active"), 1200);
+    });
+    chips.push(chip);
+  });
+
+  if (!chips.length) { nav.classList.add("hidden"); return; }
+  nav.classList.remove("hidden");
+
+  const left = document.createElement("div");
+  left.className = "section-nav-chips";
+  chips.forEach((c) => left.appendChild(c));
+
+  const right = document.createElement("div");
+  right.className = "section-nav-actions";
+  const btnOpen = document.createElement("button");
+  btnOpen.type = "button";
+  btnOpen.className = "btn btn-ghost btn-sm";
+  btnOpen.textContent = "展开全部";
+  btnOpen.addEventListener("click", () => setFolds(true));
+  const btnClose = document.createElement("button");
+  btnClose.type = "button";
+  btnClose.className = "btn btn-ghost btn-sm";
+  btnClose.textContent = "收起全部";
+  btnClose.addEventListener("click", () => setFolds(false));
+  right.append(btnOpen, btnClose);
+
+  nav.append(left, right);
+}
+
+function clearSearch() {
+  const input = document.getElementById("settingsSearch");
+  if (input) input.value = "";
+  app.searchQuery = "";
+  document.querySelectorAll(".search-hidden").forEach((el) => el.classList.remove("search-hidden"));
+  document.querySelectorAll(".nav-item.search-dim").forEach((el) => el.classList.remove("search-dim"));
+  document.querySelectorAll(".tab-panel").forEach((p) => { p.dataset.searchHits = "0"; });
+  const summary = document.getElementById("searchSummary");
+  if (summary) summary.classList.add("hidden");
+}
+
+function applySearch(rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  app.searchQuery = q;
+  const summary = document.getElementById("searchSummary");
+  if (!q) { clearSearch(); return; }
+
+  let total = 0;
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    let hits = 0;
+    panel.querySelectorAll("details.fold").forEach((det) => {
+      const hit = (det.textContent || "").toLowerCase().includes(q);
+      det.classList.toggle("search-hidden", !hit);
+      if (hit) { det.open = true; hits += 1; }
+    });
+    panel.querySelectorAll(":scope > .card, :scope > .section-block, :scope > .panel-header, :scope > form.card").forEach((el) => {
+      if (el.querySelector("details.fold")) return;
+      const hit = (el.textContent || "").toLowerCase().includes(q);
+      el.classList.toggle("search-hidden", !hit);
+      if (hit) hits += 1;
+    });
+    panel.dataset.searchHits = String(hits);
+    total += hits;
+  });
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    const panel = document.getElementById(`tab-${btn.dataset.tab}`);
+    const hits = panel ? Number(panel.dataset.searchHits || 0) : 0;
+    btn.classList.toggle("search-dim", hits === 0);
+  });
+
+  if (summary) {
+    summary.classList.remove("hidden");
+    summary.textContent = total
+      ? `找到 ${total} 处匹配；左侧变灰的页签没有匹配。切换页签可查看该页的结果。`
+      : "没有找到匹配的设置项，换个关键词试试。";
   }
 }
 
@@ -1912,6 +2026,7 @@ function bindEvents() {
   document.getElementById("btnResetDefault").addEventListener("click", () => {
     app.config = deepClone(app.schema.default_config);
     renderAllControls();
+    buildSectionNav();
     schedulePreview();
     toast(`已恢复 ${app.schema.version} 默认配置`);
   });
@@ -2113,6 +2228,15 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  const searchInput = document.getElementById("settingsSearch");
+  if (searchInput) {
+    searchInput.addEventListener("input", (ev) => applySearch(ev.target.value));
+    searchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
+    });
+  }
+  const clearSearchBtn = document.getElementById("btnClearSearch");
+  if (clearSearchBtn) clearSearchBtn.addEventListener("click", () => clearSearch());
   try {
     const [schema, state, presetsData, proxyStatus, equipment] = await Promise.all([
       api("GET", "/api/schema"),

@@ -2713,11 +2713,13 @@ static TopoDecision topo_decide(const TopoInput *in) {
   }
   d.eff_tiers = tiers;
 
-  /* A process affinity mask is inherited by the game. Leave all available
-     cores to the scheduler on hybrids unless the user explicitly requests
-     the preferred-core mask. */
-  if (eff_ok && in->mode == TOPO_AUTO) {
-    d.reason = "hybrid_scheduler";
+  /* A process affinity mask is inherited by the game. In AUTO mode leave the
+     whole mask to the Windows scheduler on every CPU layout: pinning a
+     multi-CCD / multi-L3 process to one cache cluster halves the cores the
+     game can use and shows up as low CPU utilisation. Pin explicitly with
+     prefer_vcache_or_pcores=force only when the user asks for it. */
+  if (in->mode == TOPO_AUTO) {
+    d.reason = eff_ok ? "scheduler_auto_hybrid" : "scheduler_auto";
     return d;
   }
   if (l3_ok && eff_ok) { d.mask = in->l3[best_i].mask & eff_mask; d.mode = "l3+eff"; }

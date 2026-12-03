@@ -192,10 +192,13 @@ ELITE_PARAMETERS = {
 }
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
-        "自动让 Windows 在大小核上调度，双缓存区大小不同时优先大缓存。强制优选在现有限制内选择性能核或大缓存。"
-        "全部核心在单处理器组申请全部逻辑 CPU。关闭时沿用进程现有设置。",
+        "CPU 调度方式。自动：把整个 CPU 掩码交给 Windows 调度器（推荐，核心多、占用高）。"
+        "强制优选：把进程钉在最大缓存簇/性能核上（延迟更低但可用核心变少）。"
+        "全部核心：显式占用所有逻辑 CPU。关闭：完全不碰进程亲和性。",
         choices=("auto", "force", "all", "off")),
-    "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片。"),
+    "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片，CPU 瞬时占用更高。"),
+    "boost_priority": integer(0, 0, 2, "进程优先级：0 不提升（默认），1 高于正常，2 高。CPU 被其他程序抢占时可提升。"),
+    "disable_power_throttling": boolean(True, "关闭 Windows 的进程节能节流（EcoQoS），避免游戏被系统降频压速。"),
 }
 AIRCRAFT_PARAMETERS = {
     "fixed_aa_pause_ticks": integer(24, 0, 31,
@@ -1118,7 +1121,7 @@ def update_tweaks(text, config):
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
     text = _update_ini_section(text, {}, "rules", rules)
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "performance" and match}
-    performance = {key: (key, str(int(value)) if isinstance(value, bool) else value)
+    performance = {key: (key, str(int(value)) if isinstance(value, (bool, int)) else value)
                    for key, value in config["performance"].items()
                    if key in existing or value != PERFORMANCE_PARAMETERS[key]["default"]}
     text = _update_ini_section(text, {}, "performance", performance)
@@ -1176,6 +1179,14 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 key = match[2].lower()
                 if key == "spread_infantry_path_work":
                     performance[key] = _win32_uint(match[3], 1) == 1
+                    continue
+                if key == "disable_power_throttling":
+                    performance[key] = _win32_uint(match[3], 1) == 1
+                    continue
+                if key == "boost_priority":
+                    raw = _unquote(match[3]).strip()
+                    if INTEGER_TEXT.fullmatch(raw):
+                        performance[key] = min(2, max(0, int(raw)))
                     continue
                 if key != "prefer_vcache_or_pcores":
                     continue

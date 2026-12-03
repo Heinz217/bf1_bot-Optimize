@@ -152,7 +152,8 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(engine.load_game_config(root)["config"]["performance"][key], "off")
             result = engine.deploy_to_game_dir(config, root)
             self.assertEqual(engine.load_game_config(root)["config"], config)
-            self.assertIn(initial.replace(b"FALSE", b"all"), path.read_bytes())
+            self.assertIn(initial.replace(b"FALSE", b"all").replace(b"boost_priority=1", b"boost_priority=0"),
+                          path.read_bytes())
             reset = engine.update_tweaks(path.read_text(), engine.default_config())
             self.assertIn("Prefer_VCache_Or_PCores = auto ; keep", reset)
             engine.rollback_backup(root, result["backup_id"])

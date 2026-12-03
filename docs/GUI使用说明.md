@@ -75,6 +75,20 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 
 > 注：AI 模块的启动日志会打印 `offline_config_loaded … bots=N mode=…` 与 `offline_operations_tickets …`，可直接用来核对配置是否被真实读取。
 
+### 2.4.1 快速找到设置：搜索与页内跳转
+
+- 左侧导航栏顶部有**搜索框**：输入关键词即时过滤所有页签，命中项自动展开，无匹配的页签会变灰；按 `Esc` 或点 × 清除。
+- 每个页签顶部有**页内快捷跳转条**：列出本页所有折叠区标题，点击跳转；右侧「展开全部 / 收起全部」。
+- 「武器与装备」页的**附加规则包**卡片已从折叠区移出，直接可见。
+
+### 2.4.2 性能设置（CPU 调度）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `prefer_vcache_or_pcores` | `auto` | auto 把完整 CPU 掩码交给 Windows（推荐）；force 钉缓存簇/性能核；all 占全部逻辑 CPU；off 不碰亲和性 |
+| `spread_infantry_path_work` | 开 | 多人寻路分摊多个 tick，降低瞬时占用；关闭更吃 CPU |
+| `boost_priority` | 0 | 进程优先级：0 不提升、1 高于正常、2 高 |
+| `disable_power_throttling` | 开 | 关闭 Windows 节能节流（EcoQoS） |
 ### 2.5 预设管理、代码洞穴与文件预览
 - 内置 4 套校验通过的预设：`v3.4 推荐全开（默认）`、`步兵清爽（禁迫击炮 / 禁自动补弹）`、`保守温和（贴近原版节奏）`、`高烈度混战`。
 - 支持保存与删除自定义预设（存放在 `gui/presets/user/`，已加入 `.gitignore`）。

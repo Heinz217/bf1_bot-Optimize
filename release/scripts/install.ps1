@@ -17,13 +17,14 @@ $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
 $VersionFile = Join-Path $PackageRoot "VERSION.txt"
-$PkgVersion  = "3.6.8"
+$PkgVersion  = "3.6.9"
 $PkgPatches  = 113
 $PkgTotal    = 119
 if (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
     foreach ($ln in Get-Content -LiteralPath $VersionFile -Encoding UTF8) {
         if ($ln -match '^\s*version\s*=\s*(\S+)')  { $PkgVersion = $Matches[1] }
         elseif ($ln -match '^\s*patches\s*=\s*(\d+)') { $PkgPatches = [int]$Matches[1] }
+        elseif ($ln -match '^\s*default_total\s*=\s*(\d+)') { $PkgTotal = [int]$Matches[1] }
         elseif ($ln -match '^\s*total\s*=\s*(\d+)')   { $PkgTotal   = [int]$Matches[1] }
     }
 }
@@ -401,6 +402,7 @@ if (Test-Path -LiteralPath $extDir -PathType Container) {
     foreach ($f in Get-ChildItem -LiteralPath $extDir -Filter "*.json") {
         try {
             $spec = (Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8) | ConvertFrom-Json
+            if ($spec.PSObject.Properties.Name -contains "default" -and $spec.default -eq $false) { continue }
             foreach ($p in @($spec.patches)) {
                 $why = ("" + $p.why) -replace "\s+", " "
                 $extRows.Add(("{0} | {1} | {2} | {3}" -f $p.rva, $p.expect, $p.bytes, $why))
@@ -412,10 +414,9 @@ $dstPatchCount = 0
 if (Test-Path -LiteralPath $dstPatches -PathType Leaf) {
     $oldRows = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9A-Fa-f]' })
     $dstPatchCount = $oldRows.Count
-    if ($oldRows.Count -ne $PkgTotal) {
-        Write-Warn "现有补丁表 $($oldRows.Count) 行，本包默认 $PkgTotal 行。"
-        Write-Warn "已保留现有补丁表，避免覆盖你在控制台里的规则包勾选。"
-        Write-Warn "如需恢复默认：删除游戏目录的 bf1bot_patches.txt 后重新运行一键安装。"
+    if ($oldRows.Count -lt $PkgTotal) {
+        Write-Warn "现有补丁表 $($oldRows.Count) 行，少于本包默认 $PkgTotal 行，建议同步。"
+        Write-Warn "仍已保留现有补丁表；如需恢复默认：删除游戏目录的 bf1bot_patches.txt 后重装。"
     } else {
         Write-Info "保留你现有的补丁表（$($oldRows.Count) 行，与包内一致）。"
     }
