@@ -1,0 +1,15 @@
+# 一键更新的镜像列表（每行一个前缀，{url} 会被替换成原始 GitHub 地址）
+# 顺序：先直连，再按下面从上到下尝试；只有失败的才会跳到下一个。
+# 想完全禁用镜像：运行「一键检查更新.bat -NoMirror」，或把本文件改名。
+# 想加镜像：在对应段里加一行 前缀{url} 即可，例如  https://某镜像.com/{url}
+
+[api]
+# GitHub API 的镜像（拉取 Release 列表）
+https://gh-proxy.com/{url}
+https://ghfast.top/{url}
+
+[download]
+# 安装包下载的镜像
+https://ghfast.top/{url}
+https://gh-proxy.com/{url}
+https://ghproxy.net/{url}

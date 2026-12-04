@@ -17,7 +17,7 @@ $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
 $VersionFile = Join-Path $PackageRoot "VERSION.txt"
-$PkgVersion  = "3.6.13"
+$PkgVersion  = "3.6.14"
 $PkgPatches  = 113
 $PkgTotal    = 119
 if (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
