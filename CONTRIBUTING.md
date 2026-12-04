@@ -92,10 +92,10 @@ $outDir = Join-Path $env:TEMP 'bf1bot-frosty-build'
 
 | 字段 | 规范要求 | 示例 |
 | :--- | :--- | :--- |
-| **Git Tag** | `v<VERSION>`，必须与根目录 `VERSION` 完全一致，且指向干净提交 | `v0.4.0-beta.1` |
-| **Release 标题** | `BF1BOT AI Patch v<VERSION>`（可追加简短中文主题） | `BF1BOT AI Patch v0.4.0-beta.1` |
-| **Pre-release 勾选** | 凡含 `alpha` / `beta` / `rc` 标识**必须勾选** Pre-release；无预发布标识的稳定版（如 `0.4.0`、`1.0.0+`）取消勾选 | 勾选（Public Beta）/ 不勾选（Stable） |
-| **标准附件** | 仅上传 `tools/pack_release.py` 生成并通过 `--verify` 的正式归档与校验文件 | `BF1BOT-AI-Patch-v0.4.0-beta.1-win-x64.zip`、`SHA256SUMS.txt` |
+| **Git Tag** | `v<VERSION>`，必须与根目录 `VERSION` 完全一致，且指向干净提交 | `v0.4.1` |
+| **Release 标题** | `BF1BOT AI Patch v<VERSION>`（可追加简短中文主题） | `BF1BOT AI Patch v0.4.1` |
+| **Pre-release 勾选** | 凡含 `alpha` / `beta` / `rc` 标识**必须勾选** Pre-release，无预发布标识的稳定版（如 `0.4.1`、`1.0.0+`）取消勾选 | 勾选（Public Beta）/ 不勾选（Stable） |
+| **标准附件** | 仅上传 `tools/pack_release.py` 生成并通过 `--verify` 的正式归档与校验文件 | `BF1BOT-AI-Patch-v0.4.1-win-x64.zip`、`SHA256SUMS.txt` |
 
 ### 5.2 正文撰写红线
 
@@ -108,7 +108,7 @@ $outDir = Join-Path $env:TEMP 'bf1bot-frosty-build'
 
 ````markdown
 > [!WARNING]
-> **当前版本为 Public Beta（公开测试版），功能与配置兼容仍可能调整，可能存在崩溃或行为异常。更新前请先备份现有配置，并核对同页 `SHA256SUMS.txt`。**
+> **当前版本为 `<正式版（Stable）/ 预发布版（alpha/beta/rc）>`，项目整体仍处于 `0.x` 公开测试阶段，功能与配置兼容仍可能调整，可能存在崩溃或行为异常。更新前请先备份现有配置，并核对同页 `SHA256SUMS.txt`。**
 
 ## 版本概览
 
