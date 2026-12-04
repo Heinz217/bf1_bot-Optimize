@@ -72,16 +72,19 @@ static void configure_seat_input(void) {
   window_process=(WindowProcessFn)GetProcAddress(ui,"GetWindowThreadProcessId");
 }
 
+static bool seat_input_focused(void) {
+  DWORD pid=0;
+  if (!key_state) configure_seat_input();
+  if (foreground && window_process && key_state) window_process(foreground(),&pid);
+  return pid==GetCurrentProcessId();
+}
+
 /* Ignore held keys across focus, level and vehicle changes. F1 wins simultaneous presses. */
 static unsigned seat_keys(Addr *active_vehicle) {
   static Addr previous_vehicle;
   static unsigned held;
-  DWORD pid=0;
   Addr vehicle=*active_vehicle;
-  if (vehicle && !key_state) configure_seat_input();
-  if (vehicle && foreground && window_process && key_state)
-    window_process(foreground(),&pid);
-  if (pid!=GetCurrentProcessId() || (key_state(VK_MENU)&0x8000) ||
+  if (!vehicle || !seat_input_focused() || (key_state(VK_MENU)&0x8000) ||
       (key_state(VK_CONTROL)&0x8000) || (key_state(VK_SHIFT)&0x8000)) vehicle=0;
   *active_vehicle=vehicle;
   unsigned down=0;
@@ -94,15 +97,46 @@ static unsigned seat_keys(Addr *active_vehicle) {
 }
 
 typedef struct {
-  Addr player, vehicle, bot;
-  unsigned from, to;
+  Addr player, vehicle, seats, bot;
+  unsigned from, to,team;
   ULONGLONG expires, retry_at;
 } SeatRequest;
 static SeatRequest seat_request;
+static SeatRequest mounted_yield;
+static SRWLOCK mounted_yield_lock=SRWLOCK_INIT;
+static Addr mounted_yield_bot;
+
+static void clear_seat_request(void) {
+  seat_request=(SeatRequest){0};
+  __atomic_store_n(&mounted_yield_bot,0,__ATOMIC_RELEASE);
+}
+
+/* The first request comes from the roster tick. A full hull has no spare
+   passenger seat. Retry only in this gunner's own native exit-input pass,
+   and only while the same two occupants still hold their original seats. */
+static BYTE mounted_player_yield(unsigned index,Addr bot,Addr vehicle,unsigned seat) {
+  if (__atomic_load_n(&mounted_yield_bot,__ATOMIC_ACQUIRE)!=bot ||
+      !TryAcquireSRWLockExclusive(&mounted_yield_lock)) return 0;
+  SeatRequest *r=&mounted_yield;
+  ULONGLONG now=GetTickCount64();
+  bool request=__atomic_load_n(&mounted_yield_bot,__ATOMIC_RELAXED)==bot && r->bot==bot &&
+    r->vehicle==vehicle && r->to==seat && now>=r->retry_at && now<r->expires;
+  if (request) {
+    CrewSnapshot v={.seats=p1_read_ptr(vehicle+0x1c0)};
+    request=v.seats && v.seats==r->seats && owned_bot(bot,r->team)==(int)index &&
+      local_identity(r->player) && p1_read_u32(r->player+0x1c34)==r->team &&
+      p1_read_ptr(r->player+0x1d38)==vehicle && p1_read_u32(r->player+0x1d30)==r->from &&
+      p1_read_ptr(bot+0x1d38)==vehicle && p1_read_u32(bot+0x1d30)==seat &&
+      seat_occupant(&v,r->from)==r->player && seat_occupant(&v,seat)==bot;
+    if (request) r->retry_at=now+350;
+  }
+  ReleaseSRWLockExclusive(&mounted_yield_lock);
+  return request;
+}
 
 static void player_seat(Addr player, Addr vehicle, unsigned keys, ULONGLONG now) {
   SeatRequest *r=&seat_request;
-  if (r->vehicle && (r->vehicle!=vehicle || r->player!=player || now>=r->expires)) *r=(SeatRequest){0};
+  if (r->vehicle && (r->vehicle!=vehicle || r->player!=player || now>=r->expires)) clear_seat_request();
   if (!vehicle || (!keys && !r->vehicle)) return;
   /* The vehicle reader writes 0x160 bytes, including fields after CrewSnapshot. */
   union { CrewSnapshot crew; BYTE native[0x160]; } snapshot={0};
@@ -111,28 +145,35 @@ static void player_seat(Addr player, Addr vehicle, unsigned keys, ULONGLONG now)
   if (!playing_team(team) || !seat_engine_ready() ||
       !((BYTE (*)(Addr,void *))(p1_mod+MOD_VEHICLE))(vehicle,&snapshot) ||
       v->entity!=vehicle || !v->seats || v->count>64 || from>=v->count ||
-      seat_occupant(v,from)!=player) { *r=(SeatRequest){0}; return; }
+      seat_occupant(v,from)!=player || (r->vehicle && (r->seats!=v->seats || r->team!=team))) {
+    clear_seat_request(); return;
+  }
   if (keys) {
-    *r=(SeatRequest){0};
+    clear_seat_request();
     unsigned to=(unsigned)__builtin_ctz(keys);
     if (to>=v->count || to==from) return;
     Addr bot=seat_occupant(v,to);
     int index=owned_bot(bot,team);
     if (index<0 || spot_ptr(bot+0x1d38)!=vehicle || spot_int(bot+0x1d30)!=to) return;
-    *r=(SeatRequest){.player=player,.vehicle=vehicle,.bot=bot,.from=from,.to=to,.expires=now+1200};
-    /* Move to an empty passenger seat if possible. On a full vehicle issue the
-       same exit input as vehicle_native_exit_request, once, and await the seat. */
+    *r=(SeatRequest){.player=player,.vehicle=vehicle,.seats=v->seats,.bot=bot,.from=from,.to=to,
+                     .team=team,.expires=now+1200};
+    /* An accepted seat move can take another tick to show up in both seats. */
     NativeSeatEnter enter=(NativeSeatEnter)(spot_game+0xd461d0);
     bool moved=false;
     for (unsigned i=1;i<v->count;++i) if (i!=to && seat_occupant(v,i)==0) {
-      enter(bot,vehicle,i);
-      moved=seat_occupant(v,i)==bot;
+      moved=enter(bot,vehicle,i)!=0 || seat_occupant(v,i)==bot;
       break;
     }
-    if (!moved && seat_occupant(v,to)==bot)
-      ((void (*)(unsigned,unsigned))(p1_mod+0xa5820))((unsigned)index,0x5bdca916);
+    if (seat_occupant(v,to)==bot) {
+      AcquireSRWLockExclusive(&mounted_yield_lock);
+      mounted_yield=*r;
+      mounted_yield.retry_at=now+350;
+      __atomic_store_n(&mounted_yield_bot,bot,__ATOMIC_RELEASE);
+      ReleaseSRWLockExclusive(&mounted_yield_lock);
+      if (!moved) ((void (*)(unsigned,unsigned))(p1_mod+0xa5820))((unsigned)index,0x5bdca916);
+    }
   }
-  if (r->to>=v->count) { *r=(SeatRequest){0}; return; }
+  if (r->to>=v->count) { clear_seat_request(); return; }
   Addr occupant=seat_occupant(v,r->to);
   if (from==r->from && occupant==r->bot) return;
   if (from==r->from && !occupant) {
@@ -140,12 +181,14 @@ static void player_seat(Addr player, Addr vehicle, unsigned keys, ULONGLONG now)
     r->retry_at=now+150;
     NativeSeatEnter enter=(NativeSeatEnter)(spot_game+0xd461d0);
     enter(player,vehicle,r->to);
-    if (seat_occupant(v,r->to)==player && spot_int(player+0x1d30)==r->to)
+    if (seat_occupant(v,r->to)==player && spot_ptr(player+0x1d38)==vehicle && spot_int(player+0x1d30)==r->to)
       plog("p1_seat from=%u to=%u confirmed=1",from,r->to);
     else return;
   }
-  *r=(SeatRequest){0};
+  clear_seat_request();
 }
+
+#include "fixed_takeover.inc"
 
 typedef struct { Addr point; ULONGLONG since; bool available, reported; } DeployPoint;
 static DeployPoint deploy_points[64];
@@ -958,7 +1001,10 @@ static void player_roster_tick(Addr manager, Addr roster, unsigned count) {
     observe_deploy(world,generation,playing_team(team) ? team : 0,now);
   }
   if (p1_features&P1_SEAT) {
-    Addr vehicle=player ? spot_ptr(player+0x1d38) : 0;
+    Addr body=player ? p1_read_ptr(player+0x1d18) : 0;
+    Addr attached=player ? p1_read_ptr(player+0x1d38) : 0;
+    Addr vehicle=attached!=body ? attached : 0;
+    fixed_takeover_input(player,body,vehicle,world,generation,now);
     unsigned keys=seat_keys(&vehicle);
     player_seat(player,vehicle,keys,now);
   }

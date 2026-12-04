@@ -249,12 +249,26 @@ begin supply_discharge
 slots supply_discharge,2
 
 begin promote
+    cmp dword ptr [rsp+0x54],2
+    jne 1f
+    save
+    mov ecx,r14d
+    lea rdx,[rbp-0x80]
     mov r8,r13
     call [rip+r2_promote_slots]
+    mov [rsp+0xb8],rax      /* displaced MOVZX also replaced RAX */
+    restore
+    cmp al,2
+    je 3f
     test al,al
-    jnz 1f
+    jnz 2f
+1:  mov bl,1
+    movzx eax,bl
     jmp [rip+r2_promote_slots+8]
-1:  jmp [rip+r2_promote_slots+16]
+2:  xor bl,bl
+    xor eax,eax
+    jmp [rip+r2_promote_slots+8]
+3:  jmp [rip+r2_promote_slots+16]
 slots promote,3
 
 begin wait_crew
@@ -630,6 +644,32 @@ begin player_menu_equipped
 3:  restore
 2:  jmp [rip+r2_player_menu_equipped_slots+16]
 slots player_menu_equipped,3
+
+/* Original mounted AI exit decision. A confirmed human request goes to the
+   existing exit-key emitter, past only the autonomous cooldown comparison. */
+begin player_yield
+    save
+    mov ecx,r14d
+    mov rdx,r13
+    mov r8,rsi
+    mov r9d,edi
+    call [rip+r2_player_yield_slots]
+    mov [rsp+0xb8],rax          /* RAX is overwritten on both native paths */
+    restore
+    test al,al
+    jnz 1f
+    test bl,bl
+    jz 3f
+    mov rax,[rip+r2_player_yield_slots+8]
+    jmp 2f
+1:  mov bl,1
+    mov rax,[rip+r2_player_yield_slots+8]
+    add rax,7                 /* 85aef: after CMP [last exit], JB */
+2:  mov rcx,[rip+r2_player_yield_slots+24]
+    mov rcx,[rcx]
+    jmp rax
+3:  jmp [rip+r2_player_yield_slots+16]
+slots player_yield,4
 
 begin p1_call
     call [rip+r2_p1_call_slots]

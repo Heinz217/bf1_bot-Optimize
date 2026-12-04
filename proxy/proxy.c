@@ -1386,9 +1386,12 @@ typedef struct { Addr world, vehicle, seats; ULONGLONG seen, human_at, vacant_at
                  unsigned char waiting; } SeatGrace;
 static SeatGrace seat_grace[64];
 
+static unsigned seat_bucket(Addr vehicle) {
+  return (unsigned)((vehicle>>4)^(vehicle>>13))&63;
+}
 static SeatGrace *seat_state(const CrewSnapshot *v, ULONGLONG now) {
   Addr world = world_now(repair_mod);
-  unsigned start=(unsigned)((v->entity >> 4) ^ (v->entity >> 13));
+  unsigned start=seat_bucket(v->entity);
   SeatGrace *oldest=seat_grace+(start & 63);
   for (unsigned i=0; i<64; ++i) {
     SeatGrace *s=seat_grace+((start+i) & 63);
@@ -1494,37 +1497,55 @@ static BYTE repair_board_crew(unsigned bot, const CrewSnapshot *v, Addr player, 
   if (!enter(player,v->entity,seat) || spot_ptr(player+0x1d38)!=v->entity ||
       spot_int(player+0x1d30)!=seat || seat_occupant(v,seat)!=player) return 0;
 
-  /* A crew member with an empty driver seat would otherwise request exit on
-     its first mounted tick, before the human priority / seat retry expires. */
-  uint64_t now=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED);
-  uint64_t *exit_tick=(uint64_t *)(repair_mod+0x7f38a0+bot*0x680+0x50);
-  uint64_t earliest=now+((repair_delay_ms+1200)*30+999)/1000;
-  if (*exit_tick<earliest) *exit_tick=earliest;
   repair_metric(R2_BOARD_CREW);
   return 1;
 }
 
+enum { CREW_NATIVE_EXIT, CREW_WAIT_DRIVER, CREW_PROMOTED };
 static BYTE promote_to_driver(const CrewSnapshot *v, Addr player, ULONGLONG now,
                               NativeSeatEnter enter) {
   unsigned seat=spot_int(player+0x1d30), team=spot_int(player+0x1c34);
   if (!seat || seat>=v->count || !crew_ground_m(v,team,repair_mod,NULL) ||
-      seat_occupant(v,seat)!=player || spot_ptr(player+0x1d38)!=v->entity) return 0;
+      seat_occupant(v,seat)!=player || spot_ptr(player+0x1d38)!=v->entity) return CREW_NATIVE_EXIT;
   SeatGrace *s=seat_state(v,now);
-  if (seat_occupant(v,0)!=0) { s->vacant_at=0; return 0; }
+  if (seat_occupant(v,0)!=0) { s->vacant_at=s->retry_at=0; return CREW_NATIVE_EXIT; }
   if (!s->vacant_at) s->vacant_at=now;
-  if (now-s->vacant_at < repair_delay_ms || now < s->retry_at || !enter) return 0;
+  if (!enter) return CREW_NATIVE_EXIT;
+  ULONGLONG age=now-s->vacant_at;
+  /* A human-reserved seat or a failed transfer leaves gunners at their
+     posts for a bounded window. Different seats resume idle exit in turn. */
+  unsigned stagger=100*((seat-1)%8);
+  BYTE fallback=age<repair_delay_ms+1200+stagger ? CREW_WAIT_DRIVER : CREW_NATIVE_EXIT;
+  if (!claim_driver_allowed(player,v->entity)) return fallback;
+  if (age<repair_delay_ms || now<s->retry_at) return fallback;
   s->retry_at=now+600;
-  if (!claim_driver_allowed(player,v->entity)) return 0;
   BYTE ok=enter(player,v->entity,0);
   if (!ok || spot_int(player+0x1d30)!=0 || spot_ptr(player+0x1d38)!=v->entity ||
-      seat_occupant(v,0)!=player) return 0;
+      seat_occupant(v,0)!=player) return fallback;
   repair_metric(R2_PROMOTE);
-  return 1;
+  return CREW_PROMOTED;
 }
 
-static BYTE repair_promote_calc(unsigned bot, const CrewSnapshot *v, Addr player) {
+static void mounted_driver(unsigned bot,const CrewSnapshot *v) {
   ((void (*)(unsigned,const CrewSnapshot *))(repair_mod+0xeb1f0))(bot,v);
-  if (!spot_int(player+0x1d30)) return 0;
+  if (v->count<2 || v->count>64 || !v->seats) return;
+  unsigned start=seat_bucket(v->entity);
+  for (unsigned i=0;i<64;++i) {
+    SeatGrace *s=seat_grace+((start+i)&63);
+    if (!s->vehicle) return;
+    if (s->vehicle!=v->entity) continue;
+    if (s->seats==v->seats && s->vacant_at) {
+      Addr driver=seat_occupant(v,0);
+      if (driver && driver!=UINTPTR_MAX) s->vacant_at=s->retry_at=0;
+    }
+    return;
+  }
+}
+
+/* Only the stock "passenger has no driver" decision reaches this handler.
+   Other exit reasons and ordinary gunner updates still run while waiting. */
+static BYTE repair_promote_calc(unsigned bot, const CrewSnapshot *v, Addr player) {
+  if (bot>=255 || spot_ptr(repair_mod+0xbb1c00+8*bot)!=player) return CREW_NATIVE_EXIT;
   NativeSeatEnter enter=seat_engine_ready() ? (NativeSeatEnter)(spot_game+0xd461d0) : NULL;
   return promote_to_driver(v,player,GetTickCount64(),enter);
 }
@@ -2517,7 +2538,7 @@ R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
 R2_DECL(claim_tank); R2_DECL(claim_horse); R2_DECL(claim_plane); R2_DECL(claim_marine);
 R2_DECL(claim_crew); R2_DECL(claim_boat); R2_DECL(claim_seat_correction); R2_DECL(claim_coastal_entry);
-R2_DECL(p1_dispatch);
+R2_DECL(p1_dispatch); R2_DECL(player_yield);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(weapon_filter); R2_DECL(weapon_verify);
 R2_DECL(player_menu_count); R2_DECL(player_menu_equipped);
@@ -2576,7 +2597,8 @@ static GameplayHook path_step_hook = {
   0xe6e0f,5,1,"\xe8\xcc\xb2\xf2\xff",R2_VENEER(path_step),(Addr)infantry_path_step,{0xe6e14},{0}
 };
 static GameplayHook repair_hooks[] = {
- {0x85181,5,1,"\xe8\x6a\x60\x06\x00",R2_VENEER(promote),(Addr)repair_promote,{0x85186,0x85548},{0}},
+ {0x85181,5,1,"\xe8\x6a\x60\x06\x00",R2_VENEER(p1_call),(Addr)mounted_driver,{0x85186},{0}},
+ {0x85758,5,1,"\xb3\x01\x0f\xb6\xc3",R2_VENEER(promote),(Addr)repair_promote,{0x8576d,0x85548},{0}},
  {0x6cd40,6,1,"\x8b\x15\xd2\x0e\xb4\x00",R2_VENEER(wait_crew),(Addr)repair_wait_crew,{0xbadc18,0x6cd46,0x6cc5b},{0}},
  {0x6d128,8,1,"\x85\xf6\x0f\x85\x18\x01\x00\x00",R2_VENEER(board_crew),(Addr)repair_board_crew,{0x6d130,0x6d248,0x6d212},{0}},
  {0x6d208,5,1,"\xe8\xd3\x85\x05\x00",R2_VENEER(takeover),(Addr)repair_takeover_count,{0xc57e0,0x6d20d},{0}},
@@ -2898,6 +2920,7 @@ static GameplayHook name_hooks[] = {
 
 static GameplayHook player_hooks[] = {
  {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM|P1_CLAIMS,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
+ {0x85add,11,P1_SEAT,"\x84\xdb\x74\x64\x48\x8b\x0d\x10\xae\xc2\x00",R2_VENEER(player_yield),(Addr)mounted_player_yield,{0x85ae8,0x85b45,MOD_TICK},{0}},
  {0x7cdcc,5,P1_DEPLOY,"\xe8\x7f\x3e\xfc\xff",R2_VENEER(p1_tank),(Addr)player_deploy_enabled,{0x7cdd1},{0}},
  {0x7d107,5,P1_DEPLOY,"\xe8\x44\x3b\xfc\xff",R2_VENEER(p1_plane),(Addr)player_deploy_enabled,{0x7d10c},{0}},
  {0xf0087,5,P1_DEPLOY,"\x41\xff\xd0\x84\xc0",R2_VENEER(p1_reserved),(Addr)player_reserved,{0xf008c},{0}},
@@ -3004,7 +3027,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   CpuSample cpu={0};
   process_cpu_usage(&cpu);
   for (int round = 0; round < 30; round++) {
-    Sleep(500);
+    fixed_input_wait(500);
     for (int i = 0; i < g_npatch; i++) {
       PATCH *p = &g_patches[i];
       if (p->applied == 1 || p->applied == 2) {
@@ -3048,7 +3071,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
   if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
-    Sleep(15000);
+    fixed_input_wait(15000);
     for (;;) {
       process_cpu_usage(&cpu);
       spot_flush();
@@ -3057,9 +3080,10 @@ static DWORD WINAPI watchdog(LPVOID param) {
         if (full || reduced) plog("infantry_path_steps full=%ld reduced=%ld",full,reduced);
       }
       if (repair_mask && spot_ptr(repair_mod+0xbadbe8)) repair_summary();
-      Sleep(30000);
+      fixed_input_wait(30000);
     }
   }
+  while (p1_features&P1_SEAT) fixed_input_wait(30000);
   return 0;
 }
 
@@ -3555,7 +3579,10 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   team_match_limit=GetPrivateProfileIntW(L"teams",L"match_player_limit",0,g_tweakpath);
   if (team_match_limit<4 || team_match_limit>255) team_match_limit=0;
   if (GetPrivateProfileIntW(L"teams",L"enable_player_team_priority",1,g_tweakpath)==1) p1_features|=P1_TEAM;
-  if (GetPrivateProfileIntW(L"vehicles",L"enable_player_seat_priority",1,g_tweakpath)==1) p1_features|=P1_SEAT;
+  if (GetPrivateProfileIntW(L"vehicles",L"enable_player_seat_priority",1,g_tweakpath)==1) {
+    configure_seat_input();
+    p1_features|=P1_SEAT;
+  }
   if (claim_active && !p1_features) p1_features=P1_CLAIMS;
   if (p1_features && !gameplay_install((Addr)m,p1_features,player_hooks,P1_NHOOK,"p1_hooks")) {
     p1_features=0;

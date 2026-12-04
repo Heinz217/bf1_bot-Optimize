@@ -504,6 +504,7 @@ static CrewSnapshot motor_snapshot;
 static unsigned motor_enters, motor_exit_keys, motor_drive_calls, motor_clear_calls;
 static unsigned motor_passenger_calls, motor_updates;
 static int motor_result, motor_offered_seat;
+static BYTE motor_driver_wants_exit;
 
 static int motor_eligibility(Addr soldier,Addr entity) {
   assert(soldier==(Addr)body && entity==(Addr)motor_hull);
@@ -550,7 +551,7 @@ static BYTE motor_drive(Addr player,unsigned bot,const CrewSnapshot *v,float dt)
   assert(player==(Addr)ally && bot==MOTOR_BOT && v->entity==(Addr)motor_hull && dt>0);
   assert(FIELD(unsigned,ally,0x1d30)==0 && FIELD(Addr,motor_seats[0],0xa8)==player);
   ++motor_drive_calls;
-  return 1;
+  return motor_driver_wants_exit;
 }
 static void motor_weapon(Addr player,unsigned bot,const CrewSnapshot *v,unsigned seat,float dt) {
   assert(player==(Addr)ally && bot==MOTOR_BOT && v->entity==(Addr)motor_hull && dt>0);
@@ -601,6 +602,7 @@ static void reset_motor(void) {
   FIELD(Addr,p1_mod,MOD_TICK)=1000;
   motor_enters=motor_exit_keys=motor_drive_calls=motor_clear_calls=motor_passenger_calls=motor_updates=0;
   motor_result=1;
+  motor_driver_wants_exit=0;
 }
 
 static void test_motor_boarding(void) {
@@ -683,6 +685,11 @@ static void test_motor_boarding(void) {
   ++FIELD(Addr,p1_mod,MOD_TICK);
   assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
   assert(motor_drive_calls==1 && !motor_exit_keys);
+  /* The real ground driver's nonzero return requests a dismount, e.g. at
+     0x96745 after it has abandoned a route. The vacancy grace is over. */
+  motor_driver_wants_exit=1;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_drive_calls==2 && motor_exit_keys==2);
   /* A human may enter the driver seat after the bot boards. */
   reset_motor();
   FIELD(Addr,motor_ride(),0x50)=2000;
@@ -691,18 +698,48 @@ static void test_motor_boarding(void) {
   assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
   assert(motor_enters==1 && motor_passenger_calls==1 && !motor_drive_calls && !motor_exit_keys);
   assert(FIELD(Addr,motor_seats[0],0xa8)==(Addr)human && FIELD(Addr,motor_seats[3],0xa8)==(Addr)ally);
-  /* A rejected promotion cannot suppress the stock idle exit indefinitely. */
-  reset_motor();
-  assert(board_from_foot(3,2));
-  uint64_t exit_tick=FIELD(Addr,motor_ride(),0x50);
-  assert(exit_tick>1000 && exit_tick<1200);
-  FIELD(Addr,p1_mod,MOD_TICK)=exit_tick;
-  motor_result=-1;
+  /* Already mounted with an expired dismount timer when the driver leaves.
+     The passenger keeps using its weapon while the next driver is selected. */
+  FIELD(Addr,motor_ride(),0x50)=0;
+  FIELD(Addr,motor_seats[0],0xa8)=0;
+  ++FIELD(Addr,p1_mod,MOD_TICK);
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_enters==1 && motor_passenger_calls==2 && !motor_exit_keys);
+  motor_result=0; /* accepted by the service, no actual seat transfer */
   grace=seat_state(&motor_snapshot,GetTickCount64());
   grace->vacant_at=GetTickCount64()-repair_delay_ms-1;
   assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
-  assert(motor_enters==2 && motor_exit_keys==2 && !motor_drive_calls);
-  puts("PASS native boarding gate, readback, on-foot cleanup, mounted promotion and ground driver dispatch");
+  assert(motor_enters==2 && !motor_exit_keys && motor_passenger_calls==3 && !motor_drive_calls);
+  motor_result=-1; /* a sustained rejection permits the original dismount */
+  grace->vacant_at=GetTickCount64()-repair_delay_ms-1401; /* seat 3's stagger */
+  grace->retry_at=0;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30));
+  assert(motor_enters==3 && motor_exit_keys==2 && !motor_drive_calls);
+  /* Reclaim a particular gunner on a full hull. A lost roster-tick request
+     is redelivered by the real mounted exit-input emitter to that bot only. */
+  unsigned site=0;
+  while (site<P1_NHOOK && player_hooks[site].rva!=0x85add) ++site;
+  assert(site<P1_NHOOK && gameplay_install(p1_mod,P1_SEAT,&player_hooks[site],1,"mounted-yield"));
+  reset_motor();
+  assert(board_from_foot(3,2));
+  FIELD(Addr,human,0)=spot_game+PLAYER_VT;
+  FIELD(Addr,human,0x38)=FIELD(Addr,p1_mod,MOD_LOCAL_ID)=123;
+  FIELD(unsigned,human,0x1c34)=1; FIELD(unsigned,human,0x1d30)=0;
+  FIELD(Addr,human,0x1d38)=(Addr)motor_hull;
+  FIELD(Addr,motor_hull,0x1c0)=(Addr)motor_entries;
+  for (unsigned i=0;i<MOTOR_SEATS;++i) if (i!=3) FIELD(Addr,motor_seats[i],0xa8)=(Addr)motor_seats[i];
+  FIELD(Addr,motor_seats[0],0xa8)=(Addr)human;
+  FIELD(Addr,motor_ride(),0x50)=99999;
+  player_seat((Addr)human,(Addr)motor_hull,1u<<3,GetTickCount64());
+  assert(motor_exit_keys==2 && mounted_yield_bot==(Addr)ally);
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30) && motor_exit_keys==2);
+  mounted_yield.retry_at=0;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30) && motor_exit_keys==4);
+  FIELD(Addr,human,0x1d38)=0;
+  mounted_yield.retry_at=0;
+  assert(mounted((Addr)ally,MOTOR_BOT,1.0f/30) && motor_exit_keys==4);
+  clear_seat_request();
+  puts("PASS native boarding, driver vacancy, gunner updates, full-hull yield and driver dispatch");
 }
 
 static int planned_class;

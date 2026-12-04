@@ -21,6 +21,26 @@ static BYTE stub_enter(Addr p,Addr v,unsigned i) {
   test_crew_slot=0;
   return 1;
 }
+static BYTE refuse_driver(Addr player,Addr vehicle,unsigned seat) {
+  assert(player && vehicle && !seat);
+  return 0;
+}
+static void test_crew_stagger(void) {
+  BYTE riders[2][0x1e00]={{0}};
+  Addr crew[]={0,(Addr)riders[0],0,(Addr)riders[1]}, seats[4];
+  for (unsigned i=0;i<4;++i) seats[i]=(Addr)(crew+i)-0xa8;
+  CrewSnapshot v={.entity=0x45778,.seats=(Addr)seats,.count=4,.team=1,.model="Ground"};
+  ULONGLONG start=50000, end=start+repair_delay_ms+1200;
+  for (unsigned i=0;i<2;++i) {
+    *(unsigned *)(riders[i]+0x1c34)=1;
+    *(unsigned *)(riders[i]+0x1d30)=1+2*i;
+    *(Addr *)(riders[i]+0x1d38)=v.entity;
+    assert(promote_to_driver(&v,(Addr)riders[i],start,refuse_driver)==CREW_WAIT_DRIVER);
+  }
+  assert(promote_to_driver(&v,crew[1],end+1,refuse_driver)==CREW_NATIVE_EXIT);
+  assert(promote_to_driver(&v,crew[3],end+1,refuse_driver)==CREW_WAIT_DRIVER);
+  assert(promote_to_driver(&v,crew[3],end+201,refuse_driver)==CREW_NATIVE_EXIT);
+}
 static void discard(unsigned i) { assert(i==1); ++discarded; }
 static void corridor(unsigned i,unsigned use) { assert(i==1); reroute=use; }
 
@@ -135,12 +155,13 @@ int main(void) {
   *(unsigned *)(player+0x1d30)=1;
   test_crew_slot=(Addr)player;
   test_driver_slot=0x1111;
-  assert(!promote_to_driver(&v,(Addr)player,wall,stub_enter));
+  assert(promote_to_driver(&v,(Addr)player,wall,stub_enter)==CREW_NATIVE_EXIT);
   test_driver_slot=0;
-  assert(!promote_to_driver(&v,(Addr)player,wall+=500,stub_enter));
-  assert(!promote_to_driver(&v,(Addr)player,wall+=2400,stub_enter));
-  assert(!promote_to_driver(&v,(Addr)player,wall+=101,NULL));
-  assert(promote_to_driver(&v,(Addr)player,wall,stub_enter) && repair_counts[R2_PROMOTE]==1);
+  assert(promote_to_driver(&v,(Addr)player,wall+=500,stub_enter)==CREW_WAIT_DRIVER);
+  assert(promote_to_driver(&v,(Addr)player,wall+=2400,stub_enter)==CREW_WAIT_DRIVER);
+  assert(promote_to_driver(&v,(Addr)player,wall+=101,NULL)==CREW_NATIVE_EXIT);
+  assert(promote_to_driver(&v,(Addr)player,wall,stub_enter)==CREW_PROMOTED && repair_counts[R2_PROMOTE]==1);
+  test_crew_stagger();
 
   test_driver_slot=0; test_crew_slot=0;
   memset(seat_grace,0,sizeof(seat_grace));

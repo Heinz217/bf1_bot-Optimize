@@ -231,10 +231,11 @@ static void check_crew_promotion(void) {
   unsigned before=enters;
   repair_delay_ms=1500;
   claim_percent[CLAIM_HEAVY]=0;
-  assert(!promote_to_driver(&v,(Addr)player,1000,enter));
-  assert(!promote_to_driver(&v,(Addr)player,3000,enter) && enters==before);
+  assert(promote_to_driver(&v,(Addr)player,1000,enter)==CREW_WAIT_DRIVER);
+  assert(promote_to_driver(&v,(Addr)player,3000,enter)==CREW_WAIT_DRIVER && enters==before);
+  assert(promote_to_driver(&v,(Addr)player,3900,enter)==CREW_NATIVE_EXIT && enters==before);
   claim_percent[CLAIM_HEAVY]=100;
-  assert(promote_to_driver(&v,(Addr)player,4000,enter) && enters==before+1 && !entered_seat);
+  assert(promote_to_driver(&v,(Addr)player,4000,enter)==CREW_PROMOTED && enters==before+1 && !entered_seat);
 }
 
 int main(int argc,char **argv) {

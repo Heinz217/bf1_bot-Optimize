@@ -9,7 +9,7 @@ static ULONGLONG test_clock(void) { return wall; }
 static BYTE human_data[0x1e40], bot_data[0x1e00], guest_data[0x1e00];
 static Addr human=(Addr)human_data, bot=(Addr)bot_data, guest=(Addr)guest_data;
 static BYTE soldier_data[0x220], health_data[0x30];
-static Addr seat_slots[3], seat_objects[3], vehicle=0x777700;
+static Addr seat_slots[8], seat_objects[8], vehicle=0x777700;
 static unsigned nseats, exits, entries, team_calls, team_capacity=1;
 static bool deny_team, deny_seat;
 static bool deny_assignment, deny_squad_leave, require_no_squad;
@@ -121,6 +121,26 @@ static void test_seats(void) {
   seat(human,1); seat(bot,0); player_seat(human,vehicle,1,++wall);
   seat_slots[0]=0; player_seat(human,vehicle,0,wall+=1200);
   assert(seat_slots[1]==human && !seat_request.vehicle);
+  /* A full vehicle, including a second human. Every mapped destination can
+     be reclaimed without disturbing any of the other occupants. */
+  nseats=8;
+  for (unsigned dest=0;dest<nseats;++dest) {
+    unsigned from=(dest+1)%nseats,other=(dest+2)%nseats;
+    Addr before[8];
+    for (unsigned i=0;i<nseats;++i) {
+      seat_objects[i]=(Addr)&seat_slots[i]-0xa8;
+      seat_slots[i]=(Addr)seat_objects+i+1;
+    }
+    seat(guest,other); seat(human,from); seat(bot,dest);
+    memcpy(before,seat_slots,sizeof(before));
+    unsigned old=exits;
+    player_seat(human,vehicle,1u<<dest,++wall);
+    assert(exits==old+1 && seat_slots[dest]==bot && seat_slots[other]==guest);
+    seat_slots[dest]=0;
+    player_seat(human,vehicle,0,++wall);
+    assert(!seat_request.vehicle && seat_slots[dest]==human && !seat_slots[from]);
+    for (unsigned i=0;i<nseats;++i) if (i!=from && i!=dest) assert(seat_slots[i]==before[i]);
+  }
 }
 
 static BYTE reserved(Addr point,Addr p) { (void)point; return p==bot; }
