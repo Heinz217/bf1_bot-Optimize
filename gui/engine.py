@@ -1199,7 +1199,8 @@ def _read_numeric_section(text, section_name, specs):
         spec = specs[key]
         try:
             if spec["type"] == "bool":
-                value = {"0": False, "1": True}[raw]
+                # An unrecognized opt-in must never change the whole round's timing.
+                value = raw.casefold() in ("1", "true")
             elif spec["type"] == "int":
                 if not INTEGER_TEXT.fullmatch(raw):
                     raise ValueError
@@ -1209,7 +1210,7 @@ def _read_numeric_section(text, section_name, specs):
                     raise ValueError
                 value = float(raw)
             values[key] = _check_field(value, spec, f"{section_name}.{key}")
-        except (KeyError, ValueError, OverflowError):
+        except (ValueError, OverflowError):
             values[key] = spec["default"]
     return defaults(specs) | values
 

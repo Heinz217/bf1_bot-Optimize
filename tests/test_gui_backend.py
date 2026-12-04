@@ -140,6 +140,10 @@ class CompilerTests(unittest.TestCase):
             engine.deploy_to_game_dir(config, game)
             self.assertEqual(engine.load_game_config(game)["config"]["respawn"]["bot_extra_seconds"], 9)
             self.assertEqual(engine.launch_args(game, profile="none"), "")
+            for opt_in in ("0", "False", "invalid"):
+                with self.subTest(opt_in=opt_in):
+                    write_text(tweaks, f"[respawn]\nenabled=1\nseconds=0\napply_to_bots={opt_in}\n")
+                    self.assertEqual(engine.respawn_launch_args(game), "")
             for invalid in (-1, 86401, 1.5):
                 with self.subTest(invalid=invalid), self.assertRaises(engine.ConfigError):
                     engine.normalize_config({"respawn": {"bot_extra_seconds": invalid}})
