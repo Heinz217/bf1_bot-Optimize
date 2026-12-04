@@ -1,5 +1,6 @@
 """Build or verify a versioned BF1BOT AI Patch package for Windows x64."""
 import argparse
+from codecs import BOM_UTF8
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -47,6 +48,10 @@ RELEASE_FILES = (
     "一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, LOCAL_UPDATE, ONLINE_UPDATE,
     "安装与回退说明.txt", "新手请先看.txt", "scripts/install.ps1", "scripts/uninstall.ps1",
     "scripts/check_update.ps1", "scripts/update_local.ps1", "scripts/update_release.py", "scripts/update_mirrors.txt",
+)
+WINDOWS_TEXT_FILES = tuple(
+    name for name in (*GUI_FILES, *RELEASE_FILES, *ELITE_PREPARE_SCRIPTS)
+    if name.endswith((".bat", ".ps1")) or name in ("安装与回退说明.txt", "新手请先看.txt")
 )
 EXTENSION_FILES = ("extensions/corridor_roof_guard.json", "extensions/vehicle_goal_hysteresis.json")
 PATCH_FILES = ("all.json", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", *EXTENSION_FILES)
@@ -117,26 +122,26 @@ def verify_patches(patches_path: Path, spot_ini_path: Path, expected_count: int)
         raise AssertionError(f"Expected enable_auto_spot=1 in {spot_ini_path}")
 
 
-def verify_release_text_files(release_dir: Path) -> None:
-    scripts = (*RELEASE_FILES, *ELITE_PREPARE_SCRIPTS)
-    ascii_bats = [release_dir / name for name in scripts if name.endswith(".bat")]
-    utf8_bom_files = [release_dir / name for name in scripts
-                      if name.endswith(".ps1") or name in ("安装与回退说明.txt", "新手请先看.txt")]
-    for p in ascii_bats:
-        raw = p.read_bytes()
-        if raw.startswith(b"\xef\xbb\xbf"):
-            raise AssertionError(f"Batch file must not have UTF-8 BOM: {p}")
-        raw.decode("ascii")
-        if b"\r\n" not in raw:
-            raise AssertionError(f"Batch file must use CRLF: {p}")
+def verify_windows_text(name: str, data: bytes) -> None:
+    if name.endswith(".bat"):
+        if not data.isascii():
+            raise ValueError(f"{name} must be ASCII without a BOM")
+    else:
+        if not data.startswith(BOM_UTF8):
+            raise ValueError(f"{name} requires a UTF-8 BOM for Windows PowerShell and Notepad")
+        try:
+            data[len(BOM_UTF8):].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{name} contains invalid UTF-8") from exc
+    body = data.replace(b"\r\n", b"")
+    if body == data or b"\r" in body or b"\n" in body:
+        raise ValueError(f"{name} must use CRLF on every line")
 
-    for p in utf8_bom_files:
-        raw = p.read_bytes()
-        if not raw.startswith(b"\xef\xbb\xbf"):
-            raise AssertionError(f"File must start with UTF-8 BOM for PowerShell/Notepad compatibility: {p}")
-        raw[3:].decode("utf-8")
-        if b"\r\n" not in raw:
-            raise AssertionError(f"File must use CRLF: {p}")
+
+def verify_release_text_files(repo: Path) -> None:
+    for name in WINDOWS_TEXT_FILES:
+        directory = repo if name.startswith("gui/") else repo / "release"
+        verify_windows_text(name, (directory / name).read_bytes())
 
 
 def archive_folder(info: dict, development: bool = False) -> str:
@@ -352,6 +357,8 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
         with archive.open(prefix + path) as source:
             if sha256_stream(source) != expected:
                 raise ValueError(f"Payload SHA-256 mismatch: {path}")
+        if path in WINDOWS_TEXT_FILES:
+            verify_windows_text(path, archive.read(prefix + path))
         if path.startswith("gui/runtime/"):
             runtime_name = path.removeprefix("gui/runtime/")
             runtime_digest.update(runtime_name.encode("ascii") + b"\0" + bytes.fromhex(expected))
@@ -460,7 +467,7 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
             raise FileExistsError(f"Release output already exists: {target}")
 
     patches = patch_metadata(REPO)
-    verify_release_text_files(REPO / "release")
+    verify_release_text_files(REPO)
     parent = staging_parent(out_path)
     parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".bf1bot-pack-", dir=parent) as directory:
@@ -519,6 +526,7 @@ def main(argv=None) -> int:
             if args.out:
                 parser.error("--check does not write an output archive")
             info = source_info(REPO, args.tag, require_tag=False)
+            verify_release_text_files(REPO)
             print(json.dumps(info | patch_metadata(REPO), indent=2))
         else:
             if not args.out:

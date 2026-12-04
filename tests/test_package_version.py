@@ -220,6 +220,33 @@ class PackageVersionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Missing archive members"):
                     pack.verify_archive(self.out)
 
+    def test_windows_launchers_reject_encoding_damage_in_source_and_rehashed_zip(self):
+        self.git("tag", self.tag)
+        self.build()
+        with ZipFile(self.out) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        manifest_name = f"{self.folder}/manifest.json"
+        for name, error in (("scripts/install.ps1", "BOM"), ("gui/launch_gui.ps1", "BOM"),
+                            ("一键安装.bat", "CRLF"), ("gui/launch_gui.bat", "CRLF")):
+            with self.subTest(path=name):
+                member = f"{self.folder}/{name}"
+                good = original[member]
+                bad = good.removeprefix(pack.BOM_UTF8) if error == "BOM" else good.replace(b"\r\n", b"\n", 1)
+                source = self.repo / (name if name.startswith("gui/") else f"release/{name}")
+                source.write_bytes(bad)
+                errors = io.StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit):
+                    pack.main(["--check"])
+                self.assertIn(name, errors.getvalue())
+                self.assertIn(error, errors.getvalue())
+                source.write_bytes(good)
+
+                manifest = json.loads(original[manifest_name])
+                manifest["files"][name] = sha256(bad)
+                self.rewrite_archive(self.out, original | {member: bad, manifest_name: json.dumps(manifest).encode()})
+                with self.assertRaisesRegex(ValueError, error):
+                    pack.verify_archive(self.out)
+
     def test_names_worktree_output_and_existing_files_are_protected(self):
         self.git("tag", self.tag)
         with self.assertRaisesRegex(ValueError, "filename"):
