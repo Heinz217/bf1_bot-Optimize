@@ -19,6 +19,7 @@
 ### 优化
 
 - 优化桌面端搜索与 CPU 调度。
+- 重写并精简全仓库用户与协作者文档（`README.md`、`AGENTS.md`、`CONTRIBUTING.md`、`docs/GUI使用说明.md`、`docs/实验功能说明.md` 及随包说明），消除重复与参数口径矛盾，并在 `CONTRIBUTING.md` 补充标准 Release 信息模板。
 
 ### 变更
 

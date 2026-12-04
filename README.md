@@ -1,12 +1,6 @@
 # BF1BOT AI Patch
 
-《战地 1》离线人机模组（**BF1BOT_3779779 Pre-Alpha v0.3**）的运行期 AI 行为热补丁、开源 `dinput8.dll` 代理加载器与本地 Web 配置台。
-
-本项目当前处于 **Public Beta（公开测试）** 阶段，尚未稳定，功能与配置兼容仍可能变化，更新前建议先备份现有配置。当前版本号以根目录 [`VERSION`](VERSION)（裸单行）为唯一来源；正式发行包内附 `manifest.json`（记录版本、提交哈希、工作区 dirty 状态、发布渠道与文件 SHA），并在发布页提供外部 `SHA256SUMS.txt` 用于整包校验。
-
-目标版本 0.4.0-beta.1 待发布，公开测试版 0.3.0-beta.1 仍可供下载。
-
-- **版本编号重置**：自原主线旧开发编号 `v3.5-r3` 结束后，主线发行改用 SemVer 2.0.0 规范，完整保留原有功能，并非功能回退。平行 `release/12.4` 旁线曾发布的三套编号（`v12.4.0–7`、`v3.5-r4–11`、`v3.6.0–15`）全部保留，GitHub Releases 的 Latest 当前仍指向旁线 `v3.6.14`，普通 SemVer 比较规则保持原样；更多说明详见 [docs/版本管理与发行.md](docs/版本管理与发行.md)。
+《战地 1》离线人机模组（**BF1BOT_3779779 Pre-Alpha v0.3**）的运行期 AI 行为热补丁、开源 `dinput8.dll` 代理加载器与本地 Web 参数控制台。
 
 [![Public Beta](https://img.shields.io/badge/channel-Public%20Beta-orange)](VERSION)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
@@ -14,261 +8,213 @@
 ![AI-Assisted](https://img.shields.io/badge/developed%20with-AI%20assistance-purple)
 
 > **重要说明**
-> - 本仓库仅包含开源补丁表、代理源码、配置台与工具脚本，**不包含**游戏本体、原版闭源模组（`dinput8.dll`，约 7.5 MB，作者 `Misaka_Mikoto_01`）或任何预编译二进制（`.dll` / `.exe` / `.zip`）。使用前请自行安装原版 **BF1BOT v0.3**。
-> - **AI 辅助编写声明**：本项目由维护者负责需求设计、架构决策与实机测试，代码实现、逆向分析整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
+> - **Public Beta 状态**：本项目处于公开测试阶段，功能与配置兼容性仍可能调整，更新前建议备份现有配置。唯一项目发行号见根目录 [`VERSION`](VERSION)（当前开发目标为 `0.4.0-beta.1` 待发布，公开测试版 [`v0.3.0-beta.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 仍可供下载）。
+> - **不含游戏本体与闭源模组**：本仓库与发行包**不包含**《战地 1》任何游戏文件、原版闭源模组（`BF1BOT_3779779 Pre-Alpha v0.3`，作者 `Misaka_Mikoto_01`）或预编译二进制。
+> - **AI 辅助编写声明**：本项目由维护者负责需求规划、架构决策与实机验证，代码实现、逆向整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
 
 ---
 
 ## 核心特性
 
-### 1. 运行期 AI 行为热补丁（113 条）
-所有补丁均在进程启动时按模块写入内存，不修改磁盘上的原版模组文件；每条补丁均携带 `EXPECT` 原始字节校验，版本不匹配时自动拒绝写入。
+### 1. 运行期热补丁（基线 113 条 / 默认 116 条 / 全选 119 条）
+进程启动时按模块将等长机器码写入内存，不修改磁盘上的原版模组文件；每条补丁均强制核验 `EXPECT` 原始字节，版本不符时自动拒绝写入。
 
-| 模块 | 条数 | 主要优化 |
-| :--- | ---: | :--- |
-| 基础行为（v2） | 32 | 手雷投掷距离/接触时间/冷却、医疗与弹药补给阈值、载具补位扩容与玩家驾驶位识别 |
-| 自动上车 & 弃车冷却 | 12 | 就近补位与上座流程；缩短无路线进展后的司机重试冷却 |
-| 削弱迫击炮 | 10 | 迫击炮部署与补弹节流，限制每队上限 |
-| 飞机反 AA | 6 | 飞机炮手优先索敌并压制地面防空炮 |
-| 动态部署 & 定点武器 | 21 | 进攻/防守部署点距离约束；固定机枪 / AA / 野战炮接近与上座 |
-| 前线推进 & 脱困翻越 | 28 | 修复旧目标导致的进攻停滞；优化卡死侧移脱困与矮墙翻越判定 |
-| 进点投掷节奏（v3.5） | 4 | 可调聚集目标接触等待与投掷后冷却倍率 |
+| 模块 / 规则包 | 条数 | 默认 | 说明 |
+| :--- | ---: | :---: | :--- |
+| 基础行为（v2） | 32 | 开启 | 手雷距离/接触/冷却、医疗与弹药补给阈值、载具补位扩容与玩家驾驶位识别 |
+| 自动上车 & 弃车冷却 | 12 | 开启 | 就近补位与上座流程；缩短无路线进展后的司机重试冷却 |
+| 削弱迫击炮 | 10 | 开启 | 迫击炮部署与补弹节流，限制每队上限 |
+| 飞机反 AA | 6 | 开启 | 飞机炮手优先索敌并压制地面防空炮 |
+| 动态部署 & 定点武器 | 21 | 开启 | 进攻/防守部署点距离约束；固定机枪 / AA / 野战炮接近与上座 |
+| 前线推进 & 脱困翻越 | 28 | 开启 | 修复旧目标导致的进攻停滞；优化卡死侧移脱困与矮墙翻越判定 |
+| 进点投掷节奏（v3.5） | 4 | 开启 | 可调聚集目标接触等待与投掷后冷却倍率 |
+| 附加规则：`corridor_roof_guard` | 3 | 开启 | 走廊目标高度差 > 3 m 时释放不可达屋顶目标、交回原生导航 |
+| 附加规则：`vehicle_goal_hysteresis` | 3 | 关闭 | 载具目标防抖尝试方向（苏瓦松等图载具目标抖动**尚未确认解决**，默认关闭） |
 
 ### 2. 代理层扩展（`dinput8.dll`）
-- **原生自动标记**：友军人机在视线（LOS）内发现目标后调用服务端原生 `ActiveSpot`，由游戏原生渲染 3D / 小地图标记，不修改 HUD，支持距离、冷却与全局频控。
-- **玩家医疗与弹药支援**：玩家受伤或备弹不足时，相应兵种会在两倍支援搜索半径内优先走近投包（默认 30 米）。医疗、弹药可各由一名人机响应。
-- **定点防空炮**：人机对飞机持续射击时，默认每 32 个模拟 tick 停火 6 个，各炮位按人机编号错开。可在 `bf1bot_tweaks.ini` 的 `[aircraft]` 下调整 `fixed_aa_pause_ticks`（0–31，0 为原版节奏，默认 24）。
-- **载具驾驶**　远处目标寻路失败时，司机可沿短路段逐段推进。直线走不通，或同一辆车在同一处两次因障碍放弃路线时，司机会尝试从侧面绕行。候选路线须容得下车身转向，且两侧履带和车身中心均有地面支撑。反复打滑或顶墙时，司机会临时跳过刚才无效的方向。
-- **BL 9.2 攻城炮**　凡尔登的 AI 可走到炮位、入座并使用游戏原生炮控。设 `[vehicles] enable_bl9_howitzer=0` 可关闭。
-- **载具乘员与行动模式**　步兵会靠近慢速友军载具补位。遇到只能从乘员席进入的空车，AI 可先上车，等玩家优先时间结束后再接管空缺的驾驶席。坦克等待寻路或刚收到路线时，乘员和司机在原生弃车时限后各有最多 8 秒等待路线推进。行动模式另有前线推进修复。
-- **玩家载具优先（P1 测试版）**：前台按 `F1–F8` 可接管 AI 座位，行动模式坦克或飞机刷新后默认给玩家 5 秒优先部署时间。
-- **满员换队与行动归队**：两队默认可满编，标准 64 人局可容纳 1 名玩家和 63 名 AI。玩家加入或换到满员阵营时，目标队腾出一个 AI 席位。换边后，原队可补回 AI。行动模式会记住玩家所选阵营，换图后协助归队。自定义房间可用 `[teams] match_player_limit` 指定总人数上限。
-- **AI 兵种与武器禁用**　在配置台的「武器与装备权限」中可禁用普通 AI 步兵兵种，至少保留一个。主、副武器可按兵种分类勾选，也可填型号目录名（如 `RemingtonM10`）或变体资源名，名单上限 **256** 项。若某兵种缺少合规装备，AI 会尝试其他允许的步兵兵种。玩家和载具专用兵种保留原配装。
-- **完整中文装备目录**　配置台内置随包数据 `gui/data/class_equipment.json`：**150 条主/副武器变体、38 种道具与手雷**，全部带中文名。「禁用清单」的「变体（精确）」分组可按具体型号变体精确禁用；「禁用 AI 道具」按突击/医疗/支援/侦察/手雷分组逐项勾选。未收录的装备仍可在「自定义 ID」里填型号目录名或资源名。玩家与载具专用兵种不受影响。
-- **行动模式兵力**　「对局设置 → 行动模式兵力」直接改 `config.txt` 的 `[Operations]`：初始与第 2/3/4 批次票数（`-1` 或 `1–65535`）、进入新区最少补票与撤退击杀返票（`-1` 或 `0–65535`）。`-1` 沿用原版；填了非 `-1` 的项部署时自动落盘。
-- **原模组开关与对局模式**　人机数量写 `config.txt` 的 `[Bots] Count`，并额外暴露 21 项原生 `[Bots]` 子开关（含 `DefenderCounterattack` 防守方反击）（配装 / 出生 / 寻路 / 战斗 / 支援 / 手雷 / 载具 / 飞机 / 骑兵 / 迫击炮 / 巨兽 / 刺杀 等）。**对局模式不在 `config.txt` 里**——离线服务端只从游戏目录的 `MapList.txt` 读取，控制台按行只替换模式字段，关卡路径与重复次数保持不变。
-- **精英装备与精英职业栏**：AI PostSpawn 可为选中 Bot 配备精英装备，玩家也可独立开启出生界面的精英职业栏；两者均为实验功能，可分别开启。
-- **附加规则包（可选）**　`files/extensions/` 下的规则包在「武器与装备权限 → 附加规则包」勾选后随部署合并进补丁表（113 条基线不被覆盖）。当前提供一项：**走廊目标·屋顶不可达修正** —— 走廊把目标点选在屋顶/上层时，原逻辑只冻结路径进度却继续下发那个不可达点，导致 AI 原地反复翻越（凡尔登碉堡区 30 名进攻方滞留最久 1838 秒）；勾选后高度差 > 3 米即释放目标、交回原生导航。
-- **已知问题：载具目标抖动**　苏瓦松等地图推进到第二个据点时，坦克可能原地蠕动或乘员弃车。**该问题尚未解决**；载具目标防抖规则包为尝试方向、未验证有效，默认不启用（默认部署 116 行）。
-- **凡尔登行动末区出生点修正**　「部署与备份 → 启动选项」勾选后，「启动游戏」会带上 `-dataPath "ModData/BF1Bot-Frontline"`，加载 `Frosty/Mods/BF1-Verdun-Frontline.fbmod`：只把**凡尔登行动第三战区的四个后场备用出生点**移到实战日志里步兵走过的位置，不改寻路、速度、攻击性与其它地图。方案未构建时开关照常可点但启动会给出明确报错；卡片上的「方案」标签显示**已就绪 / 缺失**。
-- **原版模组导入与纯净备份**　「部署与备份」新增导入卡片：直接选择 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 即可安装原版离线模组（包内 `dinput8.dll` 自动改名为 `bf1bot.dll`），校验包含 `BF1OFFLINE.exe` / `2042LSX.dll` / 约 7.5 MB 的模组 DLL，拒绝路径穿越与超大压缩包。首次写入前会把游戏原文件快照到 `bf1bot_vanilla_backup\`（只创建一次、不覆盖、不含 `config.txt` 与 208 MB 本体）。
-- **桌面窗口模式**　控制台默认以独立桌面窗口启动（调用 Edge / Chrome 的 `--app` 模式，窗口 1380×880），系统没有这两个浏览器时自动回退默认浏览器；`参数控制台.bat` 去掉 `--app` 即回到浏览器模式。
-- **CPU 调度**　默认「自动」把**完整 CPU 掩码交给 Windows 调度器**（多 CCD / 多 L3 的机器不再被钉在单个缓存簇上，避免出现“CPU 占用率偏低”）。「强制优选」才会把进程钉在最大缓存簇 / 性能核上；「全部核心」在单处理器组内重新申请所有逻辑 CPU；「关闭」完全不碰亲和性。另可调进程优先级与 Windows 节能节流开关。
-- **人机开火与烟雾**　「对局设置 → 人机开火与烟雾」可分别调整近距离霰弹枪 AI 的首枪反应窗、启用手雷烟雾遮挡；「应用推荐」会填入 400 ms 并开启烟雾遮挡，部署后重启生效。
-- **实验功能**　「对局设置 → 实验功能」一屏放两个默认关闭的开关：**人机精英兵（AI 侧）**（AI 出生发精英装备）与 **防守方增援**（借调少量防守方去受威胁据点）。实现细节与排障见 [docs/实验功能说明.md](docs/实验功能说明.md)。
-- **离线规则与性能调优**　「离线对局设置」可将玩家与 AI 士兵受到的伤害调为 50%–200%，默认 100%。同时支持随机人机呼号、支援兵优先弹药箱、X3D / Intel 大小核 CPU 亲和度调度与电源节流关闭。
+- **原生自动标记与战斗感官**：友军人机在视线（LOS）内触发服务端原生 `ActiveSpot`（无自绘 HUD，带距离、冷却与全局频控）；支持近距霰弹枪首枪反应窗（`shotgun_reaction_ms`，推荐 `400 ms`）与手雷烟雾视线遮挡（`smoke_sight`）。
+- **补给与防空火力调优**：玩家受伤或低弹药时，附近医疗/弹药兵在 2 倍半径（默认 `30 m`）内优先靠近投包；定点防空炮对空持续开火时每 32 tick 错峰停火 `fixed_aa_pause_ticks`（`0–31`，**默认 `24`**，`0` 为原版节奏）。
+- **载具驾驶、脱困与攻城炮**：远程寻路失败时沿校验通过的短路段与可通行侧路推进；脱困依据车体位移与角速度判定，等待寻路/新路线后乘员与司机各有最多 8 秒弃车宽限；支持步兵靠近慢速载具补位、空缺驾驶位接管，以及凡尔登 **BL 9.2 攻城炮**（`enable_bl9_howitzer=1`）。
+- **玩家优先与满员换队**：前台按 `F1–F8` 接管 AI 座位；行动模式坦克/飞机刷新后默认预留 `5 s` 玩家优先窗口；默认允许满编对局（64 人局 `1 玩家 + 63 AI`），玩家加入或切边到满员阵营时按需腾出 1 个 AI 席位并记忆行动阵营（自定义人数可配 `match_player_limit`）。
+- **中文装备目录与对局规则**：内置 `gui/data/class_equipment.json`（**150 条主/副武器变体 + 38 种道具与手雷**），支持禁用普通 AI 兵种、主/副武器（上限 256 项）与道具（上限 64 项）；支持士兵伤害倍率（`50%–200%`）、随机人机呼号、支援兵优先弹药箱、行动模式兵力（`config.txt [Operations]`）、21 项原生 `[Bots]` 子开关及 `MapList.txt` 模式写入。
+- **性能与 CPU 调度**：默认 `prefer_vcache_or_pcores=auto` 将完整 CPU 掩码交还 Windows 调度器（可选 `force` 钉最大缓存簇/性能核、`all` 单处理器组释放外部限核、`off` 不碰亲和性）；默认启用步兵寻路时间片分摊（`spread_infantry_path_work=1`）、运动/武器日志 4 秒采样（`sample_bot_motion_logs=1`）与 EcoQoS 节能节流关闭。
+- **可选实验功能（默认关闭）**：支持 AI / 玩家精英兵、行动模式防守方增援、凡尔登行动末区出生点修正与征服胜利分数导出，详见 [docs/实验功能说明.md](docs/实验功能说明.md) 与下文「可选 Frosty 资源方案」。
 
-### 3. 本地 Web 配置台
-- 基于 Python 3.10+ 标准库与原生前端实现，**零第三方依赖**，仅监听本机回环地址 `127.0.0.1`。
-- **全局搜索**：左侧搜索框输入关键词即可过滤所有页签，命中项自动展开，无匹配页签变灰。
-- **页内快捷跳转**：每个页签顶部自动生成折叠区快捷条，支持「展开全部 / 收起全部」。
-- 支持补丁模块与 INI 参数可视化调节、预设切换、`.text` 尾区占用预览、自动备份部署、一键回滚、对局日志分析及脱敏诊断日志导出。
+### 3. 本地 Web 参数控制台
+- 基于 Python 3.10+ 标准库与原生前端实现，**零第三方依赖**，仅监听本机回环地址 `127.0.0.1`；Windows x64 发布包内置嵌入式 Python 运行时（`3.14.10`），解压即用。
+- 默认以独立桌面窗口启动（Edge / Chrome `--app`，1380×880），提供全局关键词搜索、页内折叠跳转条、原版模组 ZIP 导入与首次纯净备份、自动备份部署、一键回滚、对局遥测日志分析及脱敏诊断日志导出。
 
 ---
 
 ## 快速开始
 
 ### 前置条件
-1. 已安装原版 **BF1BOT_3779779 Pre-Alpha v0.3**，游戏根目录存在 `BF1OFFLINE.exe` 与原版 `dinput8.dll`（约 7.5 MB）。
-2. 确认原版离线模式可正常运行。
+1. 安装《战地 1》离线模式并确认根目录包含 `BF1OFFLINE.exe`。
+2. 准备原版 **BF1BOT_3779779 Pre-Alpha v0.3**（约 7.5 MB 的原版 `dinput8.dll`）：可预先按原版教程装好，也可在 `0.4.0-beta.1` 及之后的新包中通过控制台「部署与备份 → 原版离线模组导入」直接导入原版 ZIP（自动改名为 `bf1bot.dll` 并在首次写入前创建纯净备份 `bf1bot_vanilla_backup\`）。
 
-### 方式一：一键安装（推荐）
-1. 完全退出游戏（含 `BF1OFFLINE.exe` 及其控制台窗口）。
-2. 前往已公开发布的 [v0.3.0-beta.1（Public Beta）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 下载完整发行压缩包与同页 `SHA256SUMS.txt`，核对整包 SHA-256 后**完整解压**。
-3. 双击 `一键安装.bat`：脚本会自动定位游戏目录、将原版 `dinput8.dll` 重命名为 `bf1bot.dll`、备份旧文件并校验复制结果（升级时保留已有 INI 配置）。
-4. 双击解压目录里的 `启动离线游戏.bat`。它会读取游戏中已部署的设置，开启精英兵时会带上对应的 Frosty 方案。
+### 方式一：一键安装与启动（推荐）
+1. 完全退出游戏（含 `BF1OFFLINE.exe` 及控制台窗口）。
+2. 前往已公开发布的 [v0.3.0-beta.1（Public Beta）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 下载完整 ZIP 与同页 `SHA256SUMS.txt`，核对整包 SHA-256 后**完整解压**到任意本地目录（勿在压缩包预览窗口中直接双击）。
+3. 双击 `一键安装.bat`：自动定位游戏目录、将原版 `dinput8.dll` 安全改名为 `bf1bot.dll`、备份旧配置、复制核心文件并执行 SHA-256 复核（升级时保留自定义补丁表与 INI）。
+4. 双击解压目录中的 `启动离线游戏.bat` 启动游戏（启用精英兵或凡尔登方案时会自动加载对应的已应用 Frosty 方案）。
 
-### 更新与首次迁移
+### 更新与历史版本迁移
+> 内置一键更新器属于 `0.4.0-beta.1` 新特性，仅在新版本正式发布后的新包中可用；已发布的 `v0.3.0-beta.1` 旧包及历史 `release/12.4` 旁线均需在 `v0.4.0-beta.1` 正式发布后手动下载完整 ZIP 与同页 `SHA256SUMS.txt` 完成首次迁移（切勿用旧旁线脚本查找 beta 版本）。
 
-> 本节介绍的内置更新功能属于 `0.4.0-beta.1` 迭代特性，仅在包含更新器的新版本正式发布后的新包中可用；当前已发布的 `v0.3.0-beta.1` 旧包不含更新器。
+- **在线检查更新（新包）**：双击 `一键检查更新.bat`。优先直连 GitHub，失败时可按 `scripts/update_mirrors.txt` 的 `[api]` / `[download]` 回退至 HTTPS 镜像；镜像仅用于发现或传输，安装前强制核对官方 GitHub API 哈希或官方 `SHA256SUMS.txt`。支持 `-NoMirror`（仅直连）与 `-CheckOnly`（仅检查）。
+- **本地包离线更新（新包）**：将官方完整 ZIP 与同页 `SHA256SUMS.txt` 放入同一目录，双击 `一键更新-本地包.bat`（或直接将 ZIP 拖到脚本上），校验通过后自动备份并安装。
 
-未更新的 `v0.3.0-beta.1` 客户端与所有 `release/12.4` 旁线均应等待 `v0.4.0-beta.1` 在官方 Public Beta 页真正发布后，再手动下载完整包、核对同页 `SHA256SUMS.txt` 并安装。
-
-#### 新包在线检查更新
-
-在新版本发布包中，双击包内「一键检查更新.bat」即可检查更新。
-
-更新会先直连 GitHub 查询发行并下载，也可在 `scripts/update_mirrors.txt` 的 `[api]` 与 `[download]` 中分别为发行列表和 ZIP 下载配置 HTTPS 镜像；镜像仅用于发现或传输，不作为校验权威。安装需核对官方 GitHub API 的附件 SHA-256 或 GitHub 该发行的 `SHA256SUMS.txt`；无法获取官方校验依据时，可使用本地 ZIP 与独立获取的官方 `SHA256SUMS.txt` 离线更新。
-- 禁用镜像、仅直连官方：`一键检查更新.bat -NoMirror`；
-- 仅检查新版本不安装：`一键检查更新.bat -CheckOnly`。
-
-#### 新包从本地包离线更新
-
-1. 将从官方发布页下载的完整压缩包（`BF1BOT-AI-Patch-v*-win-x64.zip`）与**同一发布页可信来源的 `SHA256SUMS.txt`** 放入**同一目录**。
-2. 双击包内「一键更新-本地包.bat」（或将 ZIP 压缩包直接拖放到该批处理脚本上）。
-3. 更新器先依据同目录的 `SHA256SUMS.txt` 完成整包校验，校验通过后自动安装，**保留现有自定义配置并自动创建备份**。
-
-### 方式二：使用本地 Web 配置台
-完整解压 Windows x64 发布包，双击顶层的 `参数控制台.bat` 即可。发布包自带 Python 运行时。若浏览器未自动打开，可复制控制台显示的本机地址。
-
-使用源码时需要 Python 3.10 或更高版本。也可以在仓库根目录运行以下命令。
+### 方式二：使用参数控制台（GUI）
+- **发行包用户**：双击解压目录顶层的 `参数控制台.bat`（内置运行时，无需安装 Python）。
+- **源码用户**（需 Python 3.10+）：在仓库根目录执行：
 
 ```powershell
 .\gui\launch_gui.bat --port 18765
-```
-
-
-源码启动时若提示 Python 版本过低，可按窗口中显示的解释器路径检查本机环境。
-
-如需部署仓库外部编译好的 `dinput8.dll`，可传入路径：
-
-```powershell
+# 如需部署仓库外自行编译的 dinput8.dll：
 .\gui\launch_gui.bat --proxy-dll "D:\BF1Builds\dinput8.dll"
 ```
 
-详细用法见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
+详细功能说明见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
 
-#### 精英兵与可选资源方案（实验性，默认关闭）
+### 方式三：手动安装与一键回退
+- **手动安装**：退出游戏 → 将原版约 7.5 MB 的 `dinput8.dll` 改名为 `bf1bot.dll` → 复制 `files\` 下 `dinput8.dll`、`bf1bot_patches.txt`、`bf1bot_spot.ini`、`bf1bot_tweaks.ini` 至游戏根目录 → 运行 `启动离线游戏.bat` 或 `BF1OFFLINE.exe`。
+- **一键回退**：退出游戏后双击 `一键卸载还原.bat`，自动恢复原版 `dinput8.dll` 并清理补丁文件与版本标记。完整细节见 [release/安装与回退说明.txt](release/安装与回退说明.txt)。
 
-在配置台「对局设置 → 精英兵」中，可按需选择**仅人机**、**仅玩家**或**人机和玩家同时启用**，再将配置部署到游戏目录。开启玩家选项后，在部署地图底部的职业栏选择「战壕奇兵」等精英职业，下方会显示该职业的整套装备。每队名额、职业名单和冷却仅对人机生效；人机名额设为 0 或职业全未勾选时，按关闭人机处理。
+---
 
-精英兵及相关地图修正资源均为**可选项**，发行包不一定随附现成的 `.fbmod` 文件。若所用发行包未附带现成资源包或需要重新生成，请使用 **Frosty Editor 1.0.6.3** 导出：
+## 可选 Frosty 资源方案（实验性，默认关闭）
 
-- 双击 `准备精英兵资源.bat`，选择 Frosty Editor 1.0.6.3 和完整游戏目录，即可导出 AI 配套包（`BF1-Bot-Elite-Deploy.fbmod`）与玩家配套包（`BF1-Player-Elite-Menu.fbmod`）；
-- 也可在 Frosty Editor 1.0.6.3 的 `Tools` 菜单中使用 `BF1EliteDeploy.dll` 手动导出。
+以下扩展均依赖 **Frosty Editor 1.0.6.3** 与 Frosty Mod Manager，发行包不保证附带现成 `.fbmod` 文件，且资源导出成功不等于全图实机已彻底稳定：
 
-新导出器生成的资源包类别为 `BF1BOT Elite Resources`，版本号与发行 SemVer 保持一致。对于旧 `Gameplay` 或空类别资源包，仅常规精英方案兼容人机 **1.1.0 或更高版本**、玩家职业栏 **1.2.0 或更高版本**，且人机与玩家同时启用时两个包须为同系列同版本。由于历史 `Gameplay` 1.0 资源包存在同名不同内容的情况、无法可靠验证其内容（包括从 12.3 优化版等旧环境沿用的 1.0 资源包），无法验证时请使用新导出器重新生成，并在 Frosty Mod Manager 中替换旧包后重新应用方案。
+- **精英兵资源导出**：双击发行包 `准备精英兵资源.bat`（或在 Frosty Editor 使用 `BF1EliteDeploy.dll`），导出 AI 包（`BF1-Bot-Elite-Deploy.fbmod`）与玩家包（`BF1-Player-Elite-Menu.fbmod`，类别 `BF1BOT Elite Resources`，版本号与发行 SemVer 一致）。历史同名 `Gameplay 1.0` 无法可靠校验时，请用新版导出器重新生成并在 Frosty 中替换后重新应用。
+- **征服胜利分数**：将 `BF1ConquestScore.dll` 放入 Frosty Editor 1.0.6.3 的 `Plugins` 目录，在配置台「对局设置 → 征服胜利条件」保存基础目标分（`1–100000`），再于空白工程执行 **Tools → Export BF1 conquest score...** 导出 `.fbmod` 并启用。
 
-在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组及顺序，按下表追加对应资源包并点击应用生成 `ModData`：
+在 Frosty Mod Manager 复制现有方案并按需追加资源包后应用生成 `ModData`，控制台/启动器会自动匹配兼容方案：
 
-| 启用组合 / 场景 | 推荐 Frosty 方案名 | 追加的可选资源包 | 说明与限制 |
-| --- | --- | --- | --- |
+| 场景 | 推荐 Frosty 方案名 | 追加的资源包 | 注意事项 |
+| :--- | :--- | :--- | :--- |
 | 仅人机（常规） | `BF1Bot-Elite-AI` | `BF1-Bot-Elite-Deploy.fbmod` | 常规人机精英配置 |
-| 仅玩家 | `BF1Bot-Elite-Player` | `BF1-Player-Elite-Menu.fbmod` | 实验性；在出生职业栏选战壕奇兵等 |
-| 人机和玩家 | `BF1Bot-Elite-Both` | `BF1-Bot-Elite-Deploy.fbmod` + `BF1-Player-Elite-Menu.fbmod` | 两个资源包须同系列同版本 |
-| 仅人机（PostSpawn 专用） | `BF1Bot-Elite-AI-PostSpawn` | `BF1-Bot-Elite-Deploy.fbmod` | 通过原版服务器出生事件给 AI 配装，不改写前端 `NetworkRegistry`；仅接受符合资源要求的已应用方案，**禁止混入玩家包** |
-| 人机 PostSpawn + 凡尔登 | `BF1Bot-Elite-AI-PostSpawn-Frontline` | `BF1-Bot-Elite-Deploy.fbmod` + `BF1-Verdun-Frontline.fbmod` | 同上，仅接受符合资源要求的已应用方案，**禁止混入玩家包** |
-| 仅凡尔登出生点修正 | `BF1Bot-Frontline` | `BF1-Verdun-Frontline.fbmod` | 仅加载凡尔登末区出生点修正 |
-双击发布包的 `启动离线游戏.bat` 或在配置台点击「启动游戏」，均会自动匹配兼容的已应用方案。常规精英方案在符合资源校验时也支持识别自定义方案名，存在多个匹配时可使用上表标准名称指定要启动的那一份；PostSpawn 专用方案与凡尔登方案建议使用上表对应名称，且 PostSpawn 专用方案只接受符合资源要求的已应用方案、不可混入玩家菜单包。配置台只负责匹配与选择方案，不负责替代 Frosty 应用生成 `ModData`。
+| 仅玩家 | `BF1Bot-Elite-Player` | `BF1-Player-Elite-Menu.fbmod` | 出生职业栏可选战壕奇兵等 |
+| 人机 + 玩家 | `BF1Bot-Elite-Both` | 上述两个配套包 | 两包须同系列、同版本 |
+| 仅人机（PostSpawn） | `BF1Bot-Elite-AI-PostSpawn` | `BF1-Bot-Elite-Deploy.fbmod` | 仅接受合规已应用方案，**严禁混入玩家包** |
+| PostSpawn + 凡尔登 | `BF1Bot-Elite-AI-PostSpawn-Frontline` | 上述 AI 包 + `BF1-Verdun-Frontline.fbmod` | 同上，**严禁混入玩家包** |
+| 仅凡尔登末区出生点 | `BF1Bot-Frontline` | `BF1-Verdun-Frontline.fbmod` | 仅调整凡尔登末区 4 个备用出生点 |
 
-- 取消勾选人机精英兵并重新部署即可关闭该项，已启用的凡尔登出生点修正会保留；
-- 所有可选资源方案均关闭时，直接启动 `BF1OFFLINE.exe`；
-- 需要临时跳过可选资源方案时，可在部署页点击「按原方式启动本次游戏」。
-
-#### 凡尔登行动末区出生点修正（实验性，可选方案）
-
-针对凡尔登行动第三战区（末区）后场出生的防守 AI 易在原地徘徊、不向据点推进的问题，该可选资源（`BF1-Verdun-Frontline.fbmod`，发行包不一定默认附带，可按需获取或导出）调整了第三战区四个 `AlternateSpawnEntityData` 后场备用出生点的位置，使其落在步兵可正常通行的区域。
-
-- **启用步骤**：在 Frosty Mod Manager 中基于原模组方案新建或复制方案，单独使用时命名为 `BF1Bot-Frontline`（搭配人机 PostSpawn 使用时命名为 `BF1Bot-Elite-AI-PostSpawn-Frontline` 并同时追加新版 `BF1-Bot-Elite-Deploy.fbmod`），追加 `BF1-Verdun-Frontline.fbmod` 后点击应用生成 `ModData`；随后在配置台「部署与备份 → 启动选项」勾选对应开关，点击「启动游戏」。
-- 该修正属于实验性功能，资源导出或方案加载成功不代表实机全图行为已彻底修复。
-
-#### 从原版离线模组压缩包导入（`0.4.0-beta.1` 待发布新功能）
-
-尚未安装原版离线模组时，可在配置台「部署与备份 → 原版离线模组导入」直接选择 `BF1BOT_3779779_Pre-Alpha_v0.3.zip`：
-
-- 校验压缩包必须包含 `BF1OFFLINE.exe`、`2042LSX.dll` 与大小 ≥ 1 MB 的 `dinput8.dll`，拒绝包含 `..` 路径穿越条目与超大压缩包；
-- 解压后自动将原版模组的 `dinput8.dll` 改名为 `bf1bot.dll`；
-- 导入前将游戏原文件快照备份到 `bf1bot_vanilla_backup\`（仅首次创建；不含 `config.txt` 与约 208 MB 的 `BF1OFFLINE.exe`）；
-- 导入完成后照常点击「一键部署」写入代理 DLL 与热补丁规则（新包启用附加规则的默认部署为 116 条，即基础 113 条 + 走廊 3 条；载具防抖 3 条另选，共 119 条；若已有自定义规则表则按实际配置为准）。
-
-「随机人机名」在同一页的离线规则中开启。部署并重启游戏后，新建 AI 会显示本局的呼号。同一名册位置的呼号在本次游戏进程中固定。
-
-#### 调整征服胜利分数
-
-1. 将 `BF1ConquestScore.dll` 放入 Frosty Editor 1.0.6.3 的 `Plugins` 目录，启动编辑器并打开完整的《战地 1》安装目录。
-2. 在配置台「对局设置与自动标记 → 征服胜利条件」保存基础目标分数（1–100000，首次预填 1000）。
-3. 在空白 Frosty 工程里选择 **Tools → Export BF1 conquest score...**，确认分数并导出 `.fbmod`。在 Frosty Mod Manager 中导入并启用该包。更改分数后需重新导出并启用新版。
-
-插件调整普通征服与小型征服布局的基础胜分，两队计分器和回合结算沿用游戏原有的分数倍率。
-
-### 方式三：手动安装与回退
-- **手动安装**：退出游戏 → 将原版 `dinput8.dll` 改名为 `bf1bot.dll` → 复制 `dinput8.dll`（代理）、`bf1bot_patches.txt`、`bf1bot_spot.ini`、`bf1bot_tweaks.ini` 至游戏根目录。
-- **一键回退**：退出游戏后双击 `一键卸载还原.bat`（或删除上述 4 个文件与 `bf1bot_patch.log`，并将 `bf1bot.dll` 改回 `dinput8.dll`）。
-- 完整步骤见 [release/安装与回退说明.txt](release/安装与回退说明.txt)。
+详细架构、回退与排障见 [docs/实验功能说明.md](docs/实验功能说明.md)。
 
 ---
 
 ## 配置说明
 
-所有配置文件均带有详细注释，修改后**重启游戏**生效：
+所有配置文件均含详细注释，修改后**重启游戏**生效：
 
 | 配置文件 | 作用 |
 | :--- | :--- |
-| [patches/bf1bot_spot.ini](patches/bf1bot_spot.ini) | 控制原生自动标记开关、步兵/载具/AA 探测距离、冷却与全局频控 |
-| [patches/bf1bot_tweaks.ini](patches/bf1bot_tweaks.ini) | 控制投掷节奏、载具补位/接管/脱困、飞机反 AA、CPU 拓扑调度、行动模式、玩家优先及离线规则（`random_bot_names`、`prefer_ammo_crate` 等） |
-| [patches/bf1bot_patches.txt](patches/bf1bot_patches.txt) | 113 条热补丁定义（按模块分块）。如需关闭某模块，请注释该模块下**全部** `0x` 开头行，切勿只注释跳板入口或代码洞穴的一部分 |
-
-`bf1bot_tweaks.ini` 的 `[performance]` 默认在多名步兵同时寻路时缩短每次搜索的时间片，后续更新从原进度继续。设 `spread_infantry_path_work=0` 可恢复原版时间片。默认每 120 个 AI tick（约 4 秒）记录一次各人机的 `bots_motion` 和 `bots_weapon`。需要逐秒记录时可设 `sample_bot_motion_logs=0`。修改后重启游戏。
+| [patches/bf1bot_spot.ini](patches/bf1bot_spot.ini) | 原生自动标记总开关、步兵/载具/AA 探测距离、冷却与全局频控 |
+| [patches/bf1bot_tweaks.ini](patches/bf1bot_tweaks.ini) | 投掷节奏、载具/脱困/攻城炮、防空炮停火强度、CPU 调度与日志采样、行动模式与增援、玩家优先与换队、兵种/武器/道具禁用、开火/烟雾、伤害倍率、精英兵与迫击炮开关 |
+| [patches/bf1bot_patches.txt](patches/bf1bot_patches.txt) | 113 条基础热补丁表（按模块分块）。手动关闭某模块须注释该块**全部** `0x` 行，切勿只注释跳板入口或代码洞穴的一半 |
+| `patches/extensions/*.json` | 可选附加规则包，在配置台「武器与装备权限」勾选后随部署合并进补丁表 |
 
 ---
 
-## 从源码编译代理 DLL
+## 代理技术与钩子概览
 
-环境要求：Windows x64 + [MSYS2](https://www.msys2.org/) UCRT64 工具链（`gcc`、`objdump` 与 `windres`，默认位于 `C:\msys64\ucrt64\bin`，可用 `-Gcc` 指定路径）+ [Python 3.10+](https://www.python.org/) + [Git](https://git-scm.com/)（正式构建需要 Git）。
+- **导出与依赖**：`dinput8.dll` 仅转发 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准 DirectInput8 导出，采用静态链接，运行期仅依赖 Windows 原生 `KERNEL32.dll` 与 `ucrtbase.dll`（无需额外运行库）；全面支持宽字符路径，游戏目录只读时自动回退日志至 `%TEMP%\BF1BOT-<PID>-patch.log`。
+- **字节安全与巡检**：加载 `bf1bot.dll` 后，每条热补丁与每组钩子安装前均强制核对 `EXPECT` 原始字节（任一不符则拒绝写入该组）；后台 `watchdog` 持续核验补丁与钩子完整性并将状态写入 `bf1bot_patch.log`。
+- **钩子分组一览**（`proxy/proxy.c` + `proxy/repair.S`）：
 
-在仓库根目录执行：
+| 钩子组（日志标识） | 处数 | 启用条件 / 职责 |
+| :--- | ---: | :--- |
+| `spot_hooks` | 3 | `enable_auto_spot=1`：视线检测与服务端原生 `ActiveSpot` 调用 |
+| `vehicle_hooks` | 2 | `enable_passenger_approach=1`：步兵主动靠近慢速友军载具补位 |
+| `v35_hooks` | 17 | 默认启用：司机接管、载具脱困、短程/侧路推进、弃车宽限与行动前线修复 |
+| `p1_hooks` | 最多 12 | 按 `enable_player_seat_priority` / `vehicle_spawn_grace_ms` / `enable_player_team_priority` 启用 |
+| `bl9_howitzer` | 3 | `enable_bl9_howitzer=1`：凡尔登 BL 9.2 攻城炮识别、射界与原生炮控输入 |
+| `player_supply` | 2 | 默认启用：低血量/低弹药玩家优先补给 |
+| `fixed_aa` | 1 | `fixed_aa_pause_ticks > 0`：定点防空炮对空错峰停火 |
+| `infantry_path_budget` | 1 | `spread_infantry_path_work=1`：同帧多步兵寻路时间片分摊 |
+| `bot_loadout` | 最多 5 | 按兵种/武器/道具禁用及 AI 精英兵开关启用 |
+| `combat_sight` | 最多 4 | 按 `shotgun_reaction_ms` 与 `smoke_sight` 启用 |
+| `defender_relief` / `soldier_damage` / `ammo_crate` / `player_elite_menu` / `bot_names` | 1–2 / 组 | 按对应 INI 开关按需安装，未启用时不写入目标指令 |
+
+- **验证生效**：启动游戏进入对局后检查 `bf1bot_patch.log`，正常应包含 `patch summary: ok=116 fail=0 skipped=0`（自定义表按实际条数）、`spot_hooks installed=3`、`vehicle_hooks installed=2`、`v35_hooks installed=17` 及 `spot_engine ready native_active=0x153DC00`。
+
+---
+
+## 从源码编译
+
+环境要求：Windows x64 + [MSYS2](https://www.msys2.org/) UCRT64 工具链（`gcc`、`objdump`、`windres`，默认位于 `C:\msys64\ucrt64\bin`，可用 `-Gcc` 指定）+ [Python 3.10+](https://www.python.org/) + [Git](https://git-scm.com/)。建议将所有产物输出到仓库外目录：
 
 ```powershell
 $outDir = Join-Path (Split-Path -Parent $PWD.Path) 'bf1bot-build'
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+# 1. 编译代理 DLL（自动校验仅导入 KERNEL32.dll / ucrtbase.dll 及 6 个导出）
 $dll = Join-Path $outDir 'dinput8.dll'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\proxy\build.ps1 -Out $dll
-```
 
-构建脚本会静态链接生成仅依赖 `KERNEL32.dll` 与 `ucrtbase.dll` 的代理 DLL，并自动通过 `objdump` 校验导入表及 [proxy/dinput8.def](proxy/dinput8.def) 中的 6 个标准导出符号。
-
-两个 Frosty 插件使用 Frosty Editor 1.0.6.3 随附的 SDK。精英兵插件还会读取编辑器自带的 MeshSetPlugin 和 AtlasTexturePlugin，用于解析装备依赖。以下命令分别生成 `BF1ConquestScore.dll` 和 `BF1EliteDeploy.dll`（精英兵插件同时生成 `BF1ElitePrepare.exe`）。
-
-```powershell
+# 2. 可选：编译两个 Frosty 插件（需 Frosty Editor 1.0.6.3 SDK 与 64 位 .NET Framework 编译器）
 .\tools\conquest\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
 .\tools\elite_deploy\build.ps1 -FrostyDirectory 'D:\FrostyEditor' -OutputDirectory $outDir
 ```
 
+正式版本打包与发行流程请严格按 [docs/版本管理与发行.md](docs/版本管理与发行.md) 执行。
+
 ---
 
-## 目录结构
+## 目录结构与文档导航
 
 ```text
 bf1_bot-Optimize/
+├─ VERSION                 # 唯一项目发行版本号（裸单行 SemVer）
 ├─ LICENSE                 # MIT 开源许可证
-├─ gui/                    # Web 配置台（启动脚本、后端、前端、预设、日志模块）
-│  └─ data/                # 装备目录数据（class_equipment.json，中文名 + 资源 ID）
-├─ proxy/                  # 代理加载器源码（C / 汇编 / 构建脚本 / 测试）
-├─ patches/                # 113 条补丁表、默认 INI 配置与逆向笔记
-├─ release/                # 一键安装与卸载脚本
-├─ tools/                  # 校验与打包辅助脚本
-├─ tests/                  # 配置台与日志系统单元测试
+├─ AGENTS.md               # AI 代理协作指引
+├─ CONTRIBUTING.md         # 贡献指南与标准 Release 信息模板
+├─ gui/                    # 本地 Web 参数控制台与中文装备目录（data/）
+├─ proxy/                  # 代理加载器源码（C / 汇编 / 构建脚本 / 原生测试）
+├─ patches/                # 113 条基础补丁、默认 INI、附加规则包（extensions/）
+├─ release/                # 一键安装、卸载、更新、启动脚本与随包说明
+├─ tools/                  # 正式打包器、回归测试、日志分析与 Frosty 插件源码
+├─ tests/                  # Python 自动化单元测试
 ├─ dumpwork/               # 内存取证与分析脚本
-└─ docs/                   # 变更记录、GUI 说明与验证文档
+└─ docs/                   # 专题指南、发行手册、变更记录与历史归档
 ```
 
----
-
-## 文档导航
-
-- [GUI 使用说明](docs/GUI使用说明.md)
+### 用户文档
+- [本地配置台使用说明](docs/GUI使用说明.md)
+- [实验功能说明（精英兵 / 防守方增援）](docs/实验功能说明.md)
+- [随包安装与回退说明](release/安装与回退说明.txt) · [新手三步走](release/新手请先看.txt)
 - [变更记录（CHANGELOG）](docs/CHANGELOG.md)
-- [部署与打包说明](docs/部署说明.md)
-- [安装与回退说明](release/安装与回退说明.txt)
-- [人机卡住与重新部署-方案](docs/人机卡住与重新部署-方案.md)
-- [发布约定（Pre-release / 命名 / 正文要求）](docs/发布约定.md)
-- [v0.3.0-beta.1（Public Beta）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1)
-- [逆向与验证记录（v3.3）](docs/逆向与验证-v3.3.md)
+
+### 协作者与发行文档
+- [参与贡献与标准 Release 格式](CONTRIBUTING.md)
+- [版本管理与手动发行手册](docs/版本管理与发行.md)
+- [AI 代理指引](AGENTS.md)
+
+### 专题研究与历史归档
+- [人机卡住与重新部署方案](docs/人机卡住与重新部署-方案.md)
+- [历史发布标签索引（release/12.4 旁线对照）](docs/发布约定.md)
+- [逆向与验证记录（v3.3）](docs/逆向与验证-v3.3.md) · [部署说明（v3.4 历史归档）](docs/部署说明.md)
+
+> **版本编号说明**：原主线旧开发编号止于 `v3.5-r3`，之后切换为 SemVer 2.0.0 Public Beta（`v0.3.0-beta.1` 起），完整保留全部功能而非回退；平行旁线 `release/12.4` 留存的历史标签（`v12.4.0–7`、`v3.5-r4–11`、`v3.6.0–15`，GitHub Latest 目前仍指向 `v3.6.14`）原样保留，详见 [docs/版本管理与发行.md](docs/版本管理与发行.md) 与 [docs/发布约定.md](docs/发布约定.md)。
 
 ---
 
 ## 常见问题
 
-载具的走廊与防抖规则对部分玩家反馈的原地前后蠕动现象的实际效果，仍待完整游戏实测验证。
-
-- 若因网络环境无法直连获取官方元数据或下载失败，请使用浏览器前往官方 GitHub Releases 页面手动下载完整 ZIP 与同页 `SHA256SUMS.txt`，再按下方本地包方式更新。
-
-- **启动闪退或补丁未生效**：检查游戏目录下的 `bf1bot_patch.log`（目录只读时自动回退至 `%TEMP%\BF1BOT-<PID>-patch.log`）。`MISMATCH` 表示模组版本不匹配，`REVERTED` 表示补丁被覆盖；同时确认 `bf1bot.dll` 为原版约 7.5 MB 的模组文件。
-- **杀毒软件误报**：代理 DLL 涉及运行期内存字节修改，容易触发启发式拦截。请仅从官方 Release 获取或自行从源码编译核验。
-- **路径兼容性**：代理已全面使用宽字符路径，但《战地 1》本体对含中文/特殊字符的路径仍可能异常，建议优先使用纯英文目录。
+- **启动闪退或补丁未生效**：查看游戏目录 `bf1bot_patch.log`（只读目录回退至 `%TEMP%\BF1BOT-<PID>-patch.log`）。`MISMATCH` 表示模组版本不匹配，`REVERTED` 表示补丁被覆盖；同时确认 `bf1bot.dll` 为原版约 7.5 MB 的模组文件。
+- **提示缺少 `files\dinput8.dll` 或安全软件拦截**：先用同页 `SHA256SUMS.txt` 核对压缩包完整性，确认完整解压到新目录并检查杀毒软件隔离记录，勿直接停用系统防护。
+- **无法直连 GitHub 更新**：浏览器打开官方发布页同时下载完整 ZIP 与同页 `SHA256SUMS.txt` 放到同一目录，再使用「本地包离线更新」方式安装。
+- **中文路径兼容性**：代理已全面支持宽字符路径，但《战地 1》本体对中文或特殊符号路径仍可能异常，建议优先使用纯英文目录。
 - **人机不自动标记**：确认 `bf1bot_spot.ini` 中 `enable_auto_spot=1`，查看日志中 `spot_stats` 是否增长，并核对当前对局原生 `Enable3dSpotting` / `EnableMinimapSpotting` 设置。
 
 ---
 
 ## 安全、免责与致谢
 
-- **安全与隐私**：本仓库不包含任何可执行二进制、账号凭据或本机隐私路径；补丁写入前强制校验 `EXPECT` 字节，运行期由 watchdog 持续监控补丁完整性。
-- **AI 辅助开发**：本项目在开发、逆向整理与文档撰写过程中广泛采用了 AI 辅助编程工具，所有关键改动均结合离线校验与实机测试进行复核，但仍可能存在边界缺陷，欢迎通过 Issue 反馈。
-- **免责声明**：本项目仅用于单机 / 离线人机行为研究与学习，不涉及联机、反作弊绕过或任何商业分发。使用前请备份存档，使用本工具产生的一切风险由使用者自行承担。
-- **不含游戏本体与闭源模组**：仓库与发布包**不包含**《战地 1》任何游戏文件，也不包含原版离线模组 `BF1BOT_3779779 Pre-Alpha v0.3` 的二进制；玩家需自行准备 `BF1BOT_3779779_Pre-Alpha_v0.3.zip`，再通过配置台的「原版离线模组导入」安装。该模组的著作权归其作者所有。
-- **联机不可用**：本项目面向离线人机模式（`BF1OFFLINE.exe`），不支持、也不应尝试用于官方联机对局；上游原版模组说明书中亦写明「此版本暂时不支持联机」。
-- **AI 辅助与责任边界**：本项目在需求设计、架构决策与实机测试由维护者负责，代码实现、逆向整理、自动化脚本与文档大量借助 AI 辅助完成；关键改动均配合离线校验与实机验证复核，但**不承诺无缺陷**，请在理解风险后使用。
-- **致谢**：感谢 **Misaka_Mikoto_01** 开发的原版 **BF1BOT_3779779 Pre-Alpha v0.3** 离线人机模组；装备目录数据参考 **siilm/battlefield-director**（MIT）与 **bili-22/BF1.ServerAdminTools** 的武器数据整理；换边/满员逻辑与代理补丁源自上游 **BF1BOT AI Patch** 社区贡献。
+- **离线限定与免责**：本项目仅面向《战地 1》离线人机模式（`BF1OFFLINE.exe`）研究与单机体验，不支持也不应用于任何官方联机对局或商业分发；使用前请备份配置与存档，相关风险由使用者自行承担。
+- **AI 辅助与质量边界**：本项目大量借助 AI 辅助编程与文档整理，关键改动均结合单元测试与实机日志复核，但处于 Public Beta 阶段**不承诺无缺陷**，欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 反馈问题。
+- **致谢**：感谢 **Misaka_Mikoto_01** 开发的原版 **BF1BOT_3779779 Pre-Alpha v0.3**；装备目录数据参考 **siilm/battlefield-director**（MIT）与 **bili-22/BF1.ServerAdminTools**；感谢所有参与逆向、测试与提交反馈的社区贡献者。
 
 ## 许可证
 
