@@ -3090,7 +3090,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   sight_smoke=GetPrivateProfileIntW(L"rules",L"smoke_sight",0,g_tweakpath)==1;
   sight_mask=(sight_reaction_ms ? SIGHT_REACTION : 0) | (sight_smoke ? SIGHT_SMOKE : 0);
   if (sight_mask && !gameplay_install(p1_mod,sight_mask,sight_hooks,SIGHT_NHOOK,"combat_sight")) sight_mask=0;
-  if (GetPrivateProfileIntW(L"operations",L"defender_reinforcements",0,g_tweakpath)==1) {
+  if (GetPrivateProfileIntW(L"operations",L"defender_reinforcements",1,g_tweakpath)==1) {
     defender_relief_active=gameplay_install(p1_mod,1,&defender_relief_hook,1,"defender_relief");
     if (!defender_relief_active) plog("defender_relief unavailable");
   }

@@ -201,7 +201,7 @@ ELITE_PARAMETERS = {
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
 }
 TWEAK_OPERATIONS_PARAMETERS = {
-    "defender_reinforcements": boolean(False, "实验：把部分防守方借调去受威胁的友方据点（写入 bf1bot_tweaks.ini 的 [operations]）。"),
+    "defender_reinforcements": boolean(True, "行动模式：在保留驻守的前提下，增援受压的友方据点。"),
 }
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
@@ -1475,9 +1475,17 @@ def launch_profile_status(game, key="auto"):
         raise ConfigError(f"未知的启动方案：{key}")
     game = Path(game)
     profile = None
+    elite_ai_ready = False
     try:
         if key == "auto":
-            profile = elite_launch_profile(game)
+            expected = _required_elite_mods(game)
+            profile = _find_elite_profile(game, expected)
+            elite_ai_ready = ELITE_AI_MOD in expected
+            if not elite_ai_ready:
+                try:
+                    elite_ai_ready = _find_elite_profile(game, [ELITE_AI_MOD]) is not None
+                except (ValueError, OSError):
+                    pass
         elif key != "none":
             name, expected = LAUNCH_PROFILES[key]
             profile = game / "ModData" / name
@@ -1489,7 +1497,7 @@ def launch_profile_status(game, key="auto"):
         return dict(key=key, ready=False, profile=profile.name if profile else None,
                     path=str(profile) if profile else "", reason=str(exc))
     return dict(key=key, ready=True, profile=profile.name if profile else None,
-                path=str(profile.absolute()) if profile else "", reason="")
+                path=str(profile.absolute()) if profile else "", reason="", elite_ai_ready=elite_ai_ready)
 
 
 def frontline_profile(game):
@@ -1962,7 +1970,27 @@ def _create_backup(game_dir, before, writes):
     return backup.name
 
 
+def _installed_semver(game_dir):
+    try:
+        marker = {m[2].lower(): _unquote(m[3]) for section, m, _ in
+                  _ini_lines(_read_ini(game_dir / "bf1bot_patch_version.txt")) if not section and m}
+        if marker.get("version_scheme") == "semver":
+            version = marker.get("version")
+            parse_version(version)
+            return version
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _proxy_downgrade(installed):
+    return installed is not None and (
+        parse_version(installed).precedence_key() > parse_version(RELEASE_VERSION.removeprefix("v")).precedence_key())
+
+
 def _proxy_update_available(game_dir):
+    if _proxy_downgrade(_installed_semver(game_dir)):
+        return False
     source, target = _proxy_dll_path(), game_dir / PROXY_FILE
     if not (game_dir / "bf1bot.dll").is_file() or not source.is_file():
         return False
@@ -1994,6 +2022,11 @@ def deploy_to_game_dir(config, game_dir, options=None):
         write_config = options.get("write_mod_config", False)
         op.fields.update(write_mod_config=write_config, row_count=preview["row_count"])
         with WRITE_LOCK:
+            if options.get("copy_proxy_dll"):
+                installed = _installed_semver(game_dir)
+                if _proxy_downgrade(installed):
+                    raise ConfigError(f"游戏目录已安装 v{installed}，不能用配置台 {RELEASE_VERSION} 覆盖 dinput8.dll。"
+                                      "请使用新版补丁包目录中的「参数控制台.bat」。")
             copy_proxy = options["copy_proxy_dll"] if "copy_proxy_dll" in options else _proxy_update_available(game_dir)
             op.fields["copy_proxy_dll"] = copy_proxy
             op.emit("Deployment preflight passed")
@@ -2183,10 +2216,14 @@ def inspect_game_dir(game_dir):
         game_dir = _game_path(game_dir)
         op.stage = "inspect"
         with WRITE_LOCK:
+            installed = _installed_semver(game_dir)
+            downgrade = _proxy_downgrade(installed)
             result = dict(
                 game_dir=str(game_dir),
                 files={name: _file_info(game_dir / name) for name in GAME_FILES},
-                proxy_update_available=_proxy_update_available(game_dir),
+                installed_version=installed,
+                proxy_downgrade_blocked=downgrade,
+                proxy_update_available=not downgrade and _proxy_update_available(game_dir),
                 elite_profile=elite_profile_status(game_dir),
                 patch_log=read_patch_log(game_dir / LOG_FILE),
                 runtime_logs=[dict(name=path.name, path=str(path), pid=int(RUNTIME_NAME.fullmatch(path.name)[1]),

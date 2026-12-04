@@ -1,81 +1,185 @@
 /* gcc -O2 -Iproxy proxy/tests/defender_relief.c proxy/repair.S -o relief.exe
-   relief.exe unpacked-rva-image.bin */
+   relief.exe [--synthetic | unpacked-rva-image.bin] */
 #include "proxy.c"
 #include <assert.h>
 
 #define AT(T,p,o) (*(T *)((BYTE *)(p)+(o)))
+enum { HOME=10, EAST, WEST, DISTANT, SOLDIERS=32 };
+static BYTE world[0x74], objectives[4][0x300], players[SOLDIERS][0x1d20];
 
-static BYTE world[0x74], objectives[2][0x300];
-static BYTE players[12][0x1d20];
+static void position(unsigned bot, float x) {
+  AT(SpotVec,repair_mod+MOD_SOLDIER_ROWS+64*bot,0x10)=(SpotVec){.x=x};
+}
 
-static void snapshot(unsigned friends, unsigned left, unsigned right, ULONGLONG now) {
+static void snapshot(unsigned friends, unsigned home, unsigned east, unsigned west, unsigned distant, ULONGLONG now) {
   AT(unsigned,repair_mod,MOD_SOLDIER_COUNT)=friends;
-  AT(unsigned,repair_mod,0x8f0750+4*(3*10+2))=left;
-  AT(unsigned,repair_mod,0x8f0750+4*(3*11+2))=right;
+  const unsigned enemies[]={home,east,west,distant};
+  for (unsigned i=0;i<4;++i) AT(unsigned,repair_mod,0x8f0750+4*(3*(HOME+i)+2))=enemies[i];
   relief_sample((Addr)world,2,now);
 }
 
-int main(int argc,char **argv) {
-  assert(argc==2);
-  repair_mod=(Addr)VirtualAlloc(NULL,0xf00000,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
-  FILE *f=fopen(argv[1],"rb");
-  assert(repair_mod && f && fread((void *)repair_mod,1,0x305000,f)==0x305000);
-  fclose(f);
-  assert(gameplay_install(repair_mod,1,&defender_relief_hook,1,"defender_relief_test"));
-  AT(unsigned,repair_mod,0x7f3898)=12;
-  AT(uint64_t,repair_mod,0x3153d8+2*8)=UINT64_C(3)<<10;
-  for (unsigned i=0;i<2;++i) {
-    Addr row=repair_mod+0x3145a0+56*(10+i);
+static int choose(unsigned bot, int home, ULONGLONG now) {
+  return relief_choose(home,bot,AT(unsigned,repair_mod,0xebf410+4*bot),
+                       AT(Addr,players[bot],0x1d18),&relief.soldiers[bot].pos,now);
+}
+
+static unsigned loans(void) {
+  unsigned count=0;
+  for (unsigned i=0;i<RELIEF_LIMIT;++i) count+=relief.orders[i].body!=0;
+  return count;
+}
+
+static void field(void) {
+  ++AT(unsigned,repair_mod,MOD_GENERATION);
+  AT(unsigned,repair_mod,0x7f3898)=DISTANT+1;
+  AT(uint64_t,repair_mod,0x3153d8+2*8)=UINT64_C(15)<<HOME;
+  const float x[]={0,350,-350,550};
+  for (unsigned i=0;i<4;++i) {
+    Addr row=repair_mod+0x3145a0+56*(HOME+i);
     AT(Addr,row,0)=(Addr)objectives[i];
-    AT(SpotVec,row,8)=(SpotVec){.x=140.0f*i};
+    AT(SpotVec,row,8)=(SpotVec){.x=x[i]};
     AT(BYTE,objectives[i],0x2fc)=0x12;
     AT(unsigned,objectives[i],0x180)=2;
   }
-  for (unsigned i=0;i<12;++i) {
+  for (unsigned i=0;i<SOLDIERS;++i) {
     Addr row=repair_mod+MOD_SOLDIER_ROWS+64*i;
-    AT(unsigned,row,0x1c)=2;
+    AT(Addr,row,0)=AT(Addr,repair_mod,0xbb1c00+8*i)=(Addr)players[i];
+    AT(Addr,row,8)=AT(Addr,players[i],0x1d18)=i+1;
+    AT(unsigned,row,0x1c)=AT(unsigned,players[i],0x1c34)=2;
     AT(BYTE,row,0x20)=1;
+    AT(unsigned,repair_mod,0xebf410+4*i)=1;
+    position(i,0);
   }
-  const SpotVec home={0}, away={.x=140};
-  unsigned bots[12], n=0;
-  for (unsigned bot=0;n<12;++bot)
-    if ((17*11+37*bot)%100<35) bots[n++]=bot;
-  for (unsigned i=0;i<n;++i) {
-    AT(Addr,repair_mod,0xbb1c00+8*bots[i])=(Addr)players[i];
-    AT(unsigned,repair_mod,0xebf410+4*bots[i])=1;
-    AT(Addr,players[i],0x1d18)=i+1;
-    AT(unsigned,players[i],0x1c34)=2;
+}
+
+static void scaled_lending(void) {
+  field();
+  snapshot(12,0,20,0,0,1000);
+  snapshot(12,0,20,0,0,1500);
+  assert(choose(0,HOME,1999)==HOME);
+  snapshot(12,0,20,0,0,2000);
+  for (unsigned bot=0;bot<5;++bot) {
+    assert(choose(bot,HOME,2000)==EAST);
+    position(bot,175);
   }
+  snapshot(12,0,20,0,0,2500);
+  assert(relief.goals[HOME].nearby==7);
+  for (unsigned bot=5;bot<12-RELIEF_RESERVE;++bot) assert(choose(bot,HOME,2500)==EAST);
+  assert(choose(8,HOME,2500)==HOME && loans()==12-RELIEF_RESERVE);
 
-  snapshot(12,0,3,1000);
-  snapshot(12,0,3,2500);
-  assert(relief_choose(10,bots[0],1,1,&home,2500)==10); /* transient pressure */
-  snapshot(5,0,3,3000);
-  assert(relief.goals[10].nearby==5 && relief.goals[11].nearby==0);
-  assert(relief_choose(10,bots[0],1,1,&home,3000)==11);
-  assert(relief_choose(10,bots[1],1,2,&home,3000)==10); /* four stay */
-  snapshot(12,0,3,3500);
-  for (unsigned i=1;i<RELIEF_LIMIT;++i)
-    assert(relief_choose(10,bots[i],1,i+1,&home,3500)==11);
-  assert(relief_choose(10,bots[4],1,5,&home,3500)==10);
-  assert(relief_choose(10,bots[0],1,1,&away,3500)==11); /* retain arriving bots */
+  field();
+  snapshot(SOLDIERS,0,25,0,0,1000);
+  snapshot(SOLDIERS,0,25,0,0,2000);
+  for (unsigned bot=0;bot<16;++bot) assert(choose(bot,HOME,2000)==EAST);
+  assert(choose(16,HOME,2000)==HOME && loans()==16);
+}
 
-  snapshot(12,2,3,4000);
-  snapshot(12,2,3,5500);
-  assert(relief_choose(10,bots[0],1,1,&away,5500)==11);
-  snapshot(12,2,3,6000);
-  for (unsigned i=0;i<RELIEF_LIMIT;++i)
-    assert(relief_choose(10,bots[i],1,i+1,&away,6000)==10); /* sustained pressure at home */
-  assert(relief_choose(10,bots[4],1,5,&home,6000)==10);
+static void pressure_reversal(void) {
+  field();
+  snapshot(9,0,10,0,0,1000);
+  snapshot(9,0,10,0,0,2000);
+  assert(choose(0,HOME,2000)==EAST);
+  position(0,350);
+  position(8,170);
+  snapshot(9,1,10,0,0,2500);
+  assert(relief.goals[HOME].nearby==7);
+  assert(choose(1,HOME,2500)==HOME);
+  assert(choose(8,HOME,2500)==EAST); /* One enemy, seven stay, roaming bot is available. */
+  snapshot(9,1,10,0,0,4500);
+  assert(choose(0,HOME,4500)==EAST && choose(8,HOME,4500)==EAST);
+  position(8,0);
+  snapshot(9,2,10,0,0,5000);
+  assert(choose(0,HOME,6999)==EAST);
+  snapshot(9,2,10,0,0,7000);
+  assert(choose(0,HOME,7000)==HOME && choose(8,HOME,7000)==HOME && !loans());
 
-  snapshot(12,0,3,6500);
-  snapshot(12,0,3,8500);
-  assert(relief_choose(10,bots[0],2,12,&home,8500)==11);
+  field();
+  snapshot(9,1,10,0,0,1000);
+  snapshot(9,1,10,0,0,2000);
+  assert(choose(0,HOME,2000)==EAST && choose(1,HOME,2000)==EAST);
+  assert(choose(2,HOME,2000)==HOME);
+  snapshot(9,1,0,0,0,2500);
+  snapshot(9,1,0,0,0,7000);
+  assert(choose(0,HOME,7499)==EAST);
+  snapshot(9,1,0,0,0,7500);
+  assert(choose(0,HOME,7500)==HOME && choose(1,HOME,7500)==HOME && !loans());
+}
+
+static void split_and_roam(void) {
+  field();
+  position(0,170);
+  position(1,175);
+  position(2,350);
+  position(30,350);
+  position(31,350);
+  snapshot(SOLDIERS,0,8,6,30,1000);
+  snapshot(SOLDIERS,0,8,6,30,2000);
+  assert(choose(0,-1,2000)==DISTANT); /* No home and no nearby pressured point. */
+  assert(choose(1,HOME,2000)==WEST); /* 350m from home, outside its 85m radius; West has the greater deficit. */
+  assert(choose(2,-1,2000)==EAST);
+  assert(choose(30,HOME,2000)==EAST);
+  assert(relief.goals[EAST].nearby==3 && !relief.orders[2].incoming && !relief.orders[3].incoming);
+  unsigned east=0, west=1;
+  for (unsigned bot=3;bot<17;++bot) {
+    int target=choose(bot,HOME,2000);
+    assert(target==HOME || target==EAST || target==WEST);
+    east+=target==EAST;
+    west+=target==WEST;
+  }
+  assert(east==5 && west==6 && loans()==14);
+  snapshot(SOLDIERS,0,2,6,30,2500);
+  assert(choose(31,HOME,2500)==EAST); /* Stay even when already counted defenders cover the gap. */
+}
+
+static void invalidation(void) {
+  field();
+  snapshot(12,0,8,0,0,1000);
+  snapshot(12,0,8,0,0,2000);
+  for (unsigned bot=0;bot<4;++bot) assert(choose(bot,HOME,2000)==EAST);
+  ++AT(unsigned,repair_mod,0xebf410);
+  ++AT(Addr,players[1],0x1d18);
+  snapshot(12,0,8,0,0,2500);
+  assert(!relief.orders[0].body && !relief.orders[1].body && loans()==2);
   AT(unsigned,world,0x70)=AT(unsigned,repair_mod,0x8f58dc)=1;
-  snapshot(12,0,3,9000);
-  assert(!relief.orders[0].body && relief_choose(10,bots[0],2,12,&away,9000)==10);
+  snapshot(12,0,8,0,0,3000);
+  assert(!loans() && choose(2,HOME,3000)==HOME);
+  snapshot(12,0,8,0,0,4000);
+  assert(choose(2,HOME,4000)==EAST);
   AT(unsigned,objectives[1],0x180)=1;
-  snapshot(12,0,3,11000);
-  assert(!relief.goals[11].valid && relief_choose(10,bots[0],2,12,&home,11000)==10);
-  puts("PASS bounded lending, pressure reversal, sector reset and objective ownership");
+  snapshot(12,0,8,0,0,4500);
+  assert(!loans() && !relief.goals[EAST].valid && choose(2,HOME,4500)==HOME);
+  AT(unsigned,objectives[1],0x180)=2;
+  snapshot(12,0,8,0,0,5000);
+  snapshot(12,0,8,0,0,6000);
+  assert(choose(3,HOME,6000)==EAST && choose(4,-1,6000)==EAST);
+  AT(unsigned,objectives[0],0x180)=1;
+  snapshot(12,0,8,0,0,6500);
+  assert(loans()==1 && !relief.orders[0].body && relief.orders[1].home==-1);
+  ++AT(unsigned,repair_mod,MOD_GENERATION);
+  snapshot(12,0,8,0,0,7000);
+  assert(!loans() && choose(4,-1,7000)==-1);
+  AT(unsigned,objectives[0],0x180)=2;
+  AT(BYTE,objectives[1],0x2fc)=0x10;
+  AT(uint64_t,repair_mod,0x3153d8+2*8)&=~(UINT64_C(1)<<WEST);
+  snapshot(12,0,8,8,0,8000);
+  assert(!relief.goals[EAST].valid && !relief.goals[WEST].valid && choose(3,HOME,8000)==HOME);
+}
+
+int main(int argc,char **argv) {
+  assert(argc<=2);
+  repair_mod=(Addr)VirtualAlloc(NULL,0xf00000,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
+  assert(repair_mod);
+  if (argc==1 || !strcmp(argv[1],"--synthetic")) {
+    memcpy((void *)(repair_mod+0xd0e49),"\xe8\x32\xa6\xfc\xff",5);
+  } else {
+    FILE *f=fopen(argv[1],"rb");
+    assert(f && fread((void *)repair_mod,1,0x305000,f)==0x305000);
+    fclose(f);
+  }
+  assert(gameplay_install(repair_mod,1,&defender_relief_hook,1,"defender_relief_test"));
+  scaled_lending();
+  pressure_reversal();
+  split_and_roam();
+  invalidation();
+  puts("PASS defender relief: 16 loans, garrison, pressure windows, 350m, roaming, priority and invalidation");
 }

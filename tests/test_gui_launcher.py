@@ -51,6 +51,80 @@ class BrowserFailureTests(unittest.TestCase):
                 self.assertIn(f"手动打开 http://{http.authority}/", output.getvalue())
 
 
+class GameDiscoveryTests(unittest.TestCase):
+    def test_saved_package_and_parent_precede_windows_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved, package = root / "saved", root / "package"
+            saved.mkdir()
+            package.mkdir()
+            for directory in (saved, package, root):
+                (directory / "BF1OFFLINE.exe").touch()
+            with patch.object(server.engine, "REPO", package), patch.object(server, "_registry_game_dirs") as registry:
+                self.assertEqual(server.discover_game_dir(str(saved)), str(package))
+                (saved / "bf1bot.dll").touch()
+                self.assertEqual(server.discover_game_dir(str(saved)), str(saved))
+                (package / "BF1OFFLINE.exe").unlink()
+                self.assertEqual(server.discover_game_dir(None), str(root))
+                registry.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows registry and drive paths")
+    def test_registry_views_and_steam_libraries_precede_the_fixed_drive_fallback(self):
+        import ctypes
+        import winreg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ea, uninstall, steam, library = (root / name for name in ("EA", "Uninstall", "Steam", "游戏库"))
+            steam_game = library / server.STEAM_GAME
+            common_game = root / "Games/BF1"
+            for directory in (ea, uninstall, steam_game, common_game):
+                directory.mkdir(parents=True)
+                (directory / "BF1OFFLINE.exe").touch()
+            (steam / "steamapps").mkdir(parents=True)
+            vdf = steam / "steamapps/libraryfolders.vdf"
+            path = str(library).replace("\\", "\\\\")
+            vdf.write_text(f'"libraryfolders" {{ "1" {{ "path" "{path}" }} }}', encoding="utf-8-sig")
+            hklm, hkcu = winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER
+            view = winreg.KEY_WOW64_32KEY
+            uninstall_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+            entries = {
+                (hklm, r"SOFTWARE\Origin Games\Battlefield 1", view): {"Install Dir": f'"{ea}"'},
+                (hklm, uninstall_key, view): {"subkeys": ("NoAccess", "Game")},
+                ((hklm, uninstall_key, view), "Game", view): {
+                    "DisplayName": "Battlefield 1 (Steam)", "InstallLocation": str(uninstall)},
+                (hkcu, r"SOFTWARE\Valve\Steam", 0): {"SteamPath": str(steam)},
+            }
+
+            def open_key(hive, key, reserved, access):
+                entry = (hive, key, access & (winreg.KEY_WOW64_32KEY | winreg.KEY_WOW64_64KEY))
+                if entry not in entries:
+                    raise PermissionError(key)
+                return contextlib.nullcontext(entry)
+
+            def query(key, name):
+                if name not in entries[key]:
+                    raise FileNotFoundError(name)
+                return entries[key][name], winreg.REG_SZ
+
+            with (patch.object(server.engine, "REPO", root / "package"),
+                  patch.object(winreg, "OpenKey", side_effect=open_key),
+                  patch.object(winreg, "QueryValueEx", side_effect=query),
+                  patch.object(winreg, "QueryInfoKey", return_value=(2, 0, 0)),
+                  patch.object(winreg, "EnumKey", side_effect=lambda key, i: entries[key]["subkeys"][i]),
+                  patch.object(server, "_fixed_drives", return_value=iter([root])) as fixed,
+                  patch.object(server.subprocess, "run", side_effect=AssertionError("unexpected process"))):
+                for directory in (ea, uninstall, steam_game, common_game):
+                    self.assertEqual(server.discover_game_dir(None), str(directory))
+                    (directory / "BF1OFFLINE.exe").unlink()
+                fixed.assert_called_once_with()
+
+            with patch.object(ctypes.windll, "kernel32") as kernel:
+                kernel.GetLogicalDrives.return_value = 0b11100
+                kernel.GetDriveTypeW.side_effect = {"C:\\": 3, "D:\\": 4, "E:\\": 5}.__getitem__
+                self.assertEqual(list(server._fixed_drives()), [Path("C:\\")])
+
+
 @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell and cmd.exe")
 class WindowsLauncherTests(unittest.TestCase):
     @classmethod

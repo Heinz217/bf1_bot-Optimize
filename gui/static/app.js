@@ -190,6 +190,7 @@ const app = {
   inspectData: null,
   inspectRequest: 0,
   launchOptions: null,
+  eliteNotice: "",
   appLogs: null,
   activeTab: "weapons",
   activePreviewFile: "bf1bot_patches.txt",
@@ -492,11 +493,18 @@ async function runPreview() {
       showGlobalBanner([]);
     }
   } catch (err) {
+    setValidationUnavailable();
     showGlobalBanner([err.message]);
   }
 }
 
 /* ---------- Rendering: Top Status & Nav Badges ---------- */
+function setValidationUnavailable() {
+  const pill = document.getElementById("pillValidation");
+  pill.textContent = "无法校验";
+  pill.className = "pill pill-danger";
+}
+
 function renderTopStatus() {
   const p = app.preview;
   const pillVal = document.getElementById("pillValidation");
@@ -1220,13 +1228,18 @@ function renderExperiment() {
   refreshEliteAiHint();
 }
 
+const ELITE_RESOURCE_GUIDE = "人机精英兵是可选进阶功能。请先在 Frosty 中应用对应方案，生成 ModData 后重新扫描。不需要人机精英兵时请保持取消勾选。";
+
 function refreshEliteAiHint() {
   const hint = document.getElementById("eliteAiCardHint");
   if (!hint) return;
-  const st = app.launchOptions?.profiles?.elite;
-  hint.textContent = st?.ready
-    ? "PostSpawn 人机资源已就绪。部署后可在「启动选项」选择该方案。"
-    : "需要单独使用 PostSpawn 人机资源时，在 Frosty 中应用 BF1Bot-Elite-AI-PostSpawn。";
+  const profiles = app.launchOptions?.profiles;
+  const ready = profiles?.elite?.ready || profiles?.auto?.elite_ai_ready || profiles?.["elite-frontline"]?.ready;
+  hint.textContent = ready && !app.eliteNotice
+    ? "PostSpawn 人机资源已就绪。部署后可在「启动选项」选择对应方案。"
+    : ELITE_RESOURCE_GUIDE;
+  hint.className = app.eliteNotice || (app.inspectData && profiles && !ready)
+    ? "module-callout callout-warn" : "muted";
 }
 
 function renderSpotAndModTab() {
@@ -1545,18 +1558,30 @@ function renderProxyStatusCard() {
     navigator.clipboard.writeText(compileCmd).then(() => toast("已复制编译命令"));
   });
 
-  // Update deploy checkbox hint too
+  renderProxyDeployOption();
+}
+
+function renderProxyDeployOption() {
+  const dll = app.proxyStatus?.dll;
+  const d = app.inspectData;
+  const blocked = Boolean(d?.proxy_downgrade_blocked);
   const chkProxy = document.getElementById("chkCopyProxyDll");
   const hintProxy = document.getElementById("copyProxyHint");
-  if (chkProxy && hintProxy) {
-    chkProxy.disabled = !hasDll;
-    if (!hasDll) {
-      chkProxy.checked = false;
-      hintProxy.textContent = "（需先编译生成 proxy/dinput8.dll）";
-    } else {
-      hintProxy.textContent = `（${fmtBytes(st.dll.size)}，已安装其他版本代理时默认同步）`;
-    }
+  const warning = document.getElementById("proxyDowngradeWarning");
+  warning.classList.toggle("hidden", !blocked);
+  warning.textContent = blocked
+    ? `游戏目录已安装 v${d.installed_version}，高于此配置台 ${app.schema.release}。已禁止覆盖 dinput8.dll；请从新版补丁包打开「参数控制台.bat」。仍可只部署配置。`
+    : "";
+  chkProxy.disabled = blocked || !dll?.exists;
+  if (chkProxy.disabled) {
+    chkProxy.checked = false;
+    if (blocked) delete chkProxy.dataset.userChoice;
+  } else if (!chkProxy.dataset.userChoice) {
+    chkProxy.checked = Boolean(d?.proxy_update_available);
   }
+  hintProxy.textContent = blocked ? "（已禁止降级）" : dll?.exists
+    ? `（${fmtBytes(dll.size)}，旧代理可用此版本更新时默认同步）`
+    : "（需先编译生成 proxy/dinput8.dll）";
 }
 
 /* ---------- Rendering: Presets ---------- */
@@ -1710,7 +1735,10 @@ function renderCodePreview() {
 function renderEliteProfile(profile) {
   const status = document.getElementById("eliteProfileStatus");
   status.className = "module-callout";
-  if (!profile || (app.launchOptions && app.launchOptions.profile_key !== "auto")) {
+  if (app.eliteNotice) {
+    status.classList.add("callout-warn");
+    status.textContent = app.eliteNotice;
+  } else if (!profile || (app.launchOptions && app.launchOptions.profile_key !== "auto")) {
     status.textContent = "";
     status.classList.add("hidden");
   } else if (profile.enabled == null) {
@@ -1738,6 +1766,7 @@ function renderGameInspection() {
   const logSel = document.getElementById("runtimeLogSelect");
 
   renderEliteProfile(d?.elite_profile);
+  renderProxyDeployOption();
   if (!d) {
     statusPill.textContent = "未扫描";
     statusPill.className = "pill pill-neutral";
@@ -2092,8 +2121,8 @@ async function inspectGameDir(dir, { readExisting = false, notify = true } = {})
     input.value = data.game_dir;
     showTarget(data.game_dir);
     app.inspectData = data;
-    const proxy = document.getElementById("chkCopyProxyDll");
-    if (!proxy.dataset.userChoice && !proxy.disabled) proxy.checked = data.proxy_update_available;
+    if (changedDir) app.launchOptions = null;
+    app.eliteNotice = "";
     renderGameInspection();
     refreshLaunchOptions();
     refreshVanillaStatus();
@@ -2201,17 +2230,36 @@ function setEliteEnabled(on) {
   const card = document.getElementById("chkEliteAiCard");
   const sel = document.getElementById("selLaunchProfile");
   if (!app.config || !app.config.elite_kits) return;
+  const profiles = app.launchOptions?.profiles;
+  const cur = sel?.value;
+  const autoReady = profiles?.auto?.ready && profiles.auto.elite_ai_ready;
+  const ready = cur === "frontline" || cur === "elite-frontline"
+    ? profiles?.["elite-frontline"]?.ready : profiles?.elite?.ready || autoReady;
+  if (on && app.inspectData && !ready) {
+    const enabled = Boolean(app.config.elite_kits.enabled);
+    if (main) main.checked = enabled;
+    if (card) card.checked = enabled;
+    app.eliteNotice = ELITE_RESOURCE_GUIDE;
+    refreshEliteAiHint();
+    renderEliteProfile(app.inspectData.elite_profile);
+    toast("找不到人机精英兵启动方案。请先在 Frosty 中应用对应资源。", "warn");
+    return;
+  }
+  app.eliteNotice = "";
   if (main) main.checked = on;
   if (card) card.checked = on;
   app.config.elite_kits.enabled = on;
-  if (sel && sel.value) {
-    const cur = sel.value;
-    if (on && cur === "none") { sel.value = app.config.elite_kits.player_enabled ? "auto" : "elite"; }
+  if (cur) {
+    if (on && cur === "none") {
+      sel.value = ((autoReady && !profiles?.elite?.ready) || app.config.elite_kits.player_enabled) ? "auto" : "elite";
+    }
     if (on && cur === "frontline") { sel.value = "elite-frontline"; }
     if (!on && cur === "elite") { sel.value = "none"; }
     if (!on && cur === "elite-frontline") { sel.value = "frontline"; }
     if (cur !== sel.value) saveLaunchOptions();
   }
+  refreshEliteAiHint();
+  renderEliteProfile(app.inspectData?.elite_profile);
   schedulePreview();
   toast(on ? "已启用人机精英兵（记得重新部署一次）" : "已关闭人机精英兵（记得重新部署一次）", on ? "warn" : "ok");
 }
@@ -2350,9 +2398,19 @@ function bindEvents() {
       const {profile} = await api("POST", "/api/game/launch", {
         game_dir: app.gameDir, original_resources: originalResources,
       });
+      if (!originalResources) {
+        app.eliteNotice = "";
+        renderEliteProfile(app.inspectData?.elite_profile);
+      }
       toast(profile ? `已请求使用 ${profile} 启动离线游戏` : "已请求按原方式启动离线游戏");
     } catch (err) {
       toast(err.message, "danger");
+      if (!originalResources && /启动方案不可用|ModData/i.test(err.message)) {
+        app.eliteNotice = `${err.message} 可点「按原方式启动本次游戏」；以后不用精英兵时，请在「对局设置」关闭人机和玩家精英兵并重新部署，再把启动方案切回「原游戏资源」。`;
+        switchTab("deploy");
+        renderEliteProfile(app.inspectData?.elite_profile);
+        document.getElementById("eliteProfileStatus").focus();
+      }
     } finally {
       launch.disabled = launchOriginal.disabled = false;
     }
@@ -2430,6 +2488,8 @@ function bindEvents() {
     app.inspectRequest++;
     if (app.inspectData && event.target.value.trim() !== app.inspectData.game_dir) {
       app.inspectData = null;
+      app.launchOptions = null;
+      app.eliteNotice = "";
       showReadWarning();
       renderGameInspection();
     }
@@ -2547,17 +2607,17 @@ function bindEvents() {
 }
 
 async function init() {
-  bindEvents();
-  const searchInput = document.getElementById("settingsSearch");
-  if (searchInput) {
-    searchInput.addEventListener("input", (ev) => applySearch(ev.target.value));
-    searchInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
-    });
-  }
-  const clearSearchBtn = document.getElementById("btnClearSearch");
-  if (clearSearchBtn) clearSearchBtn.addEventListener("click", () => clearSearch());
   try {
+    bindEvents();
+    const searchInput = document.getElementById("settingsSearch");
+    if (searchInput) {
+      searchInput.addEventListener("input", (ev) => applySearch(ev.target.value));
+      searchInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
+      });
+    }
+    const clearSearchBtn = document.getElementById("btnClearSearch");
+    if (clearSearchBtn) clearSearchBtn.addEventListener("click", () => clearSearch());
     const [schema, state, presetsData, proxyStatus, equipment] = await Promise.all([
       api("GET", "/api/schema"),
       api("GET", "/api/state"),
@@ -2607,6 +2667,9 @@ async function init() {
       refreshLaunchOptions();
     }
   } catch (err) {
+    const hint = document.getElementById("targetHint");
+    hint.title = hint.textContent = "初始化失败（请检查控制台窗口）";
+    setValidationUnavailable();
     showGlobalBanner([`初始化失败：${err.message}`]);
   }
 }

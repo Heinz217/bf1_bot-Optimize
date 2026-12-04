@@ -20,6 +20,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 ```
 
 - **窗口与安全机制**：默认调用 Edge / Chrome `--app` 模式打开 `1380×880` 独立桌面窗口，监听 `127.0.0.1:18765`（端口占用时自动切换）；无对应浏览器时回退默认浏览器，也可传入 `--no-browser` 手动复制 URL。后端强制校验 `Host`、`Origin`、`Sec-Fetch-Site` 及路径防穿越，不对外网暴露。
+- **游戏目录自动识别**：启动时按「已保存位置 → 包目录及其上一级 → Windows 注册表（EA / Origin 与卸载项）→ Steam 安装路径与库文件 → 固定盘常见路径」用 Python 探测，不再调用 PowerShell 递归搜索；未命中时在「部署与备份」手动输入并扫描。
 - **全局搜索与页内跳转**：左侧导航顶部搜索框支持跨页签即时筛选（命中折叠区自动展开，无匹配页签变灰，按 `Esc` 清除）；每页顶部提供折叠区快捷跳转条与「展开全部 / 收起全部」。
 
 ---
@@ -45,6 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 - **医疗与弹药支援 (`support`)**：血量门槛（`50–99%`）、搜索半径（`6–25 m`）、高度差（`1.5–10 m`）、备弹门槛（`10–100`）、冷却（`120–1200 tick`）、移除医疗 `-40` 偏置。
 - **载具席位与自动上车 (`vehicle_crew` / `autoboard`)**：本地玩家司机载具补位开关、最大扫描席位（`2–8`）、步兵主动上车距离/高度差/队伍人数阈值。
 - **动态部署与前线推进 (`dynamic_deploy` / `frontline_fix`)**：行动模式近优据点轮询比例、拥挤惩罚权重与上限；9 条前线推进修正作为原子块整体开关。
+- **行动模式防守方增援 (`defender_reinforcements`，默认开启)**：己方据点受压 1 秒后按兵力缺口从 500 米内的富余据点或点外 AI 调集，最多同时调动 16 人、源点至少留 4 人；源点受威胁 2 秒或目标平静 5 秒后交还原版任务。关闭与排障见 [实验功能说明.md](实验功能说明.md)。
 - **卡死脱困与低障碍翻越 (`stuck_recovery` / `vault_optimization`)**：停滞窗口、位移与侧向绕行开关；低障碍翻越 10 条补丁（低位移触发时长、低探测高度、障碍高度上下限自动校验下限 < 上限、翻越与探测冷却，向下兼容 97 条旧表）。
 
 ### 2.3 对局设置、自动标记与性能
@@ -64,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
   - 行动模式兵力直接增量写入 `config.txt` 的 `[Operations]`（各批次票数、新区补票与撤退返票，`-1` 沿用原版）。
   - 征服胜利条件保存基础目标分（`1–100000`），配合 Frosty 插件 `BF1ConquestScore.dll` 导出 `.fbmod`。
   - 原模组开关：`config.txt` 的 `[Bots] Count`（`0–255`）及 21 项原生 `[Bots]` 子开关（含 `DefenderCounterattack`），仅在勾选「同步更新 `config.txt`」时按需写入；对局模式按行只替换游戏目录 `MapList.txt` 的模式字段，保留关卡与重复次数。
-- **实验功能**：一屏集中放置 **人机精英兵（AI 侧）**（`[elite_kits] enabled`）、**玩家精英职业栏**（`player_enabled`）与 **行动模式防守方增援**（`[operations] defender_reinforcements`），全部默认关闭。完整实现、回退与排障见 [实验功能说明.md](实验功能说明.md)。
+- **实验功能**：一屏集中放置 **人机精英兵（AI 侧）**（`[elite_kits] enabled`）、**玩家精英职业栏**（`player_enabled`）与 **行动模式防守方增援**（`[operations] defender_reinforcements`）；前两者默认关闭，防守方增援默认开启。完整实现、回退与排障见 [实验功能说明.md](实验功能说明.md)。
 - **性能与 CPU 调度**：
   | 参数 | 默认 | 说明 |
   | :--- | :--- | :--- |
@@ -80,6 +82,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 
 ### 2.5 游戏部署、原版模组导入与日志验收
 - **扫描目录**：核验游戏根目录核心文件，解析最新同 PID 的 `bf1bot_patch.log`（补丁汇总、`watchdog`、`spot_hooks`、`spot_config`、`spot_stats`）。
+- **代理版本保护**：检测到游戏目录已安装更高的 SemVer 代理版本时，允许继续部署配置，但禁止覆盖 `dinput8.dll`；请从新版补丁包目录打开「参数控制台.bat」更新代理。
 - **原版离线模组导入**：支持直接选择 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 安装前置原模组（`POST /api/game-dir/import-mod`），校验必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥ 1 MB 的 `dinput8.dll`，拒绝 `..` 路径穿越与超大包，解压后自动将原版 `dinput8.dll` 改名为 `bf1bot.dll`。
 - **首次纯净备份与安全回滚**：首次写入前将核心文件快照至 `<BF1_GAME_DIR>\bf1bot_vanilla_backup\`（只创建一次、不覆盖，不含 `config.txt` 与 208 MB `BF1OFFLINE.exe`，由 `GET /api/game-dir/vanilla` 显示状态）；每次部署另备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\` 并支持一键回滚，绝不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
 - **启动选项（凡尔登末区出生点修正）**：通过 `GET/POST /api/launch-options` 读写开关并校验 `ModData/BF1Bot-Frontline/Patch/{mods.json,layout.toc}`，缺失时显示「方案：缺失」并拒绝静默回退原版。
@@ -102,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
   - `BF1Bot-Elite-AI-PostSpawn-Frontline`：人机 PostSpawn + 凡尔登末区出生点修正；
   - `BF1Bot-Frontline`：仅凡尔登末区出生点修正。
 - **防混包与资源版本**：专用 PostSpawn 方案仅接受经校验的合规已应用方案，**严禁混入玩家菜单包**；历史 `Gameplay 1.0` 存在同名不同内容情况，校验失败时请用 `准备精英兵资源.bat`（Frosty Editor 1.0.6.3）重新导出类别为 `BF1BOT Elite Resources`、版本与发行 SemVer 一致的新包并在 Frosty 中重新应用。
-- **关闭与原方式启动**：取消勾选对应开关并重新「一键部署」即可关闭；人机、玩家与凡尔登开关彼此独立。部署页也提供「按原方式启动本次游戏」用于临时跳过所有 `ModData` 方案。
+- **关闭与原方式启动**：取消勾选对应开关并重新「一键部署」即可关闭；人机、玩家与凡尔登开关彼此独立。缺少对应 Frosty `ModData` 时，勾选人机精英兵不会改掉现有启动方案；启动被拦截时可点「按原方式启动本次游戏」临时跳过所有 `ModData` 方案。
 
 ---
 

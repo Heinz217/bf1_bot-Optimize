@@ -264,7 +264,7 @@
   <div class="card-head">
     <div>
       <h3>实验功能</h3>
-      <p class="muted">实验开关默认关闭。更改后点「一键部署」，再启动游戏。</p>
+      <p class="muted">精英兵默认关闭，行动模式防守增援默认开启。更改后点「一键部署」，再启动游戏。</p>
     </div>
   </div>
   <label class="check-label">
@@ -398,6 +398,7 @@
               <button id="btnLoadFromGame" class="btn btn-ghost" type="button">从游戏读取配置</button>
             </div>
             <div id="configReadWarning" class="module-callout callout-warn hidden" role="status"></div>
+            <div id="proxyDowngradeWarning" class="module-callout callout-warn hidden" role="status"></div>
 
 <details class="fold" ><summary>部署选项</summary>
 <div class="deploy-options">
@@ -417,7 +418,7 @@
               <button id="btnLaunchOriginal" class="btn btn-secondary" type="button" title="本次直接启动 BF1OFFLINE.exe，保留已部署的精英兵设置">按原方式启动本次游戏</button>
               <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
-            <div id="eliteProfileStatus" class="module-callout hidden" role="status"></div>
+            <div id="eliteProfileStatus" class="module-callout hidden" role="status" tabindex="-1"></div>
           </div>
 
           <details class="fold" id="packageUpdates" hidden><summary>更新补丁包</summary>

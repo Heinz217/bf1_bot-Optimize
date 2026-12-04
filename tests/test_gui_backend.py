@@ -233,6 +233,7 @@ class CompilerTests(unittest.TestCase):
             self.assertIn("1.2.0", engine.elite_profile_status(game)["error"])
             frosty_profile(game, custom.name, engine.ELITE_PLAYER_MOD)
             self.assertEqual(engine.elite_profile_status(game), dict(enabled=True, ready=True, profile=custom.name, error=None))
+            self.assertFalse(engine.launch_profile_status(game, "auto")["elite_ai_ready"])
             frosty_profile(game, "另一套", engine.ELITE_PLAYER_MOD)
             with self.assertRaisesRegex(engine.ConfigError, "多个"):
                 engine.elite_launch_profile(game)
@@ -245,6 +246,19 @@ class CompilerTests(unittest.TestCase):
             write_text(manifest, json.dumps(entries))
             result = engine.deploy_to_game_dir({"elite_kits": {"enabled": True}}, game)
             self.assertEqual(result["elite_profile"]["profile"], legacy_ai.name)
+
+    def test_auto_detects_ready_ai_resources_before_enabling_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=0\n")
+            self.assertFalse(engine.launch_profile_status(game, "auto")["elite_ai_ready"])
+            profile = frosty_profile(game, "BF1Bot-Elite-AI", engine.ELITE_AI_MOD)
+            status = engine.launch_profile_status(game, "auto")
+            self.assertTrue(status["elite_ai_ready"])
+            self.assertTrue(status["ready"])
+            self.assertIsNone(status["profile"])
+            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\n")
+            self.assertEqual(engine.launch_profile_status(game, "auto")["profile"], profile.name)
 
     def test_standalone_launcher_uses_same_profile_without_opening_gui(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -370,19 +384,20 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(migrated["weapon_extensions"], {})
 
     def test_defender_reinforcements_round_trip(self):
-        cfg = engine.normalize_config({"tweak_operations": {"defender_reinforcements": True}})
+        cfg = engine.normalize_config({})
         self.assertTrue(cfg["tweak_operations"]["defender_reinforcements"])
-        self.assertIn("defender_reinforcements", engine.get_schema()["tweak_operations"])
+        self.assertTrue(engine.get_schema()["tweak_operations"]["defender_reinforcements"]["default"])
         written = engine.update_tweaks("", cfg)
         self.assertIn("[operations]\ndefender_reinforcements=1", written)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             write_text(root / engine.PATCH_FILE, engine.format_patch_text(engine.compile_patches(engine.default_config())))
-            write_text(root / engine.TWEAK_FILE, "[operations]\ndefender_reinforcements=1\n")
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
             self.assertTrue(parsed["tweak_operations"]["defender_reinforcements"])
             off = engine.normalize_config({"tweak_operations": {"defender_reinforcements": False}})
-            self.assertIn("defender_reinforcements=0", engine.update_tweaks("", off))
+            write_text(root / engine.TWEAK_FILE, engine.update_tweaks("", off))
+            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+            self.assertFalse(parsed["tweak_operations"]["defender_reinforcements"])
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -769,6 +784,38 @@ class CompilerTests(unittest.TestCase):
                 target.write_bytes(b"original game module")
                 self.assertFalse(engine._proxy_update_available(game))
 
+    def test_older_console_cannot_deploy_its_proxy_over_a_newer_semver(self):
+        with tempfile.TemporaryDirectory() as temp:
+            game = Path(temp) / "game"
+            game.mkdir()
+            source = Path(temp) / engine.PROXY_FILE
+            source.write_bytes(b"old dinput8 proxy attach")
+            target = game / engine.PROXY_FILE
+            newer = b"new dinput8 proxy attach"
+            target.write_bytes(newer)
+            (game / "bf1bot.dll").touch()
+            marker = game / "bf1bot_patch_version.txt"
+            with patch.object(engine, "PROXY_OVERRIDE", source), patch.object(engine, "RELEASE_VERSION", "v0.4.0-beta.1"):
+                for value in ("0.4.0-beta.10", "0.4.0", "3.6.14"):
+                    with self.subTest(installed=value):
+                        write_text(marker, f"version={value}\nversion_scheme=semver\n")
+                        status = engine.inspect_game_dir(game)
+                        self.assertEqual(status["installed_version"], value)
+                        self.assertTrue(status["proxy_downgrade_blocked"])
+                        self.assertFalse(status["proxy_update_available"])
+                        self.assertFalse(engine._proxy_update_available(game))
+                        with self.assertRaisesRegex(engine.ConfigError, "新版补丁包"):
+                            engine.deploy_to_game_dir({}, game, {"copy_proxy_dll": True})
+                        self.assertFalse((game / engine.VANILLA_DIR).exists())
+                for options in (None, {"copy_proxy_dll": False}):
+                    result = engine.deploy_to_game_dir({}, game, options)
+                    self.assertNotIn(engine.PROXY_FILE, result["written"])
+                    self.assertEqual(target.read_bytes(), newer)
+                for legacy_or_same in ("version=3.6.14\n", "version=0.4.0-beta.1+other\nversion_scheme=semver\n"):
+                    write_text(marker, legacy_or_same)
+                    self.assertFalse(engine.inspect_game_dir(game)["proxy_downgrade_blocked"])
+                    self.assertTrue(engine._proxy_update_available(game))
+
     def test_mortar_repo_deploy_rollback_preserve_bytes(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(engine, "PATCHES", Path(temp)):
             root = Path(temp)
@@ -789,7 +836,7 @@ class CompilerTests(unittest.TestCase):
             engine.save_repo(config)
             elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
             aircraft_default = "[aircraft]\nfixed_aa_pause_ticks=24\n"
-            operations_default = "[operations]\ndefender_reinforcements=0\n"
+            operations_default = "[operations]\ndefender_reinforcements=1\n"
             expected = (src.replace("= 1 ;", "= 0 ;").replace("=128", "=127")
                         + aircraft_default.replace("\n", "\r\n")
                         + operations_default.replace("\n", "\r\n") + elite_default.replace("\n", "\r\n"))

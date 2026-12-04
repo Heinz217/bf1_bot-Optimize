@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+from string import ascii_uppercase
 import subprocess
 import sys
 from time import perf_counter
@@ -171,35 +172,106 @@ def _stored_state(state_path):
                 (engine.PACKAGED and source == "repo"))
 
 
-def _detect_script():
-    """The packaged layout keeps the installer under scripts/, the checkout under release/."""
-    for candidate in (engine.REPO / "scripts" / "install.ps1", engine.REPO / "release" / "scripts" / "install.ps1"):
-        if candidate.is_file():
-            return candidate
-    return None
+STEAM_GAME = Path("steamapps/common/Battlefield 1")
+COMMON_GAME_DIRS = (
+    Path("SteamLibrary") / STEAM_GAME, Path("Steam") / STEAM_GAME,
+    Path("Program Files (x86)/Steam") / STEAM_GAME, Path("Program Files/Steam") / STEAM_GAME,
+    "Program Files/EA Games/Battlefield 1", "Program Files (x86)/EA Games/Battlefield 1",
+    "Program Files (x86)/Origin Games/Battlefield 1", "Program Files/Origin Games/Battlefield 1",
+    "Origin Games/Battlefield 1", "EA Games/Battlefield 1", "Games/Battlefield 1", "Games/BF1",
+    "Battlefield 1", "BF1",
+)
+
+
+def _registry_game_dirs():
+    import winreg
+
+    def value(key, name):
+        try:
+            data, _ = winreg.QueryValueEx(key, name)
+        except OSError:
+            return ""
+        return os.path.expandvars(data.strip().strip('"')) if isinstance(data, str) else ""
+
+    views = ((winreg.HKEY_CURRENT_USER, 0), (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+             (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY))
+    for hive, view in views:
+        for vendor in ("EA Games", "Origin Games"):
+            try:
+                with winreg.OpenKey(hive, fr"SOFTWARE\{vendor}\Battlefield 1", 0, winreg.KEY_READ | view) as key:
+                    for name in ("Install Dir", "InstallDir", "InstallLocation"):
+                        if directory := value(key, name):
+                            yield Path(directory)
+            except OSError:
+                continue
+    for hive, view in views:
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                                0, winreg.KEY_READ | view) as entries:
+                for i in range(winreg.QueryInfoKey(entries)[0]):
+                    try:
+                        with winreg.OpenKey(entries, winreg.EnumKey(entries, i), 0, winreg.KEY_READ | view) as key:
+                            if re.search(r"Battlefield\s*1\b", value(key, "DisplayName"), re.I):
+                                if directory := value(key, "InstallLocation"):
+                                    yield Path(directory)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    for hive, view in views:
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Valve\Steam", 0, winreg.KEY_READ | view) as key:
+                directory = value(key, "SteamPath" if hive == winreg.HKEY_CURRENT_USER else "InstallPath")
+        except OSError:
+            continue
+        if directory:
+            root = Path(directory)
+            yield root / STEAM_GAME
+            try:
+                vdf = (root / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8-sig")
+            except (OSError, ValueError):
+                continue
+            for path in re.findall(r'"path"\s+"([^"]+)"', vdf, re.I):
+                yield Path(path.replace("\\\\", "\\")) / STEAM_GAME
+
+
+def _fixed_drives():
+    from ctypes import windll
+
+    kernel = windll.kernel32
+    drives = kernel.GetLogicalDrives()
+    for i, letter in enumerate(ascii_uppercase):
+        root = f"{letter}:\\"
+        if drives & (1 << i) and kernel.GetDriveTypeW(root) == 3:  # DRIVE_FIXED
+            yield Path(root)
+
+
+def _has_game(directory, *, saved=False):
+    try:
+        return (directory / "BF1OFFLINE.exe").is_file() and (not saved or (directory / "bf1bot.dll").is_file())
+    except (OSError, ValueError):
+        return False
 
 
 def discover_game_dir(saved):
-    """Reuse the installer's own detection so the console opens already pointed at the game."""
-    if saved:
-        resolved = Path(saved) / "BF1OFFLINE.exe"
-        module = Path(saved) / "bf1bot.dll"
-        if resolved.is_file() and module.is_file():
-            return saved
-    script = _detect_script()
-    if script is None or os.name != "nt":
+    if saved and _has_game(Path(saved), saved=True):
+        return saved
+    for directory in (engine.REPO, engine.REPO.parent):
+        if _has_game(directory):
+            return str(directory)
+    if os.name != "nt":
         return None
     try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-DetectOnly"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=45,
-            creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    found = (result.stdout or "").strip()
-    if not found or not Path(found).is_dir() or not (Path(found) / "BF1OFFLINE.exe").is_file():
-        return None
-    return found
+        for directory in _registry_game_dirs():
+            if directory.is_absolute() and _has_game(directory):
+                return str(directory)
+    except ImportError:
+        pass
+    for drive in _fixed_drives():
+        for subdir in COMMON_GAME_DIRS:
+            if _has_game(drive / subdir):
+                return str(drive / subdir)
+    return None
 
 
 def _open_app_window(url):
@@ -661,11 +733,6 @@ def launch_from_package(game_dir):
         game_dir = state["game_dir"]
         if game_dir and not (Path(game_dir) / "BF1OFFLINE.exe").is_file():
             game_dir = None
-    if not game_dir:
-        for directory in (engine.REPO, engine.REPO.parent):
-            if (directory / "BF1OFFLINE.exe").is_file():
-                game_dir = directory
-                break
     if not game_dir:
         game_dir = discover_game_dir(None)
     if not game_dir:

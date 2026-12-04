@@ -1,4 +1,6 @@
 """Release updater regression tests. Network responses and packages live in temporary fixtures."""
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -6,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -210,6 +213,94 @@ class PackageIntegrityTests(unittest.TestCase):
             with patch.object(updater, "open_url", side_effect=[io.BytesIO(b"wrong"), io.BytesIO(b"verified")]):
                 updater.download(templates, path, "0.4.0", digest(b"verified"))
             self.assertEqual(path.read_bytes(), b"verified")
+
+
+class PersistentUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.old = self.root / "old package"
+        (self.old / "gui/presets/user").mkdir(parents=True)
+        (self.old / "gui/presets/user/custom.json").write_bytes(b"preserved")
+        (self.old / "gui/.gui_state.json").write_text('{"launch_profile": "frontline"}', encoding="utf-8")
+        self.version = "0.4.0-beta.2"
+        self.path = self.old / updater.archive_name(self.version)
+        self.files, self.manifest = contents(self.version)
+        write_archive(self.path, self.files, self.manifest)
+        self.args = Namespace(command="local", zip=self.path, desktop=self.root, channel="beta",
+                              dry_run=False, non_interactive=True)
+        self.enterContext(patch.object(updater, "PACKAGE_ROOT", self.old))
+        self.enterContext(patch.dict(os.environ, {"SystemRoot": str(self.root / "Windows"),
+                                                "LOCALAPPDATA": str(self.root / "AppData")}))
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.enterContext(redirect_stdout(self.out))
+        self.enterContext(redirect_stderr(self.err))
+
+    def test_success_publishes_a_sibling_without_replacing_an_existing_package(self):
+        existing = self.root / self.path.stem
+        existing.mkdir()
+        (existing / "keep.txt").write_bytes(b"older package")
+
+        def install(command, *, cwd, check):
+            self.assertNotIn("更新成功", self.out.getvalue())
+            self.assertEqual(cwd.parent, self.root)
+            self.assertNotEqual(cwd, existing)
+            self.assertTrue(cwd.name.startswith(self.path.stem + "-"))
+            self.assertIn(str(cwd / updater.INSTALLER), command)
+            self.assertIn("-NonInteractive", command)
+            self.assertEqual((cwd / updater.INSTALLER).read_bytes(), self.files[updater.INSTALLER])
+            self.assertEqual((cwd / "gui/presets/user/custom.json").read_bytes(), b"preserved")
+            self.assertEqual(json.loads((cwd / "gui/.gui_state.json").read_text("utf-8")), {"launch_profile": "frontline"})
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(updater.subprocess, "run", side_effect=install) as run:
+            self.assertEqual(updater.update(self.args, "0.4.0-beta.1", None), 0)
+        package = run.call_args.kwargs["cwd"]
+        self.assertTrue(package.is_dir())
+        self.assertEqual((existing / "keep.txt").read_bytes(), b"older package")
+        self.assertFalse(list(self.root.glob(".bf1bot-staging-*")))
+        for entry in ("参数控制台.bat", "启动离线游戏.bat", "一键检查更新.bat"):
+            self.assertIn(str(package / entry), self.out.getvalue())
+
+    def test_read_only_parent_fallback_and_installer_failure(self):
+        def stage(*args, **kwargs):
+            if kwargs.get("dir") == self.root:
+                raise PermissionError("read-only package parent")
+            return TemporaryDirectory(*args, **kwargs)
+
+        with (patch.object(tempfile, "TemporaryDirectory", side_effect=stage),
+              patch.object(updater.subprocess, "run", return_value=subprocess.CompletedProcess([], 7)) as run):
+            self.assertEqual(updater.update(self.args, "0.4.0-beta.1", None), 7)
+        parent = Path(os.environ["LOCALAPPDATA"]) / "BF1BOT-AI-Patch/packages"
+        self.assertEqual(run.call_args.kwargs["cwd"], parent / self.path.stem)
+        self.assertEqual(list(parent.iterdir()), [parent / self.path.stem])
+        self.assertNotIn("更新成功", self.out.getvalue())
+        self.assertIn(str(self.old), self.err.getvalue())
+        self.assertIn("保持可用", self.err.getvalue())
+
+    def test_failed_file_verification_cleans_staging_and_never_runs_installer(self):
+        self.files[updater.INSTALLER] += b" altered after hash"
+        write_archive(self.path, self.files, self.manifest)
+        with (patch.object(updater.subprocess, "run") as run,
+              self.assertRaisesRegex(ValueError, "安装文件 SHA-256 不匹配")):
+            updater.update(self.args, "0.4.0-beta.1", None)
+        run.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [self.old])
+        self.assertEqual((self.old / "gui/presets/user/custom.json").read_bytes(), b"preserved")
+
+    def test_missing_localappdata_falls_back_to_home_appdata(self):
+        home = self.root / "home"
+        parent = home / "AppData/Local/BF1BOT-AI-Patch/packages"
+        package = parent / self.path.stem
+        with (patch.dict(os.environ), patch.object(Path, "home", return_value=home),
+              patch.object(updater, "stage_package", side_effect=[PermissionError(), package]) as stage,
+              patch.object(updater.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            del os.environ["LOCALAPPDATA"]
+            self.assertEqual(updater.update(self.args, "0.4.0-beta.1", None), 0)
+        self.assertEqual(stage.call_args.args[-1], parent)
+        self.assertTrue(parent.is_dir())
+        self.assertEqual(run.call_args.kwargs["cwd"], package)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows installer BAT")

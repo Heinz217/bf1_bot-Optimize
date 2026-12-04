@@ -3,6 +3,7 @@ import argparse
 import configparser
 from contextlib import nullcontext
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 from urllib.error import URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
@@ -420,6 +422,22 @@ def migrate_gui_settings(old, new):
                 target.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
 
 
+def stage_package(path, version, expected, parent):
+    with tempfile.TemporaryDirectory(prefix=".bf1bot-staging-", dir=parent) as scratch:
+        extract = Path(scratch) / "verified"
+        verify_archive(path, version, expected, extract)
+        package = extract / path.stem
+        migrate_gui_settings(PACKAGE_ROOT, package)
+        destination = parent / path.stem
+        while True:
+            if not os.path.lexists(destination):
+                try:
+                    return package.rename(destination)
+                except FileExistsError:
+                    pass
+            destination = parent / f"{path.stem}-{uuid4().hex[:8]}"
+
+
 def update(args, version, game):
     if game:
         installed, legacy = installed_version(game)
@@ -459,23 +477,32 @@ def update(args, version, game):
                 print(f"已校验的 ZIP 与 SHA256SUMS.txt 位于 {saved}")
             return 0
 
-        # Keep the new GUI, launchers and saved settings available after the installer exits.
-        extract = Path(tempfile.mkdtemp(prefix="bf1bot-package-"))
         try:
-            verify_archive(path, target, expected, extract)
-        except BaseException:
-            shutil.rmtree(extract)
-            raise
-    package = extract / path.stem
-    migrate_gui_settings(PACKAGE_ROOT, package)
+            package = stage_package(path, target, expected, PACKAGE_ROOT.parent)
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                raise
+            parent = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "BF1BOT-AI-Patch/packages"
+            parent.mkdir(parents=True, exist_ok=True)
+            package = stage_package(path, target, expected, parent)
     ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     command = [str(ps), "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(package / INSTALLER)]
     if game:
         command.extend(("-GameDir", str(game)))
     if args.non_interactive:
         command.append("-NonInteractive")
-    print(f"已校验的新版配置台、安装和启动入口位于 {package}", flush=True)
-    return subprocess.run(command, cwd=package, check=False).returncode
+    try:
+        result = subprocess.run(command, cwd=package, check=False).returncode
+    except OSError:
+        print(f"未能运行新版安装程序，原补丁包目录保持可用：{PACKAGE_ROOT}", file=sys.stderr)
+        raise
+    if result:
+        print(f"新版安装失败（退出码 {result}），原补丁包目录保持可用：{PACKAGE_ROOT}", file=sys.stderr)
+    else:
+        print(f"\n[更新成功] 请切换到新版补丁包目录：{package}")
+        for entry in ("参数控制台.bat", "启动离线游戏.bat", "一键检查更新.bat"):
+            print(f"  {package / entry}")
+    return result
 
 
 def main():
