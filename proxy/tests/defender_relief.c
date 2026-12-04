@@ -20,7 +20,7 @@ static void snapshot(unsigned friends, unsigned home, unsigned east, unsigned we
 
 static int choose(unsigned bot, int home, ULONGLONG now) {
   return relief_choose(home,bot,AT(unsigned,repair_mod,0xebf410+4*bot),
-                       AT(Addr,players[bot],0x1d18),&relief.soldiers[bot].pos,now);
+                       AT(Addr,players[bot],0x1d18),&relief.soldiers[bot].pos,now,true);
 }
 
 static unsigned loans(void) {
@@ -165,6 +165,41 @@ static void invalidation(void) {
   assert(!relief.goals[EAST].valid && !relief.goals[WEST].valid && choose(3,HOME,8000)==HOME);
 }
 
+static void snapshot_identity(void) {
+  field();
+  Addr player=(Addr)players[4], body=AT(Addr,players[4],0x1d18);
+  BYTE *rows=(BYTE *)repair_mod+MOD_SOLDIER_ROWS;
+  memcpy(rows,rows+4*64,64);
+  position(0,42);
+  snapshot(12,0,0,0,0,1000);
+  assert(relief_find(player,body)==relief.soldiers && relief_find(player,body)->pos.x==42);
+  rows[0x20]=0;
+  snapshot(12,0,0,0,0,1500);
+  assert(relief_find(player,body)==relief.soldiers+4);
+  AT(Addr,rows,8)=77;
+  rows[0x20]=1;
+  snapshot(12,0,0,0,0,2000);
+  assert(relief_find(player,77)==relief.soldiers && relief_find(player,body)==relief.soldiers+4);
+  snapshot(0,0,0,0,0,2500);
+  assert(!relief_find(player,77) && !relief_find(player,body));
+}
+
+static void wrapped_pressure_tie(unsigned bot,int expected) {
+  field();
+  const unsigned indices[]={0,63};
+  AT(unsigned,repair_mod,0x7f3898)=64;
+  AT(uint64_t,repair_mod,0x3153d8+2*8)=(UINT64_C(1)<<63)|1;
+  for (unsigned i=0;i<2;++i) {
+    Addr row=repair_mod+0x3145a0+56*indices[i];
+    AT(Addr,row,0)=(Addr)objectives[i];
+    AT(SpotVec,row,8)=(SpotVec){.x=i ? 350.0f : -350.0f};
+    AT(unsigned,repair_mod,0x8f0750+4*(3*indices[i]+2))=4;
+  }
+  snapshot(SOLDIERS,0,0,0,0,1000);
+  snapshot(SOLDIERS,0,0,0,0,2000);
+  assert(choose(bot,-1,2000)==expected);
+}
+
 int main(int argc,char **argv) {
   assert(argc<=2);
   repair_mod=(Addr)VirtualAlloc(NULL,0xf00000,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
@@ -181,5 +216,8 @@ int main(int argc,char **argv) {
   pressure_reversal();
   split_and_roam();
   invalidation();
+  snapshot_identity();
+  wrapped_pressure_tie(0,0);
+  wrapped_pressure_tie(19,63); /* (37*19) % 64 is 63. */
   puts("PASS defender relief: 16 loans, garrison, pressure windows, 350m, roaming, priority and invalidation");
 }

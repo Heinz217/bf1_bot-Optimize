@@ -1,4 +1,4 @@
-enum { RELIEF_GOALS=64, RELIEF_LIMIT=16, RELIEF_RESERVE=4 };
+enum { RELIEF_GOALS=64, RELIEF_LIMIT=16, RELIEF_RESERVE=4, RELIEF_NEEDS_WRITE=-2 };
 
 typedef struct {
   SpotVec center;
@@ -12,6 +12,7 @@ typedef struct {
   unsigned team;
   SpotVec pos;
   bool alive;
+  BYTE next;
 } ReliefSoldier;
 
 typedef struct {
@@ -26,10 +27,18 @@ static struct {
   Addr world;
   unsigned generation, sector, count;
   ULONGLONG next_sample;
+  uint64_t pressured;
   ReliefGoal goals[RELIEF_GOALS];
   ReliefSoldier soldiers[255];
+  BYTE row_heads[256];
   ReliefOrder orders[RELIEF_LIMIT];
 } relief;
+
+/* The hook and these aligned counters share the loaded BF1BOT module's
+   lifetime. World, player and objective data still use the guarded readers. */
+static unsigned relief_counter(unsigned rva) {
+  return __atomic_load_n((const unsigned *)(repair_mod+rva),__ATOMIC_RELAXED);
+}
 
 static void relief_release(ReliefOrder *loan) {
   plog("defender_relief bot=%u action=release home=%d target=%u",loan->bot,loan->home,loan->destination);
@@ -40,9 +49,25 @@ static bool relief_near(const ReliefGoal *goal, SpotVec position) {
   return distance_xz2(goal->center,position)<85.0f*85.0f;
 }
 
+/* Bucket links are row index + 1. The native snapshot can contain both an old
+   body and its replacement, or duplicate rows for the same player. */
+static unsigned relief_bucket(Addr player, Addr body) {
+  return (unsigned)(((player^(body>>4))*UINT64_C(11400714819323198485))>>56);
+}
+
+static const ReliefSoldier *relief_find(Addr player, Addr body) {
+  unsigned link=relief.row_heads[relief_bucket(player,body)];
+  while (link) {
+    const ReliefSoldier *s=relief.soldiers+link-1;
+    if (s->player==player && s->body==body) return s;
+    link=s->next;
+  }
+  return NULL;
+}
+
 static void relief_sample(Addr world, unsigned team, ULONGLONG now) {
   Addr mod=repair_mod;
-  unsigned generation=spot_int(mod+MOD_GENERATION), sector=spot_int(world+0x70);
+  unsigned generation=relief_counter(MOD_GENERATION), sector=spot_int(world+0x70);
   if (relief.world!=world || relief.generation!=generation || relief.sector!=sector) {
     for (unsigned i=0;i<RELIEF_LIMIT;++i)
       if (relief.orders[i].body) relief_release(relief.orders+i);
@@ -61,14 +86,22 @@ static void relief_sample(Addr world, unsigned team, ULONGLONG now) {
              sector==spot_int(mod+0x8f58dc) &&
              spot_read(mod+MOD_SOLDIER_ROWS,rows,count*sizeof rows[0]);
   relief.count=fresh ? count : 0;
-  for (unsigned i=0;i<relief.count;++i) {
+  memset(relief.row_heads,0,sizeof relief.row_heads);
+  for (unsigned n=relief.count;n;--n) {
+    unsigned i=n-1;
     ReliefSoldier *s=relief.soldiers+i;
     memcpy(&s->player,rows[i],sizeof s->player);
     memcpy(&s->body,rows[i]+8,sizeof s->body);
     memcpy(&s->pos,rows[i]+0x10,sizeof s->pos);
     memcpy(&s->team,rows[i]+0x1c,sizeof s->team);
     s->alive=rows[i][0x20]!=0;
+    if (s->alive && s->team==team) {
+      unsigned bucket=relief_bucket(s->player,s->body);
+      s->next=relief.row_heads[bucket];
+      relief.row_heads[bucket]=(BYTE)n;
+    }
   }
+  relief.pressured=0;
   for (unsigned i=0;i<RELIEF_GOALS;++i) {
     ReliefGoal *g=relief.goals+i;
     Addr row=mod+0x3145a0+56*i;
@@ -88,6 +121,7 @@ static void relief_sample(Addr world, unsigned team, ULONGLONG now) {
     g->valid=true;
     g->enemies=enemies;
     if (enemies) {
+      relief.pressured|=UINT64_C(1)<<i;
       if (!g->pressure_since) g->pressure_since=now;
       g->quiet_since=0;
     } else {
@@ -112,26 +146,22 @@ static void relief_sample(Addr world, unsigned team, ULONGLONG now) {
     }
     Addr owner=spot_ptr(mod+0xbb1c00+8*loan->bot);
     if (spot_ptr(owner+0x1d18)!=loan->body || spot_int(owner+0x1c34)!=team ||
-        spot_int(mod+0xebf410+4*loan->bot)!=loan->life) {
+        relief_counter(0xebf410+4*loan->bot)!=loan->life) {
       relief_release(loan);
       continue;
     }
-    unsigned j=0;
-    for (;j<relief.count;++j) {
-      const ReliefSoldier *s=relief.soldiers+j;
-      if (s->player!=owner || s->body!=loan->body || !s->alive || s->team!=team) continue;
+    const ReliefSoldier *s=relief_find(owner,loan->body);
+    if (s) {
       loan->leaving=loan->home>=0 && relief_near(relief.goals+loan->home,s->pos);
       loan->incoming=!relief_near(relief.goals+loan->destination,s->pos);
-      break;
-    }
-    if (j==relief.count) relief_release(loan);
+    } else relief_release(loan);
   }
 }
 
 /* A transfer is a loan, not a new permanent assignment. Keep the source
    garrison and hand control back to the stock goal when pressure reverses. */
 static int relief_choose(int home, unsigned bot, unsigned life, Addr body,
-                         const SpotVec *position, ULONGLONG now) {
+                         const SpotVec *position, ULONGLONG now, bool commit) {
   const ReliefGoal *source=home>=0 ? relief.goals+home : NULL;
   ReliefOrder *empty=NULL;
   unsigned leaving=0, incoming[RELIEF_GOALS]={0};
@@ -143,6 +173,7 @@ static int relief_choose(int home, unsigned bot, unsigned life, Addr body,
       if (position && loan->life==life && loan->body==body && loan->home==home && dest->valid &&
           (!source || (source->valid && !(source->threat_since && now-source->threat_since>=2000))) &&
           !(dest->quiet_since && now-dest->quiet_since>=5000)) return (int)loan->destination;
+      if (!commit) return RELIEF_NEEDS_WRITE;
       relief_release(loan);
       return home;
     }
@@ -160,8 +191,12 @@ static int relief_choose(int home, unsigned bot, unsigned life, Addr body,
   }
   int best=home, best_gap=0;
   bool best_near=false;
-  for (unsigned j=0;j<RELIEF_GOALS;++j) {
-    unsigned i=(37*bot+j)%RELIEF_GOALS;
+  /* Preserve the native per-bot tie order, including the wrap past goal 63. */
+  unsigned start=(37*bot)%RELIEF_GOALS;
+  uint64_t candidates=(relief.pressured>>start)|(relief.pressured<<((64-start)%64));
+  while (candidates) {
+    unsigned i=(start+(unsigned)__builtin_ctzll(candidates))%RELIEF_GOALS;
+    candidates&=candidates-1;
     const ReliefGoal *dest=relief.goals+i;
     if ((int)i==home || !dest->valid || !dest->pressure_since || now-dest->pressure_since<1000) continue;
     bool at_dest=relief_near(dest,*position);
@@ -175,11 +210,22 @@ static int relief_choose(int home, unsigned bot, unsigned life, Addr body,
     }
   }
   if (best!=home) {
+    if (!commit) return RELIEF_NEEDS_WRITE;
     *empty=(ReliefOrder){.body=body,.bot=bot,.life=life,.destination=(unsigned)best,
                          .home=home,.leaving=at_home,.incoming=!best_near};
     plog("defender_relief bot=%u action=lend home=%d target=%d gap=%d",bot,home,best,best_gap);
   }
   return best;
+}
+
+static bool relief_resolve(int native_goal, int home, unsigned bot, Addr player,
+                           Addr body, ULONGLONG now, bool commit, int *result) {
+  if ((unsigned)home>=RELIEF_GOALS || !relief.goals[home].valid) home=-1;
+  const ReliefSoldier *s=relief_find(player,body);
+  int chosen=relief_choose(home,bot,relief_counter(0xebf410+4*bot),body,s ? &s->pos : NULL,now,commit);
+  if (chosen==RELIEF_NEEDS_WRITE) return false;
+  *result=chosen==home ? native_goal : chosen;
+  return true;
 }
 
 static int defender_relief_goal(Addr player) {
@@ -189,20 +235,20 @@ static int defender_relief_goal(Addr player) {
   Addr world=spot_ptr(repair_mod+0xbadbe8), body=spot_ptr(player+0x1d18);
   if (bot<0 || !world || !body) return goal;
   int home=goal<0 ? (int)spot_int(repair_mod+0x330018+0x15a8*bot) : goal;
-  AcquireSRWLockExclusive(&relief_lock);
+  int result=goal;
+  AcquireSRWLockShared(&relief_lock);
   ULONGLONG now=GetTickCount64();
+  bool resolved=relief.world==world && now<relief.next_sample &&
+                relief.generation==relief_counter(MOD_GENERATION) && relief.sector==spot_int(world+0x70) &&
+                relief_resolve(goal,home,(unsigned)bot,player,body,now,false,&result);
+  ReleaseSRWLockShared(&relief_lock);
+  if (resolved) return result;
+
+  /* A concurrent loan may have filled the last vacancy while upgrading. */
+  AcquireSRWLockExclusive(&relief_lock);
+  now=GetTickCount64();
   relief_sample(world,2,now);
-  if ((unsigned)home>=RELIEF_GOALS || !relief.goals[home].valid) home=-1;
-  const SpotVec *position=NULL;
-  for (unsigned i=0;i<relief.count;++i) {
-    const ReliefSoldier *s=relief.soldiers+i;
-    if (s->player==player && s->body==body && s->alive && s->team==2) {
-      position=&s->pos;
-      break;
-    }
-  }
-  int result=relief_choose(home,(unsigned)bot,spot_int(repair_mod+0xebf410+4*bot),
-                           body,position,now);
+  relief_resolve(goal,home,(unsigned)bot,player,body,now,true,&result);
   ReleaseSRWLockExclusive(&relief_lock);
-  return result==home ? goal : result;
+  return result;
 }
