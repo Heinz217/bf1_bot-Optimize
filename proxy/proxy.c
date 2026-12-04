@@ -1536,6 +1536,7 @@ typedef struct {
   unsigned generation, assignment, attempt;
   unsigned long long stall_ms;
   unsigned char phase;      /* 0 idle, 1 reversing, 2 following native steering */
+  bool tracking_contact;
   float turn, spd0, spd1, dist2;
   EscapeFeedback escapes;
 } VehicleRecovery;
@@ -1545,6 +1546,12 @@ static VehicleRecovery vehicle_recovery[256];
    starts a planning window, but does not itself advance that clock. */
 enum { CREW_EXIT_TICKS=900, DRIVER_EXIT_TICKS=1800, ROUTE_GRACE_TICKS=240 };
 enum { MOD_ROUTE_OWNER=0x613eb8, BUSY_LEG_DELAY=60, BUSY_LEG_INTERVAL=90 };
+typedef struct {
+  SpotVec from,hit;
+  uint64_t tick,reply;
+  unsigned routes;
+  bool blocked,tried;
+} RouteContact;
 typedef struct {
   Addr entity;
   unsigned generation, slot_key;
@@ -1558,6 +1565,7 @@ typedef struct {
   SpotVec wall_pos;
   int wall_goal;
   unsigned wall_retries;
+  RouteContact contact;
   uint64_t reply_tick, progress_tick, first_hold[2], busy_leg_due;
 } RouteReply;
 static RouteReply route_reply[256];
@@ -1631,6 +1639,7 @@ static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick
     reset=true;
   }
   if (reset) *r=(RouteReply){.entity=entity,.generation=generation,.slot_key=slot_key};
+  if (goal!=r->goal || result==1) r->contact=(RouteContact){0};
   /* A new goal invalidates the old reply, but cannot renew an unmoving vehicle's grace. */
   if (result==-1 && other_route_owner(bot)) {
     if (!r->busy_leg_due || goal!=r->goal || tick-r->reply_tick>2)
@@ -1648,6 +1657,57 @@ static void remember_route_reply(const BYTE *record, unsigned bot, uint64_t tick
 
 static void repair_route_reply_calc(const BYTE *record, unsigned bot, uint64_t tick, int result) {
   remember_route_reply(record,bot,tick,result,false);
+}
+
+static bool static_route_hit(const BYTE *record) {
+  unsigned kind=*(const unsigned *)(record+0xdf8);
+  /* d5fdc reports a forward collision. d6146..d61db reports an actual
+     floor hit outside the supported height range as kind 4. */
+  return (kind==1 || kind==4) && !record[0xc95] && !record[0xea3] && !record[0xd4d] && !record[0xd4e];
+}
+
+static bool same_route_obstacle(SpotVec a,SpotVec b) {
+  return distance_xz2(a,b)<4 && fabsf(a.y-b.y)<1.5f;
+}
+
+/* 94b7d..94bc7 refreshes the hit, clearance and dynamic-hit flag together. */
+static void remember_route_contact(BYTE *record,unsigned bot,const CrewSnapshot *hull,uint64_t tick,
+                                   bool on_route,VehicleRecovery *driver) {
+  bool blocked=static_route_hit(record);
+  if ((blocked ? !on_route : !driver->tracking_contact) ||
+      (Addr)record!=repair_mod+0x522d10+bot*0xf30) return;
+  SpotVec hit;
+  memcpy(&hit,record+0xde0,sizeof(hit));
+  AcquireSRWLockExclusive(&route_reply_lock);
+  RouteReply *r=route_reply+bot;
+  if (r->entity!=driver->key || r->generation!=driver->generation || r->slot_key!=driver->assignment) {
+    driver->tracking_contact=false;
+  } else if (!blocked) {
+    /* Reversing can clear the nose for a few frames. A later full route
+       can still return to this same obstacle, but a clear ray cannot detour. */
+    r->contact.blocked=false;
+    driver->tracking_contact=false;
+  } else if (r->result>1 && r->goal>=0 && r->goal==*(const int *)(record+0xc50) && tick>=r->reply_tick &&
+             !record[0xc97] && !record[0xdc4] && !record[0xea2] && !record[0xf11] &&
+             r->generation==__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED) &&
+             hull && hull->entity==r->entity && isfinite(hit.x) && isfinite(hit.y) && isfinite(hit.z) &&
+             isfinite(hull->pos.x) && isfinite(hull->pos.y) && isfinite(hull->pos.z)) {
+    RouteContact *c=&r->contact;
+    bool same=c->routes && tick>=c->tick && tick-c->tick<=180 && same_route_obstacle(c->hit,hit) &&
+              distance_xz2(c->from,hull->pos)<36 && fabsf(c->from.y-hull->pos.y)<2;
+    if (!same) *c=(RouteContact){.from=hull->pos,.hit=hit,.routes=1};
+    else if (c->reply!=r->reply_tick) {
+      ++c->routes;
+      c->tried=false;
+      /* 93388 still requires an exhausted route before polling the local planner. */
+      if (*(uint64_t *)(record+0xe88)>tick) *(uint64_t *)(record+0xe88)=tick;
+    }
+    c->reply=r->reply_tick;
+    c->tick=tick;
+    c->blocked=true;
+    driver->tracking_contact=true;
+  }
+  ReleaseSRWLockExclusive(&route_reply_lock);
 }
 
 /* A physical-obstacle retry at 95d88..95ee8 releases the reservation, writes
@@ -1774,16 +1834,38 @@ static const SpotVec *local_route_target(unsigned bot, const CrewSnapshot *hull,
   float distance2=dx*dx+dz*dz;
   if (!isfinite(distance2) || !isfinite(from->y) || !isfinite(goal->y)) return goal;
   if (!until && !busy) {
-    if (retry && reply.wall_retries>=2 && now==reply.wall_tick+1 && objective==reply.wall_goal &&
-        distance_xz2(*from,reply.wall_pos)<4.0f && distance2>=14.0f*14.0f &&
-        !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
-      unsigned slot=(*(const unsigned *)(record+0xd3c)-1)%3;
+    if (retry && distance2>=14.0f*14.0f && !record[0xea3] && !record[0xd4d] && !record[0xd4e]) {
+      unsigned attempts=0;
       SpotVec obstruction;
-      memcpy(&obstruction,record+0xce0+slot*sizeof(SpotVec),sizeof(obstruction));
-      float cross=(obstruction.x-from->x)*dz-(obstruction.z-from->z)*dx;
-      int away=cross>0 ? -1 : 1;
-      retry->side=(reply.wall_retries&1) ? -away : away;
-      return goal;
+      const RouteContact *c=&reply.contact;
+      SpotVec current_hit;
+      memcpy(&current_hit,record+0xde0,sizeof(current_hit));
+      if (c->routes>=2 && c->blocked && !c->tried && static_route_hit(record) && same_route_obstacle(c->hit,current_hit) &&
+          objective==reply.goal && now>=c->tick && now-c->tick<=180 &&
+          distance_xz2(*from,c->from)<36 && fabsf(from->y-c->from.y)<2 &&
+          now>=*(const uint64_t *)(record+0xc80) && !record[0xec0]) {
+        AcquireSRWLockExclusive(&route_reply_lock);
+        RouteReply *live=route_reply+bot;
+        if (live->entity==entity && live->generation==generation && live->slot_key==slot_key &&
+            live->goal==objective && live->contact.reply==c->reply && live->contact.tick==c->tick &&
+            live->contact.blocked && !live->contact.tried) {
+          live->contact.tried=true;
+          attempts=c->routes;
+          obstruction=c->hit;
+        }
+        ReleaseSRWLockExclusive(&route_reply_lock);
+      } else if (reply.wall_retries>=2 && now==reply.wall_tick+1 && objective==reply.wall_goal &&
+                 distance_xz2(*from,reply.wall_pos)<4.0f) {
+        unsigned slot=(*(const unsigned *)(record+0xd3c)-1)%3;
+        memcpy(&obstruction,record+0xce0+slot*sizeof(SpotVec),sizeof(obstruction));
+        attempts=reply.wall_retries;
+      }
+      if (attempts) {
+        float cross=(obstruction.x-from->x)*dz-(obstruction.z-from->z)*dx;
+        int away=cross>0 ? -1 : 1;
+        retry->side=(attempts&1) ? -away : away;
+        return goal;
+      }
     }
     if (record[0xd4f] || !reply.short_leg || reply.goal!=objective || !(distance_xz2(*from,reply.short_end)<36.0f))
       return goal;
@@ -2098,6 +2180,8 @@ static uint64_t repair_drive_calc(BYTE *r, unsigned bot, float throttle, float s
   memcpy(&waypoint,r+0xc58,sizeof(waypoint));
   uint64_t tick, native_escape_until;
   memcpy(&tick,(const void *)(repair_mod+MOD_TICK),sizeof(tick));
+  if ((s->tracking_contact || !r[0xc95]) && *(const uint64_t *)(r+0xc78)==tick+4)
+    remember_route_contact(r,bot,hull,tick,routes>1 && waypoint>=0 && waypoint<routes,s);
   if (!routes && !waypoint && *(const uint64_t *)(r+0xc68)==tick+1)
     remember_wall_retry(r,bot,hull,tick);
   memcpy(&native_escape_until,r+0xc80,sizeof(native_escape_until));

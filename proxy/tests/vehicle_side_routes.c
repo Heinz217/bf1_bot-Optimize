@@ -386,6 +386,171 @@ static void test_a7v_turn(void) {
   puts("PASS A7V recorded pivot: both turn directions, measured yaw, stalled/wrong-way recovery, collision and traffic vetoes");
 }
 
+/* PID 9104, MP_Scar, goal 13. The A7V hit this patch of terrain after
+   receiving 65, 65 and 64 waypoints and returned to the same position. */
+static const struct { SpotVec pos,hit; unsigned points,tick; } scar_hits[]={
+  {{104.643f,124.194f,-442.219f},{98.625f,124.844f,-436.347f},65,1000},
+  {{104.130f,124.034f,-442.462f},{99.261f,124.684f,-437.690f},65,1140},
+  {{104.187f,124.145f,-442.195f},{98.956f,124.795f,-436.932f},64,1260}
+};
+enum ScarCase { A7V, ARMORED_CAR, SAME_ROUTE, DIFFERENT_HIT, DIFFERENT_FLOOR, MOVED, TRAFFIC,
+                DYNAMIC, EXPIRED, NEW_GOAL, NATIVE_ESCAPE, BLOCKED_TURN, CLEAR_PROBE,
+                FLOOR_DROP, FLOOR_RISE, MISSING_FLOOR, LATE_CLEAR, LATE_DYNAMIC, BACKED_OFF };
+static SpotVec scar_hit;
+static enum ScarCase scar_case;
+static bool after_pair,backing;
+static int scar_ray(const SpotVec *a,const SpotVec *b,SpotVec *hit,SpotVec *normal) {
+  bool clear=backing || scar_case==CLEAR_PROBE || (scar_case==LATE_CLEAR && after_pair);
+  bool vertical=fabsf(a->x-b->x)+fabsf(a->z-b->z)<0.001f;
+  *hit=scar_hit;
+  if (vertical) {
+    assert(a->y>b->y);
+    if (scar_case==MISSING_FLOOR) return 0;
+    /* Saint-Quentin observations at 180078 and 142141 ms. The original
+       probe decides whether the returned floor is within its height limits. */
+    hit->y=(a->y+b->y)*0.5f;
+    if (scar_case==FLOOR_DROP) hit->y-=1.683f;
+    if (scar_case==FLOOR_RISE) hit->y+=2.064f;
+    *normal=(SpotVec){-.154f,.988f,0};
+    return 1;
+  }
+  if (clear || scar_case==FLOOR_DROP || scar_case==FLOOR_RISE || scar_case==MISSING_FLOOR) return 0;
+  *normal=(SpotVec){.250f,-.943f,.221f};
+  if (scar_case==DYNAMIC || (scar_case==LATE_DYNAMIC && after_pair)) ++AT(unsigned,tls,0x34);
+  return 1;
+}
+
+static void scar_frame(unsigned site) {
+  frame_entry=repair_mod+site; frame_branch=0; run_game_frame();
+}
+
+static void scar_contact(unsigned i,unsigned tick,bool new_route) {
+  unsigned count=scar_hits[i].points;
+  from=hull.pos=scar_hits[i].pos;
+  /* 262125 ms: the hull backed away and the forward probe cleared. */
+  if (backing) from=hull.pos=(SpotVec){106.075f,124.133f,-443.038f};
+  scar_hit=scar_hits[i].hit;
+  if (i && scar_case==DIFFERENT_HIT) scar_hit.x+=7;
+  if (i && scar_case==DIFFERENT_FLOOR) scar_hit.y+=3;
+  if (i && scar_case==MOVED) { hull.pos.z+=9; from=hull.pos; }
+  if (i && scar_case==NEW_GOAL) ++AT(int,row,0xc50);
+  float length=sqrtf(distance_xz2(from,goal));
+  ux=(goal.x-from.x)/length; uz=(goal.z-from.z)/length;
+  grade=(goal.y-ground_y(from))/length;
+  memset(frame_gpr,0,sizeof(frame_gpr));
+  memset(frame_xmm,0,sizeof(frame_xmm));
+  Addr bp=(Addr)locals+0x100;
+  AT(unsigned,bp,-0x74)=driver; AT(Addr,bp,-0x50)=(Addr)&hull;
+  if (new_route) {
+    AT(uint64_t,repair_mod,MOD_TICK)=tick-4;
+    AT(SpotVec,row,0x3c+(count-1)*sizeof(SpotVec))=goal;
+    frame_gpr[BP]=bp; frame_gpr[SI]=(Addr)row; frame_gpr[DI]=count;
+    frame_gpr[R13]=(Addr)&hull; frame_gpr[R14]=tick-4; frame_gpr[R15]=driver;
+    scar_frame(0x93581);
+    assert(frame_branch && AT(unsigned,row,0xc54)==count && !row[0xd4f]);
+  }
+  AT(int,row,0xc58)=i ? 2 : 1;
+  AT(uint64_t,repair_mod,MOD_TICK)=tick;
+  AT(uint64_t,row,0xe88)=tick+20;
+  row[0xd4d]=scar_case==TRAFFIC;
+  frame_gpr[SI]=(Addr)row; frame_gpr[R13]=(Addr)&hull; frame_gpr[DI]=(Addr)tls;
+  frame_gpr[DX]=tick; frame_gpr[R12]=0x34; frame_gpr[R14]=AT(unsigned,tls,0x34);
+  frame_xmm[15]=1;
+  scar_frame(0x94b7d);
+  bool clear=backing || scar_case==CLEAR_PROBE || (scar_case==LATE_CLEAR && after_pair);
+  assert(frame_branch && AT(uint64_t,row,0xc78)==tick+4 && row[0xc95]==clear);
+  unsigned expected=clear ? 0 : scar_case==MISSING_FLOOR ? 2 : scar_case==FLOOR_DROP || scar_case==FLOOR_RISE ? 4 : 1;
+  assert(AT(unsigned,row,0xdf8)==expected && row[0xea3]==(scar_case==DYNAMIC || (scar_case==LATE_DYNAMIC && after_pair)));
+  frame_gpr[BP]=bp; frame_gpr[SI]=(Addr)row;
+  frame_xmm[15]=0; frame_xmm[3]=0;
+  scar_frame(0x96002);
+  assert(!frame_branch && !frame_xmm[15] && AT(unsigned,row,0xc54)==count);
+  frame_gpr[SI]=(Addr)row; frame_gpr[R14]=tick;
+  scar_frame(0x9337f);
+  assert(!frame_branch); /* an active route owns the wheel, even after a repeated hit */
+}
+
+static BYTE scar_replan(unsigned tick) {
+  /* A normal driver invalidation clears both indices and reschedules A*
+     without going through the obstacle-ring release at 95d88. */
+  frame_gpr[BP]=(Addr)locals+0x100; frame_gpr[SI]=(Addr)row; frame_gpr[R14]=tick;
+  scar_frame(0x948e8);
+  assert(frame_branch && !AT(uint64_t,row,0xc54) && AT(uint64_t,row,0xc68)==tick);
+  frame_gpr[R14]=tick;
+  scar_frame(0x9337f);
+  return frame_branch && step(tick);
+}
+
+static void test_scar_replans(void) {
+  driver=101; row=(BYTE *)(repair_mod+0x522d10+driver*0xf30);
+  AT(unsigned,repair_mod,0xbadc18)=driver+1;
+  AT(Addr,repair_mod,0xbb1c00+8*driver)=(Addr)player;
+  hull.entity=0x176aca85a0ULL;
+  goal=(SpotVec){47.247f,135.283f,-219.423f};
+  bind_fixture_tls(0xd5dae,0xd5db8);
+  jump(0xb0a20,(Addr)scar_ray); jump(0x94c14,(Addr)frame_yes);
+  jump(0x933aa,(Addr)frame_yes); jump(0x933d7,(Addr)frame_no);
+  jump(0x94933,(Addr)frame_yes);
+  assert(FlushInstructionCache(GetCurrentProcess(),(void *)repair_mod,0x305000));
+  for (scar_case=A7V;scar_case<=BACKED_OFF;scar_case++) {
+    after_pair=backing=false;
+    bool car=scar_case==ARMORED_CAR;
+    float half=car ? 1.03f : 1.78f, length=car ? 2.48f : 4.26f;
+    AT(SpotVec,&hull,0x60)=((SpotVec){-half,-0.5f,-length});
+    AT(SpotVec,&hull,0x70)=((SpotVec){half,car ? 1.8f : 2.5f,length});
+    AT(SpotVec,&hull,0x20)=((SpotVec){.76f,0,.65f});
+    AT(SpotVec,&hull,0x30)=((SpotVec){0,1,0});
+    AT(SpotVec,&hull,0x40)=((SpotVec){-.65f,0,.76f});
+    width=half+0.15f;
+    reset(scar_case==BLOCKED_TURN ? WALL : MISSING_EDGE);
+    AT(int,row,0xc50)=13;
+    unsigned t=scar_hits[1].tick+(scar_case==EXPIRED ? 180 : 0);
+    scar_contact(0,scar_hits[0].tick,true);
+    unsigned first_end=scar_hits[0].tick;
+    if (scar_case==BACKED_OFF) {
+      backing=true;
+      first_end+=68;
+      scar_contact(0,first_end,false);
+      backing=false;
+    }
+    assert(!scar_replan(first_end+1));
+    if (scar_case==SAME_ROUTE) AT(unsigned,row,0xc54)=scar_hits[0].points;
+    scar_contact(1,t,scar_case!=SAME_ROUTE);
+    if (scar_case==NATIVE_ESCAPE) AT(uint64_t,row,0xc80)=t+67;
+    if (scar_case==LATE_CLEAR || scar_case==LATE_DYNAMIC) {
+      after_pair=true;
+      t+=4;
+      scar_contact(1,t,false);
+      AT(uint64_t,row,0xe88)=t; /* the planner can observe the newer probe immediately */
+    }
+    bool accepted=scar_replan(t+1);
+    assert(accepted==(scar_case==A7V || car || scar_case==FLOOR_DROP || scar_case==FLOOR_RISE || scar_case==BACKED_OFF));
+    if (accepted) {
+      SpotVec end=AT(SpotVec,row,0x3c);
+      assert(AT(int,row,0xc54)==1 && row[0xd4f] && route_reply[driver].short_leg && turn_rays);
+      assert(across(end)>12 && sqrtf(distance_xz2(from,goal))-sqrtf(distance_xz2(end,goal))>12);
+    } else if (scar_case==BLOCKED_TURN) {
+      assert(turn_rays && !AT(uint64_t,row,0xc54));
+      unsigned first=turn_rays;
+      assert(!step(t+31) && turn_rays==first); /* one attempt for this pair of routes */
+      terrain=BRIDGE; set_water(terrain);
+      t=scar_hits[2].tick;
+      scar_contact(2,t,true);
+      assert(scar_replan(t+1) && across(AT(SpotVec,row,0x3c))< -12);
+    } else {
+      assert(!turn_rays && !AT(uint64_t,row,0xc54));
+      if (after_pair) {
+        after_pair=false;
+        terrain=BRIDGE; set_water(terrain);
+        t=scar_hits[2].tick;
+        scar_contact(2,t,true);
+        assert(scar_replan(t+1)); /* fresh contact with the same obstacle on a third full route */
+      }
+    }
+  }
+  puts("PASS MP_Scar repeated full routes: recorded A7V hits, four-wheel hull, terrain vetoes and alternate side");
+}
+
 int main(int argc,char **argv) {
   assert(argc==2);
   setup_native(argv[1]);
@@ -425,4 +590,5 @@ int main(int argc,char **argv) {
   test_mark_v_retries();
   test_rolls_royce_queue();
   test_a7v_turn();
+  test_scar_replans();
 }
