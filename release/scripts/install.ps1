@@ -17,7 +17,7 @@ $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
 $VersionFile = Join-Path $PackageRoot "VERSION.txt"
-$PkgVersion  = "3.6.14"
+$PkgVersion  = "3.6.15"
 $PkgPatches  = 113
 $PkgTotal    = 119
 if (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
@@ -33,6 +33,40 @@ function Write-Info([string]$Msg) { Write-Host $Msg -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host $Msg -ForegroundColor Green }
 function Write-Warn([string]$Msg) { Write-Host $Msg -ForegroundColor Yellow }
 function Write-Err([string]$Msg)  { Write-Host $Msg -ForegroundColor Red }
+
+$ProxySidecar = Join-Path $FilesDir "dinput8.dll.sha256"
+
+function Assert-PackageFiles {
+    $problems = New-Object System.Collections.ArrayList
+    if (-not (Test-Path -LiteralPath $SrcProxy -PathType Leaf)) {
+        [void]$problems.Add("files\dinput8.dll（热补丁代理，约 178 KB）缺失")
+    } elseif ((Get-Item -LiteralPath $SrcProxy).Length -lt 150000) {
+        [void]$problems.Add("files\dinput8.dll 大小异常（" + (Get-Item -LiteralPath $SrcProxy).Length + " B，应约 182 KB）")
+    }
+    if (-not (Test-Path -LiteralPath $SrcPatches -PathType Leaf)) { [void]$problems.Add("files\bf1bot_patches.txt 缺失") }
+    if (-not (Test-Path -LiteralPath $SrcSpotIni -PathType Leaf)) { [void]$problems.Add("files\bf1bot_spot.ini 缺失") }
+    if (-not (Test-Path -LiteralPath $SrcTweaks -PathType Leaf))  { [void]$problems.Add("files\bf1bot_tweaks.ini 缺失") }
+    if ($problems.Count -eq 0 -and (Test-Path -LiteralPath $ProxySidecar -PathType Leaf)) {
+        $expected = ((Get-Content -LiteralPath $ProxySidecar -Encoding UTF8 | Select-Object -First 1) + "").Trim().ToUpperInvariant()
+        if ($expected.Length -ge 32) {
+            $actual = (Get-FileHash -LiteralPath $SrcProxy -Algorithm SHA256).Hash
+            if ($actual -ne $expected) { [void]$problems.Add("files\dinput8.dll 校验失败（包内文件被改动或损坏）") }
+        }
+    }
+    if ($problems.Count -gt 0) {
+        Write-Err ""
+        Write-Err "[错误] 安装包不完整，缺少或损坏以下文件："
+        foreach ($p in $problems) { Write-Err ("  - " + $p) }
+        Write-Err ""
+        Write-Err "常见原因（按可能性排序）："
+        Write-Err "  1. 解压不完整：请把整个压缩包重新解压到一个新文件夹，不要在压缩包预览窗口里直接双击运行；"
+        Write-Err "  2. 被杀毒软件误删：把解压目录和游戏目录加入白名单后再重新解压（360 / 腾讯管家 / Defender 都拦截过 dinput8.dll）；"
+        Write-Err "  3. 下载不完整：重新下载（正式版包约 12.6 MB，可在发布页核对 SHA-256）。"
+        Write-Err ""
+        Write-Err ("当前包目录：" + $PackageRoot)
+        exit 1
+    }
+}
 
 function Test-OriginalBf1BotDll {
     param(
@@ -261,13 +295,7 @@ Write-Host "  ($PkgTotal 条 AI 行为补丁（基线 $PkgPatches + 可选规则
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host ""
 
-foreach ($req in @($SrcProxy, $SrcPatches, $SrcSpotIni, $SrcTweaks)) {
-    if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
-        Write-Err "[错误] 补丁包文件不完整，缺少：$req"
-        Write-Err "请完整解压压缩包后再运行一键安装.bat。"
-        exit 1
-    }
-}
+Assert-PackageFiles
 
 $targetDir = $null
 if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
@@ -338,6 +366,7 @@ if ($InstalledVersion) {
     if ($InstalledVersion -eq $PkgVersion) { Write-Info "[重装] 已安装 $InstalledVersion，将按相同版本重新部署。" }
     else { Write-Info "[升级] 已安装 $InstalledVersion -> 本次升级到 $PkgVersion。" }
 }
+  Assert-PackageFiles
 $proxyHash  = (Get-FileHash -LiteralPath $SrcProxy -Algorithm SHA256).Hash
 $patchHash  = (Get-FileHash -LiteralPath $SrcPatches -Algorithm SHA256).Hash
 $dstBot     = Join-Path $targetDir "bf1bot.dll"
@@ -396,6 +425,14 @@ if (-not $botExists -and $dinValid) {
 }
 
 Copy-Item -LiteralPath $SrcProxy -Destination $dstProxy -Force
+$dstProxyHash = (Get-FileHash -LiteralPath $dstProxy -Algorithm SHA256).Hash
+if ($dstProxyHash -ne $proxyHash) {
+    Write-Err ""
+    Write-Err "[错误] dinput8.dll 写入游戏目录后校验失败：文件被改动或被删除。"
+    Write-Err "  多半是杀毒软件拦截。请把游戏目录加入白名单后重新运行「一键安装.bat」。"
+    Write-Err ("  游戏目录：" + $targetDir)
+    exit 1
+}
 $extRows = New-Object "System.Collections.Generic.List[string]"
 $extDir = Join-Path $FilesDir "extensions"
 if (Test-Path -LiteralPath $extDir -PathType Container) {
