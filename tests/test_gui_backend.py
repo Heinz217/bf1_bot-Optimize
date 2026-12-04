@@ -146,6 +146,21 @@ class CompilerTests(unittest.TestCase):
         self.assertIn("player_enabled=0", written)
         self.assertNotIn("player_enabled=1", written)
 
+    def test_defender_reinforcements_round_trip(self):
+        cfg = engine.normalize_config({"tweak_operations": {"defender_reinforcements": True}})
+        self.assertTrue(cfg["tweak_operations"]["defender_reinforcements"])
+        self.assertIn("defender_reinforcements", engine.get_schema()["tweak_operations"])
+        written = engine.update_tweaks("", cfg)
+        self.assertIn("[operations]\ndefender_reinforcements=1", written)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_text(root / engine.PATCH_FILE, engine.format_patch_text(engine.compile_patches(engine.default_config())))
+            write_text(root / engine.TWEAK_FILE, "[operations]\ndefender_reinforcements=1\n")
+            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+            self.assertTrue(parsed["tweak_operations"]["defender_reinforcements"])
+            off = engine.normalize_config({"tweak_operations": {"defender_reinforcements": False}})
+            self.assertIn("defender_reinforcements=0", engine.update_tweaks("", off))
+
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
         self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])
@@ -547,13 +562,16 @@ class CompilerTests(unittest.TestCase):
             engine.save_repo(config)
             elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
             aircraft_default = "[aircraft]\nfixed_aa_pause_ticks=24\n"
+            operations_default = "[operations]\ndefender_reinforcements=0\n"
             expected = (src.replace("= 1 ;", "= 0 ;").replace("=128", "=127")
-                        + aircraft_default.replace("\n", "\r\n") + elite_default.replace("\n", "\r\n"))
+                        + aircraft_default.replace("\n", "\r\n")
+                        + operations_default.replace("\n", "\r\n") + elite_default.replace("\n", "\r\n"))
             self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)
             result = engine.deploy_to_game_dir(config, game)
             self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n"
-                             + aircraft_default.encode("ascii") + elite_default.encode("ascii"))
+                             + aircraft_default.encode("ascii") + operations_default.encode("ascii")
+                             + elite_default.encode("ascii"))
             self.assertEqual(engine.load_game_config(game)["config"], config)
             engine.rollback_backup(game, result["backup_id"])
             self.assertEqual(game_path.read_bytes(), before)

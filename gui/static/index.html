@@ -112,7 +112,7 @@
             </span>
             <span class="nav-label">
               <strong>对局设置</strong>
-              <small>首枪反应 · 烟雾 · 人机数量</small>
+              <small>开火 · 烟雾 · 精英兵 · 实验</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
           </button>
@@ -256,6 +256,25 @@
     <button class="btn btn-secondary" type="button" id="combatSightRecommended">应用推荐</button>
   </div>
   <div class="param-list" id="combatSightControls"></div>
+</div>
+<div class="card" id="experimentalCard">
+  <div class="card-head">
+    <div>
+      <h3>实验功能</h3>
+      <p class="muted">两项默认关闭；改完点顶部「一键部署」，重启游戏生效。</p>
+    </div>
+  </div>
+  <label class="check-label">
+    <input type="checkbox" id="chkEliteAiCard">
+    <span><strong>人机精英兵（AI 侧）</strong>　AI 出生时按配套方案发放哨兵 / 喷火兵装备</span>
+  </label>
+  <p class="muted" id="eliteAiCardHint">需要 Frosty 生成 <code>ModData/BF1Bot-Elite-AI-PostSpawn</code> 方案（包内 <code>Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod</code>），启动方案选「人机精英兵」。玩家仍用原版兵种部署。</p>
+  <hr class="soft-rule">
+  <label class="check-label">
+    <input type="checkbox" id="chkDefenderRelief">
+    <span><strong>防守方增援</strong>　把部分防守方借调去受威胁的友方据点</span>
+  </label>
+  <p class="muted">实验行为：防守方会离开原始防守点。若出现据点真空或集体移动异常，取消勾选并重新部署即可恢复。</p>
 </div>
 <details class="fold" name="matchSection" open><summary>常用规则</summary>
 <div class="card" id="rulesCard"></div>

@@ -191,6 +191,9 @@ ELITE_PARAMETERS = {
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
 }
+TWEAK_OPERATIONS_PARAMETERS = {
+    "defender_reinforcements": boolean(False, "实验：把部分防守方借调去受威胁的友方据点（写入 bf1bot_tweaks.ini 的 [operations]）。"),
+}
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
         "CPU 调度方式。自动：把整个 CPU 掩码交给 Windows 调度器（推荐，核心多、占用高）。"
@@ -544,6 +547,7 @@ def default_config():
         "spot": defaults(SPOT_PARAMETERS),
         "rules": defaults(RULE_PARAMETERS),
         "elite_kits": defaults(ELITE_PARAMETERS),
+        "tweak_operations": defaults(TWEAK_OPERATIONS_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
         "aircraft": defaults(AIRCRAFT_PARAMETERS),
         "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
@@ -664,6 +668,7 @@ def normalize_config(config, extensions=None):
         raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
                 rules=rules, elite_kits=_normalize_fields(elite, ELITE_PARAMETERS, "elite_kits"),
+                tweak_operations=_normalize_fields(config.get("tweak_operations", {}), TWEAK_OPERATIONS_PARAMETERS, "tweak_operations"),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
                 aircraft=_normalize_fields(config.get("aircraft", {}), AIRCRAFT_PARAMETERS, "aircraft"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
@@ -1112,6 +1117,8 @@ def update_tweaks(text, config):
                    for key, value in config["performance"].items()
                    if key in existing or value != PERFORMANCE_PARAMETERS[key]["default"]}
     text = _update_ini_section(text, {}, "performance", performance)
+    tweak_ops = {key: (key, str(int(value))) for key, value in config["tweak_operations"].items()}
+    text = _update_ini_section(text, {}, "operations", tweak_ops)
     elite = {"enabled": False, "player_enabled": False}
     elite.update(config["elite_kits"], player_enabled=False)
     return _update_ini_section(text, {}, "elite_kits", {
@@ -1154,6 +1161,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     rules = defaults(RULE_PARAMETERS)
     elite = defaults(ELITE_PARAMETERS)
     seen_elite = set()
+    tweak_operations = defaults(TWEAK_OPERATIONS_PARAMETERS)
     performance = {}
     aircraft = {}
     seen_rules = set()
@@ -1197,6 +1205,8 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
                         elite[key] = bool(number) if ELITE_PARAMETERS[key]["type"] == "bool" else min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
+            if section == "operations" and match and match[2].lower() in TWEAK_OPERATIONS_PARAMETERS:
+                tweak_operations[match[2].lower()] = _win32_uint(match[3], 1) == 1
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
                 if key not in seen_rules:
@@ -1217,7 +1227,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
-    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance, aircraft=aircraft,
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, tweak_operations=tweak_operations, performance=performance, aircraft=aircraft,
                                    operations=operations, modules=modules, spot=spot, mod_config=mod,
                                    map_list=map_list, weapon_extensions=selected), extensions)
     return config, len(rows)
@@ -1373,6 +1383,7 @@ def get_schema():
         "performance": PERFORMANCE_PARAMETERS,
         "aircraft": AIRCRAFT_PARAMETERS,
         "operations": OPERATIONS_PARAMETERS,
+        "tweak_operations": TWEAK_OPERATIONS_PARAMETERS,
         "mod_config": {
             "bots": integer(None, 0, 255, "写入 [Bots] Count 的初始人机数量。null 保留文件现有值。"),
             "bots_switches": {name: boolean(None, "null 保留文件现有值。") for name in BOT_SWITCHES},

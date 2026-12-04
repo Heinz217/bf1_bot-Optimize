@@ -136,3 +136,12 @@ CPU 调度先保持「自动」，别用总占用率判断是否锁核。日志�
 用支持该功能的代理时，在游戏目录的 `bf1bot_tweaks.ini` 中设置 `[operations]` 的 `defender_reinforcements=1`，重启游戏。原点平静、附近另一处己方据点持续受压 2 秒后，最多调 4 名步兵，并按派出时统计给原点保留至少 4 人。原点重新承压或增援点压力消退后，交还原版任务。
 
 验收时先在 `bf1bot_patch.log` 找 `defender_relief action=lend` 和 `action=release`，再按 bot 编号在运行日志对照 `defender_pressure`、`navigation_plan` 和实际位移。改回 `0` 并重启可关闭。
+
+### 实验功能
+
+「对局设置 → 实验功能」一屏放两个默认关闭的开关：
+
+- **人机精英兵（AI 侧）**：勾选后部署时写 `[elite_kits] enabled=1`，并把启动方案切到「人机精英兵」；需要 Frosty 里已生成 `ModData/BF1Bot-Elite-AI-PostSpawn`。
+- **防守方增援**：勾选后写 `[operations] defender_reinforcements=1`，让防守方在被压制时互相支援。
+
+两项都要点「一键部署」并重启游戏才生效；取消勾选再部署即可回退。完整实现与排障见 [实验功能说明.md](实验功能说明.md)。

@@ -1142,8 +1142,38 @@ function renderCombatSight() {
   };
 }
 
+function renderExperiment() {
+  const eliteCard = document.getElementById("chkEliteAiCard");
+  const relief = document.getElementById("chkDefenderRelief");
+  if (!eliteCard || !relief) return;
+  eliteCard.checked = Boolean(app.config.elite_kits && app.config.elite_kits.enabled);
+  relief.checked = Boolean(app.config.tweak_operations && app.config.tweak_operations.defender_reinforcements);
+  eliteCard.onchange = () => setEliteEnabled(eliteCard.checked);
+  relief.onchange = () => {
+    app.config.tweak_operations.defender_reinforcements = relief.checked;
+    schedulePreview();
+    toast(relief.checked ? "已开启防守方增援（实验，需要重新部署）" : "已关闭防守方增援（重新部署生效）", relief.checked ? "warn" : "ok");
+  };
+  refreshEliteAiHint();
+}
+
+function refreshEliteAiHint() {
+  const hint = document.getElementById("eliteAiCardHint");
+  if (!hint) return;
+  const base = "需要 Frosty 生成 ModData/BF1Bot-Elite-AI-PostSpawn 方案（包内 Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod），启动方案选「人机精英兵」。玩家仍用原版兵种部署。";
+  if (!app.gameDir) { hint.textContent = base; return; }
+  api("GET", "/api/launch-options").then((res) => {
+    const st = res && res.profiles ? res.profiles.elite : null;
+    if (!st || !st.profile) { hint.textContent = base; return; }
+    hint.textContent = st.ready
+      ? "方案 " + st.profile + " 已就绪：勾选后点「一键部署」，启动方案会自动切到「人机精英兵」。玩家仍用原版兵种部署。"
+      : "方案 " + st.profile + " 未就绪：" + (st.reason || "") + "。在 Frosty 里建好方案后再勾选。";
+  }).catch(() => { hint.textContent = base; });
+}
+
 function renderSpotAndModTab() {
   renderCombatSight();
+  renderExperiment();
   // 1. AutoSpot card
   const spotCard = document.getElementById("spotConfigCard");
   spotCard.innerHTML = "";
@@ -1978,11 +2008,13 @@ async function saveLaunchOptions() {
   }
 }
 
-function syncEliteToggle() {
-  const chk = document.getElementById("chkEliteAI");
+function setEliteEnabled(on) {
+  const main = document.getElementById("chkEliteAI");
+  const card = document.getElementById("chkEliteAiCard");
   const sel = document.getElementById("selLaunchProfile");
-  if (!chk || !app.config || !app.config.elite_kits) return;
-  const on = Boolean(chk.checked);
+  if (!app.config || !app.config.elite_kits) return;
+  if (main) main.checked = on;
+  if (card) card.checked = on;
   app.config.elite_kits.enabled = on;
   if (on && app.config.elite_kits.max_per_team < 2) app.config.elite_kits.max_per_team = 2;
   if (sel) {
@@ -1995,6 +2027,12 @@ function syncEliteToggle() {
   schedulePreview();
   if (sel) saveLaunchOptions().catch(() => {});
   toast(on ? "已启用人机精英兵（记得重新部署一次）" : "已关闭人机精英兵（记得重新部署一次）", on ? "warn" : "ok");
+}
+
+function syncEliteToggle() {
+  const chk = document.getElementById("chkEliteAI");
+  if (!chk) return;
+  setEliteEnabled(Boolean(chk.checked));
 }
 
 async function refreshVanillaStatus() {
