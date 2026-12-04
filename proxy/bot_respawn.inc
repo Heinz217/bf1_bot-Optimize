@@ -14,7 +14,7 @@ enum { RESPAWN_BOT_LIMIT=254 };
 static BotRespawn bot_respawns[RESPAWN_BOT_LIMIT];
 static SRWLOCK respawn_lock=SRWLOCK_INIT;
 static unsigned bot_extra_ms;
-static bool bot_respawn_active;
+static unsigned bot_respawn_mask;
 static Addr respawn_round;
 static unsigned respawn_round_generation, respawn_phase;
 typedef void (*RespawnLog)(const char *, ...);
@@ -127,8 +127,7 @@ static void respawn_round_phase(const char *fmt, Addr entity, unsigned generatio
 }
 
 typedef BYTE (*BotSpawnPermission)(Addr,Addr);
-static BYTE respawn_permission(Addr controller, Addr player, BotSpawnPermission permission, unsigned bot) {
-  BYTE allowed=permission(controller,player);
+static BYTE respawn_apply_delay(BYTE allowed,Addr player,unsigned bot) {
   if (!allowed || bot>=RESPAWN_BOT_LIMIT) return allowed;
   AcquireSRWLockExclusive(&respawn_lock);
   BotRespawn *ticket=&bot_respawns[bot];
@@ -147,15 +146,29 @@ static BYTE respawn_permission(Addr controller, Addr player, BotSpawnPermission 
   return allowed;
 }
 
-R2_DECL(respawn_health); R2_DECL(respawn_permission);
+static BYTE respawn_permission(Addr controller, Addr player, BotSpawnPermission permission, unsigned bot) {
+  return respawn_apply_delay(permission(controller,player),player,bot);
+}
+
+#include "respawn_observer.inc"
+enum { RESPAWN_EXTRA=1, RESPAWN_OBSERVE=2, RESPAWN_KILL_HOOK=1, RESPAWN_REVIVE_HOOK=2, RESPAWN_PERMISSION_HOOK=7 };
+R2_DECL(respawn_health); R2_DECL(respawn_permission); R2_DECL(respawn_message); R2_DECL(respawn_syringe);
 static GameplayHook bot_respawn_hooks[] = {
   {0x13225b,5,1,"\xe8\xf0\xeb\xf0\xff",R2_VENEER(respawn_health),(Addr)respawn_health,{0x132260},{0}},
-  {0x6af0c,5,1,"\xe8\xcf\xa8\x05\x00",R2_VENEER(p1_call),(Addr)respawn_kill,{0x6af11},{0}},
-  {0x134533,5,1,"\xe8\xa8\x12\xf9\xff",R2_VENEER(p1_call),(Addr)respawn_revive,{0x134538},{0}},
+  [RESPAWN_KILL_HOOK]={0x6af0c,5,RESPAWN_EXTRA|RESPAWN_OBSERVE,"\xe8\xcf\xa8\x05\x00",R2_VENEER(p1_call),(Addr)respawn_kill,{0x6af11},{0}},
+  [RESPAWN_REVIVE_HOOK]={0x134533,5,RESPAWN_EXTRA|RESPAWN_OBSERVE,"\xe8\xa8\x12\xf9\xff",R2_VENEER(p1_call),(Addr)respawn_revive,{0x134538},{0}},
   {0x135d48,5,1,"\xe8\x93\xfa\xf8\xff",R2_VENEER(p1_call),(Addr)respawn_body_change,{0x135d4d},{0}},
   {0x149c1a,5,1,"\xe8\xc1\xbb\xf7\xff",R2_VENEER(p1_call),(Addr)respawn_created,{0x149c1f},{0}},
   {0x46514,5,1,"\xe8\xc7\xf2\x07\x00",R2_VENEER(p1_call),(Addr)respawn_round_phase,{0x46519},{0}},
   {0x59b24,5,1,"\xe8\xb7\xbc\x06\x00",R2_VENEER(p1_call),(Addr)respawn_round_phase,{0x59b29},{0}},
-  {0x136160,5,1,"\x41\xff\xd0\x84\xc0",R2_VENEER(respawn_permission),(Addr)respawn_permission,{0x136165},{0}}
+  [RESPAWN_PERMISSION_HOOK]={0x136160,5,RESPAWN_EXTRA|RESPAWN_OBSERVE,"\x41\xff\xd0\x84\xc0",R2_VENEER(respawn_permission),(Addr)respawn_permission,{0x136165},{0}},
+  {0x1368b3,5,RESPAWN_OBSERVE,"\xe8\x18\xa5\xf0\xff",R2_VENEER(respawn_message),(Addr)observer_dispatch,{0x1368b8},{0}},
+  {0xa6413,9,RESPAWN_OBSERVE,"\x44\x0f\x28\x8c\x24\xa0\x00\x00\x00",R2_VENEER(respawn_syringe),(Addr)observer_syringe,{0xa641c},{0}}
 };
 #define BOT_RESPAWN_NHOOK (sizeof(bot_respawn_hooks)/sizeof(*bot_respawn_hooks))
+
+static void respawn_callbacks(bool observe) {
+  bot_respawn_hooks[RESPAWN_KILL_HOOK].fn=observe ? (Addr)observer_kill : (Addr)respawn_kill;
+  bot_respawn_hooks[RESPAWN_REVIVE_HOOK].fn=observe ? (Addr)observer_revive : (Addr)respawn_revive;
+  bot_respawn_hooks[RESPAWN_PERMISSION_HOOK].fn=observe ? (Addr)observer_permission : (Addr)respawn_permission;
+}

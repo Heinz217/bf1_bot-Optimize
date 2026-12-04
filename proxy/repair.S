@@ -556,6 +556,25 @@ begin p1_call
     jmp [rip+r2_p1_call_slots+8]
 slots p1_call,2
 
+/* The statistics handler saves R14 and reserves 0x20 bytes. At its original
+   message-ID read the caller's return address is at rsp+0x28. */
+begin respawn_message
+    mov rdx,rdi
+    mov r8,[rsp+0x28]
+    call [rip+r2_respawn_message_slots]
+    jmp [rip+r2_respawn_message_slots+8]
+slots respawn_message,2
+
+begin respawn_syringe
+    save
+    mov rcx,[rdi+8]
+    mov rdx,r14
+    call [rip+r2_respawn_syringe_slots]
+    restore
+    movaps xmm9,[rsp+0xa0]
+    jmp [rip+r2_respawn_syringe_slots+8]
+slots respawn_syringe,2
+
 /* Both sites replace an original call in the offline bot's own update. */
 begin respawn_health
     mov edx,esi

@@ -2925,6 +2925,26 @@ failed:
   return false;
 }
 
+static void configure_bot_respawn(const WCHAR *ini) {
+  bot_extra_ms=respawn_extra_millis(ini);
+  bool observe=profile_uint_setting(ini,L"respawn",L"observe_events",0,1)==1;
+  unsigned extra=bot_extra_ms ? RESPAWN_EXTRA : 0;
+  bool identified=observe && observer_dispatch_supported(p1_mod);
+  unsigned wanted=extra | (identified ? RESPAWN_OBSERVE : 0);
+  if (wanted) {
+    respawn_callbacks(identified);
+    if (gameplay_install(p1_mod,wanted,bot_respawn_hooks,BOT_RESPAWN_NHOOK,"bot_respawn"))
+      bot_respawn_mask=wanted;
+    else if (extra && identified) {
+      respawn_callbacks(false);
+      if (gameplay_install(p1_mod,extra,bot_respawn_hooks,BOT_RESPAWN_NHOOK,"bot_respawn"))
+        bot_respawn_mask=extra;
+    }
+  }
+  if (extra) plog("bot_respawn extra_ms=%u installed=%u",bot_extra_ms,!!(bot_respawn_mask&RESPAWN_EXTRA));
+  if (observe) plog("respawn_observer installed=%u timing=event_only output=runtime_log",!!(bot_respawn_mask&RESPAWN_OBSERVE));
+}
+
 static void gameplay_watchdog(GameplayHook *hooks, unsigned count, unsigned mask, const char *name) {
   unsigned n=0,ok=0;
   for (unsigned i=0;i<count;++i) if (hooks[i].feature & mask) {
@@ -2967,7 +2987,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   if (claim_active) gameplay_watchdog(claim_hooks,CLAIM_NHOOK,1,"vehicle_claims");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
-  if (bot_respawn_active) gameplay_watchdog(bot_respawn_hooks,BOT_RESPAWN_NHOOK,1,"bot_respawn");
+  if (bot_respawn_mask) gameplay_watchdog(bot_respawn_hooks,BOT_RESPAWN_NHOOK,bot_respawn_mask,"bot_respawn");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
   if (defender_relief_active) gameplay_watchdog(&defender_relief_hook,1,1,"defender_relief");
   if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
@@ -3467,11 +3487,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   }
 
   p1_mod=(Addr)m;
-  bot_extra_ms=respawn_extra_millis(g_tweakpath);
-  if (bot_extra_ms) {
-    bot_respawn_active=gameplay_install(p1_mod,1,bot_respawn_hooks,BOT_RESPAWN_NHOOK,"bot_respawn");
-    plog("bot_respawn extra_ms=%u installed=%u",bot_extra_ms,(unsigned)bot_respawn_active);
-  }
+  configure_bot_respawn(g_tweakpath);
   sight_reaction_ms=GetPrivateProfileIntW(L"rules",L"shotgun_reaction_ms",0,g_tweakpath);
   if (sight_reaction_ms>800) sight_reaction_ms=0;
   sight_smoke=GetPrivateProfileIntW(L"rules",L"smoke_sight",0,g_tweakpath)==1;
