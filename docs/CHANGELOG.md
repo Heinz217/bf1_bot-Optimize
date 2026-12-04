@@ -6,6 +6,8 @@
 
 ## [0.4.1] — 2026-12-04（正式版）
 
+正式包已公开并设为 GitHub `Latest`，可直接从 [v0.4.1 正式发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1) 下载完整 ZIP（`BF1BOT-AI-Patch-v0.4.1-win-x64.zip`）和同页校验文件 [`SHA256SUMS.txt`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/download/v0.4.1/SHA256SUMS.txt)。旧版 `v0.4.0` 自带更新器已通过 DryRun 验证可在线发现并校验该包（仅演练校验，未安装或修改游戏目录）。
+
 ### 变更
 
 - 重新编排压缩包内的《新手请先看.txt》与《安装与回退说明.txt》，按新手、普通玩家和进阶用户分别梳理安装、常用入口、设置、卸载与回退指引。
