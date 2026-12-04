@@ -1653,21 +1653,22 @@ function renderProxyDeployOption() {
   const dll = app.proxyStatus?.dll;
   const d = app.inspectData;
   const blocked = Boolean(d?.proxy_downgrade_blocked);
+  const installHint = d?.proxy_install_hint;
   const chkProxy = document.getElementById("chkCopyProxyDll");
   const hintProxy = document.getElementById("copyProxyHint");
-  const warning = document.getElementById("proxyDowngradeWarning");
-  warning.classList.toggle("hidden", !blocked);
+  const warning = document.getElementById("proxyDeployWarning");
+  warning.classList.toggle("hidden", !blocked && !installHint);
   warning.textContent = blocked
     ? `游戏目录已安装 v${d.installed_version}，高于此配置台 ${app.schema.release}。已禁止覆盖 dinput8.dll；请从新版补丁包打开「参数控制台.bat」。仍可只部署配置。`
-    : "";
-  chkProxy.disabled = blocked || !dll?.exists;
+    : installHint || "";
+  chkProxy.disabled = blocked || Boolean(installHint) || !dll?.exists;
   if (chkProxy.disabled) {
     chkProxy.checked = false;
-    if (blocked) delete chkProxy.dataset.userChoice;
+    if (blocked || installHint) delete chkProxy.dataset.userChoice;
   } else if (!chkProxy.dataset.userChoice) {
     chkProxy.checked = Boolean(d?.proxy_update_available);
   }
-  hintProxy.textContent = blocked ? "（已禁止降级）" : dll?.exists
+  hintProxy.textContent = blocked ? "（已禁止降级）" : installHint ? "（可单独部署配置）" : dll?.exists
     ? `（${fmtBytes(dll.size)}，旧代理可用此版本更新时默认同步）`
     : "（需先编译生成 proxy/dinput8.dll）";
 }
@@ -2442,7 +2443,9 @@ async function deployToGame() {
     app.gameDir = res.game_dir;
     document.getElementById("gameDirInput").value = res.game_dir;
     renderEliteProfile(res.elite_profile);
-    if ((!app.launchOptions || app.launchOptions.profile_key === "auto") && res.elite_profile && !res.elite_profile.ready) {
+    if (res.proxy_install_hint) {
+      toast("配置已保存。请先在所选游戏目录完成一键安装，再启动补丁。", "warn");
+    } else if ((!app.launchOptions || app.launchOptions.profile_key === "auto") && res.elite_profile && !res.elite_profile.ready) {
       toast("配置已部署，精英兵资源尚未就绪。请查看部署按钮下方的检查结果。", "warn");
     } else {
       toast(`配置已部署（备份 ${res.backup_id}）。`);

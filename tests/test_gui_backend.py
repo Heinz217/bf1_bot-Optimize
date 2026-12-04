@@ -1,13 +1,17 @@
 import copy
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 import http.client
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -19,6 +23,17 @@ from gui.elite_resources import RELEASE_CATEGORY
 
 def write_text(path, text):
     path.write_text(text, encoding="utf-8", newline="")
+
+
+def upstream_dll_fixture():
+    # Only a PE header and padding. No executable code or upstream resources.
+    image = bytearray(engine.OFFLINE_MOD_MIN_BYTES)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 60, 0x80)
+    struct.pack_into("<IH", image, 0x80, 0x4550, 0x8664)
+    struct.pack_into("<HH", image, 0x96, 0x2000, 0x20B)
+    struct.pack_into("<I", image, 0xD0, 0x1000000)
+    return bytes(image)
 
 
 def rows_at(rows):
@@ -848,7 +863,7 @@ class CompilerTests(unittest.TestCase):
             config = {"rules": {"random_bot_names": True}}
             with patch.object(engine, "PROXY_OVERRIDE", source):
                 self.assertFalse(engine._proxy_update_available(game))
-                (game / "bf1bot.dll").touch()
+                (game / "bf1bot.dll").write_bytes(upstream_dll_fixture())
                 self.assertTrue(engine.inspect_game_dir(game)["proxy_update_available"])
                 engine.deploy_to_game_dir(config, game, {"copy_proxy_dll": False})
                 self.assertEqual(target.read_bytes(), old)
@@ -870,7 +885,7 @@ class CompilerTests(unittest.TestCase):
             target = game / engine.PROXY_FILE
             newer = b"new dinput8 proxy attach"
             target.write_bytes(newer)
-            (game / "bf1bot.dll").touch()
+            (game / "bf1bot.dll").write_bytes(upstream_dll_fixture())
             marker = game / "bf1bot_patch_version.txt"
             with patch.object(engine, "PROXY_OVERRIDE", source), patch.object(engine, "RELEASE_VERSION", "v0.4.0-beta.1"):
                 for value in ("0.4.0-beta.10", "0.4.0", "3.6.14"):
@@ -1011,11 +1026,52 @@ spot_target_cooldown_ms = 999999999999999999
 
 
 class GameDirectoryTests(unittest.TestCase):
+    def test_first_gui_deploy_cannot_overwrite_only_upstream_dll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            (game / "BF1OFFLINE.exe").touch()
+            active = game / engine.PROXY_FILE
+            original = upstream_dll_fixture()
+            active.write_bytes(original)
+            with self.assertRaisesRegex(engine.ConfigError, "一键安装"):
+                engine.deploy_to_game_dir({}, game, {"copy_proxy_dll": True})
+            self.assertEqual(set(p.name for p in game.iterdir()), {"BF1OFFLINE.exe", engine.PROXY_FILE})
+            engine.check_launch_proxy_layout(game)  # The standalone upstream mod can launch.
+            result = engine.deploy_to_game_dir({}, game)
+            self.assertTrue(result["proxy_install_hint"])
+            self.assertNotIn(engine.PROXY_FILE, result["written"])
+            self.assertEqual(active.read_bytes(), original)
+            self.assertFalse(engine.inspect_game_dir(game)["proxy_update_available"])
+
+    def test_launch_layout_distinguishes_missing_and_renamed_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            active, upstream = game / engine.PROXY_FILE, game / "bf1bot.dll"
+            active.write_bytes(b"test dinput8 proxy attach")
+            for candidate in (None, b"", active.read_bytes(), bytes(engine.OFFLINE_MOD_MIN_BYTES)):
+                with self.subTest(length=None if candidate is None else len(candidate)):
+                    if candidate is not None:
+                        upstream.write_bytes(candidate)
+                    with self.assertRaisesRegex(engine.ConfigError, "bf1bot.dll"):
+                        engine.check_launch_proxy_layout(game)
+                    with self.assertRaisesRegex(engine.ConfigError, "一键安装"):
+                        engine.deploy_to_game_dir({}, game, {"copy_proxy_dll": True})
+            upstream.write_bytes(upstream_dll_fixture())
+            engine.check_launch_proxy_layout(game)
+            active.unlink()
+            with self.assertRaisesRegex(engine.ConfigError, "缺少.*dinput8.dll"):
+                engine.check_launch_proxy_layout(game)
+            upstream.unlink()
+            write_text(game / "bf1bot_patch_version.txt", "version=0.4.1\nversion_scheme=semver\n")
+            with self.assertRaisesRegex(engine.ConfigError, "缺少.*dinput8.dll"):
+                engine.check_launch_proxy_layout(game)
+
     def test_deploy_inspect_rollback_and_do_not_modify_protected_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             protected = {name: f"protected {name}".encode() for name in
                          ("BF1OFFLINE.exe", "bf1bot.dll", "2042LSX.dll", "navigation.bf1pack")}
+            protected["bf1bot.dll"] = upstream_dll_fixture()
             prior = {engine.TWEAK_FILE: b"[performance]\r\nboost_priority=1\r\n", engine.PATCH_FILE: b"previous patches\r\n", engine.SPOT_FILE: b"[BF1Bot]\r\n",
                      engine.MOD_FILE: b"\xef\xbb\xbf; original\r\nbots=33\r\nuntouched=\xfe\r\n",
                      engine.PROXY_FILE: b"previous proxy"}
@@ -1228,6 +1284,108 @@ class HTTPTests(unittest.TestCase):
             write_text(ini, "[elite_kits]\nenabled=0\nplayer_enabled=0\n")
             self.assertIsNone(self.request("POST", route, body)["profile"])
             start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+
+    @unittest.skipUnless(os.name == "nt", "uses live Windows process images")
+    def test_launch_matches_only_the_selected_installation_and_allows_retry_after_exit(self):
+        game = self.game_dir
+        other = game.parent / "其他 游戏目录"
+        other.mkdir()
+        (game / "BF1OFFLINE.exe").touch()
+        self.request("POST", "/api/game-dir/inspect", {"game_dir": str(game)})
+        route = "/api/game/launch"
+        cmd = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+        for directory, name in ((other, "BF1OFFLINE.exe"), (game, "bf1.exe"), (game, "BF1OFFLINE.exe")):
+            with self.subTest(directory=directory, name=name), patch.object(server.os, "startfile") as start:
+                fixture = directory / name
+                shutil.copyfile(cmd, fixture)
+                with subprocess.Popen([str(fixture), "/d", "/q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+                    try:
+                        # Keep a file reader open to simulate an installer inspecting the selected EXE.
+                        with (game / "BF1OFFLINE.exe").open("rb"):
+                            if directory == other:
+                                self.assertTrue(self.request("POST", route, {})["launched"])
+                                start.assert_called_once()
+                                with patch.object(server, "_process_image", side_effect=PermissionError("fixture access denied")):
+                                    self.assertTrue(self.request("POST", route, {})["launched"])
+                                warnings = self.request("GET", "/api/app-logs?event=game_launch_check")["events"]
+                                self.assertTrue(any(f"PID {proc.pid}" in row["message"] for row in warnings))
+                            else:
+                                message = self.request("POST", route, {}, status=409)["error"]
+                                self.assertIn(name, message)
+                                self.assertIn(f"PID {proc.pid}", message)
+                                with redirect_stderr(io.StringIO()) as err:
+                                    self.assertEqual(server.main(["--launch-game", "--game-dir", str(game)]), 1)
+                                self.assertIn(f"PID {proc.pid}", err.getvalue())
+                                start.assert_not_called()
+                    finally:
+                        proc.communicate(b"exit\r\n", timeout=10)
+                start.reset_mock()
+                self.assertTrue(self.request("POST", route, {})["launched"])
+                start.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "uses a Windows named mutex in two processes")
+    def test_pending_gui_launch_blocks_a_separate_cli_and_shell_failure_releases_the_lock(self):
+        game = self.game_dir
+        (game / "BF1OFFLINE.exe").touch()
+        other = game.parent / "other"
+        other.mkdir()
+        (other / "BF1OFFLINE.exe").touch()
+        self.request("POST", "/api/game-dir/inspect", {"game_dir": str(game)})
+        route = "/api/game/launch"
+        starting, finish = threading.Event(), threading.Event()
+
+        def delayed_failure(path, *, arguments, cwd):
+            if Path(cwd) == other:
+                return
+            starting.set()
+            if not finish.wait(15):
+                raise AssertionError("CLI did not finish its overlapping launch")
+            raise OSError("fixture shell launch failed")
+
+        cli = """from pathlib import Path
+import sys
+from unittest.mock import patch
+from gui import server
+server.STATE_PATH = Path(sys.argv[1])
+with patch.object(server.os, 'startfile', side_effect=AssertionError('duplicate shell launch')):
+    sys.exit(server.main(['--launch-game', '--game-dir', sys.argv[2]]))
+"""
+        with patch.object(server.os, "startfile", side_effect=delayed_failure), ThreadPoolExecutor(max_workers=1) as pool:
+            gui_request = pool.submit(self.request, "POST", route, {}, status=400)
+            try:
+                self.assertTrue(starting.wait(5))
+                self.assertIsNone(server.launch_offline_game(other))
+                result = subprocess.run([sys.executable, "-X", "utf8", "-c", cli, str(self.state_path), str(game)],
+                                        cwd=engine.REPO, capture_output=True, encoding="utf-8", timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("启动请求正在处理", result.stderr)
+            finally:
+                finish.set()
+            self.assertIn("fixture shell launch failed", gui_request.result(timeout=5)["error"])
+        with patch.object(server.os, "startfile") as start:
+            self.assertTrue(self.request("POST", route, {})["launched"])
+            start.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "uses the Windows process snapshot")
+    def test_unavailable_process_check_warns_and_preserves_both_start_entries(self):
+        (self.game_dir / "BF1OFFLINE.exe").touch()
+        self.request("POST", "/api/game-dir/inspect", {"game_dir": str(self.game_dir)})
+        route = "/api/game/launch"
+        with (patch.object(server, "_running_game", side_effect=OSError("fixture check failed")),
+              patch.object(server, "STATE_PATH", self.state_path),
+              patch.object(server.os, "startfile") as start):
+            self.assertTrue(self.request("POST", route, {})["launched"])
+            start.assert_called_once()
+            warning, = self.request("GET", "/api/app-logs?event=game_launch_check")["events"]
+            self.assertEqual(warning["level"], "WARNING")
+            self.assertIn("fixture check failed", warning["root_cause"])
+            start.reset_mock()
+            with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(server.main(["--launch-game"]), 0)
+            start.assert_called_once()
+            self.assertIn("Windows 无法检查", err.getvalue())
+            self.assertIn("已向 Windows 提交启动请求", out.getvalue())
 
     def test_persisted_profile_and_one_time_original_match_the_standalone_launcher(self):
         game = self.game_dir

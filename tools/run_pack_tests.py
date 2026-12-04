@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import time
@@ -97,6 +98,7 @@ def check_portable_gui(package, manifest, game_dir, extensions):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip_path", type=Path)
+    parser.add_argument("--upstream-dll", type=Path, help="可选的已知原版模组 DLL，仅在临时游戏目录测试备份恢复")
     args = parser.parse_args()
     zip_path = args.zip_path.resolve()
     manifest = verify_archive(zip_path)
@@ -161,8 +163,8 @@ def main():
                  str(unpacked / "scripts/install.ps1"), "-NonInteractive", "-GameDir", str(path)],
                 unpacked, code, message)
 
-        def check_installed(path, overrides=None):
-            assert (path / "bf1bot.dll").read_bytes() == ORIGINAL
+        def check_installed(path, overrides=None, *, upstream=ORIGINAL):
+            assert (path / "bf1bot.dll").read_bytes() == upstream
             expected = src | (overrides or {})
             actual_patches = (path / "bf1bot_patches.txt").read_bytes()
             if not overrides or "bf1bot_patches.txt" not in overrides:
@@ -190,6 +192,8 @@ def main():
         (fresh / "dinput8.dll").write_bytes(ORIGINAL)
         install(fresh)
         check_installed(fresh)
+        first_backup, = fresh.glob("bf1bot_patch_backup_*")
+        assert (first_backup / "dinput8.dll").read_bytes() == ORIGINAL
         state = json.loads((unpacked / "gui/.gui_state.json").read_text("utf-8-sig"))
         assert Path(state["game_dir"]) == fresh and state["config_source"] == "game"
         check_portable_gui(unpacked, manifest, fresh, extensions)
@@ -217,6 +221,86 @@ def main():
         assert {f.name for f in missing.iterdir()} == {"BF1OFFLINE.exe", "dinput8.dll"}
         assert (missing / "dinput8.dll").read_bytes() == src["dinput8.dll"]
         print("PASS 4/8 缺少原版安全拦截")
+
+        def backup_snapshot(folder, files):
+            folder.mkdir(parents=True)
+            for name, data in files.items():
+                (folder / name).write_bytes(data)
+
+        gui_backups = ".bf1bot_gui_backups"
+        pristine = "bf1bot_vanilla_backup"
+        installer_backup = "bf1bot_patch_backup_20260101-120000_" + "a1" * 16
+        sample = args.upstream_dll.read_bytes() if args.upstream_dll else None
+        invalid = missing / gui_backups / "20260101_120000"
+        backup_snapshot(invalid, {"dinput8.dll": ORIGINAL})
+        if sample is not None:
+            # Each excluded location contains the real DLL. Following any of them would wrongly allow installation.
+            backup_snapshot(missing / gui_backups / "manual", {"dinput8.dll": sample})
+            backup_snapshot(missing / (installer_backup + "-manual"), {"dinput8.dll": sample})
+            backup_snapshot(missing / installer_backup, {"bf1bot.dll.invalid_replaced": sample})
+            outside = root / "external-snapshot"
+            backup_snapshot(outside, {"dinput8.dll": sample})
+            junction = missing / gui_backups / "20260103_120000"
+            subprocess.run([os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                           check=True, stdout=subprocess.DEVNULL, cwd=root)
+            linked = missing / gui_backups / "20260104_120000"
+            linked.mkdir()
+            link_source = root / "original-hard-link.dll"
+            link_source.write_bytes(sample)
+            os.link(link_source, linked / "dinput8.dll")
+        before = set(missing.iterdir())
+        install(missing, 1, "原版离线模组导入")
+        assert set(missing.iterdir()) == before
+        assert (missing / "dinput8.dll").read_bytes() == src["dinput8.dll"]
+        assert (invalid / "dinput8.dll").read_bytes() == ORIGINAL
+        print("PASS 未知 SHA-256 的同尺寸 PE 不会从备份装入游戏")
+
+        if sample is not None:
+            junction.rmdir()
+            assert (outside / "dinput8.dll").read_bytes() == sample
+            lost = game("upstream-missing-after-first-install")
+            (lost / "dinput8.dll").write_bytes(sample)
+            install(lost)
+            check_installed(lost, upstream=sample)
+            original_backup, = lost.glob("bf1bot_patch_backup_*")
+            assert (original_backup / "dinput8.dll").read_bytes() == sample
+            (lost / "bf1bot.dll").unlink()
+            install(lost, message="从已核验的本地备份恢复")
+            check_installed(lost, upstream=sample)
+            assert (original_backup / "dinput8.dll").read_bytes() == sample
+            duplicate = game("old-installer-duplicate")
+            backup_snapshot(duplicate / installer_backup, {"dinput8.dll.orig_dup": sample})
+            install(duplicate, message="从已核验的本地备份恢复")
+            check_installed(duplicate, upstream=sample)
+            print("PASS 首次安装保留原版、原版缺失后重装、旧安装器重复原版备份恢复")
+
+            preserved = {"bf1bot_spot.ini": b"[bf1bot]\r\nenable_auto_spot=0\r\n"}
+            for source_name in ("dinput8.dll", "bf1bot.dll"):
+                recovered = game("vanilla-recovery-" + source_name)
+                backup_snapshot(recovered / pristine, {source_name: sample, "manifest.json": b"incomplete"})
+                (recovered / "bf1bot_spot.ini").write_bytes(preserved["bf1bot_spot.ini"])
+                install(recovered, message="从已核验的本地备份恢复")
+                check_installed(recovered, preserved, upstream=sample)
+                assert (recovered / pristine / source_name).read_bytes() == sample
+            retried = game("old-gui-recovery")
+            good = retried / gui_backups / "20260101_120000_001"
+            incomplete = json.dumps({"files": ["dinput8.dll", "config.txt"], "absent": []}).encode()
+            backup_snapshot(good, {"dinput8.dll": sample, "manifest.json": incomplete})
+            backup_snapshot(retried / gui_backups / "20260102_120000", {"dinput8.dll": ORIGINAL})
+            deployed = retried / "dinput8.dll"
+            deployed.write_bytes(b"previous GUI proxy")
+            deployed.chmod(stat.S_IREAD)
+            try:
+                install(retried, 1, "安装中止")
+            finally:
+                deployed.chmod(stat.S_IREAD | stat.S_IWRITE)
+            assert deployed.read_bytes() == b"previous GUI proxy" and not (retried / "bf1bot.dll").exists()
+            assert not any((retried / name).exists() for name in (*FILES[1:], "bf1bot_patch_version.txt"))
+            assert (good / "dinput8.dll").read_bytes() == sample
+            install(retried, message="从已核验的本地备份恢复")
+            check_installed(retried, upstream=sample)
+            assert (good / "dinput8.dll").read_bytes() == sample
+            print("PASS 原版双文件名恢复、跨快照恢复、配置保留、失败还原与重试、排除损坏和链接备份")
 
         z.extractall(fresh)
         (fresh / "bf1bot_patch.log").touch()

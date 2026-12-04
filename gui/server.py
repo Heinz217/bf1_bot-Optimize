@@ -1,7 +1,10 @@
 """Serve the BF1BOT configurator on IPv4 loopback."""
 
 import argparse
+from contextlib import contextmanager
 import errno
+from functools import cache
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -252,7 +255,10 @@ def _fixed_drives():
 
 def _has_game(directory, *, saved=False):
     try:
-        return (directory / "BF1OFFLINE.exe").is_file() and (not saved or (directory / "bf1bot.dll").is_file())
+        if not (directory / "BF1OFFLINE.exe").is_file():
+            return False
+        # Keep the installer's saved directory available for repair if its upstream DLL was lost.
+        return not saved or (directory / "bf1bot.dll").is_file() or engine._installed_semver(directory) is not None
     except (OSError, ValueError):
         return False
 
@@ -640,7 +646,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   launch_profile=self.server.launch_profile)
                 except FileNotFoundError as exc:
                     raise HTTPError(404, str(exc)) from exc
-                self.server.diagnostics.emit("server", "game_launch", "Offline launcher started", stage="launch",
+                self.server.diagnostics.emit("server", "game_launch", "Offline launch request submitted to Windows", stage="launch",
                                              profile=profile, original_resources=regular)
             return 200, {"launched": True, "profile": profile}
         if path == "/api/launch-options":
@@ -721,13 +727,131 @@ def _required(body, key):
     return body[key]
 
 
+@cache
+def _launch_windows_api():
+    # Load on the first Windows launch, including in the portable Python runtime.
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W from tlhelp32.h
+        _fields_ = [
+            ("size", wt.DWORD), ("usage", wt.DWORD), ("pid", wt.DWORD), ("heap", ctypes.c_size_t),
+            ("module", wt.DWORD), ("threads", wt.DWORD), ("parent_pid", wt.DWORD), ("priority", wt.LONG),
+            ("flags", wt.DWORD), ("exe", wt.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    kernel.CreateMutexW.argtypes = (wt.LPVOID, wt.BOOL, wt.LPCWSTR)
+    kernel.CreateMutexW.restype = wt.HANDLE
+    kernel.CreateToolhelp32Snapshot.argtypes = (wt.DWORD, wt.DWORD)
+    kernel.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = (wt.HANDLE, ctypes.POINTER(ProcessEntry))
+    kernel.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = (wt.HANDLE, wt.DWORD, wt.LPWSTR, wt.LPDWORD)
+    kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    return kernel, ProcessEntry
+
+
+def _process_image(kernel, pid):
+    import ctypes
+    from ctypes import wintypes as wt
+
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # PID exited after the snapshot (ERROR_INVALID_PARAMETER)
+            return None
+        raise ctypes.WinError(error)
+    try:
+        size = wt.DWORD(32768)
+        image = ctypes.create_unicode_buffer(size.value)
+        if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return Path(image.value).resolve()
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _launch_check_warning(message, exc):
+    op = diagnostics.Operation("game_launch_check", "launch")
+    if op.log is None:
+        print(f"{message} {exc}", file=sys.stderr, flush=True)
+    else:
+        op.emit(message, level="WARNING", error_category="io_error", root_cause=str(exc))
+
+
+def _running_game(game):
+    import ctypes
+
+    kernel, entry_type = _launch_windows_api()
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = entry_type()
+        entry.size = ctypes.sizeof(entry)
+        found = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.exe.lower() in {"bf1offline.exe", "bf1.exe"}:
+                try:
+                    image = _process_image(kernel, entry.pid)
+                except OSError as exc:
+                    _launch_check_warning(f"Windows 无法核对 {entry.exe}（PID {entry.pid}）的安装目录。", exc)
+                else:
+                    if image == game / entry.exe:
+                        return entry.exe, entry.pid
+            found = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        error = ctypes.get_last_error()
+        if error != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(error)
+        return None
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+@contextmanager
+def _game_launch_guard(game):
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+
+    kernel, _ = _launch_windows_api()
+    key = hashlib.sha256(os.path.normcase(str(game)).encode("utf-16le", "surrogatepass")).hexdigest()
+    ctypes.set_last_error(0)
+    lock = kernel.CreateMutexW(None, False, "Global\\BF1BOT.GameLaunch." + key)
+    error = ctypes.get_last_error()
+    if not lock:
+        raise HTTPError(503, f"Windows 无法检查此目录的启动请求。请重试。{ctypes.WinError(error)}",
+                        stage="launch", category="io_error")
+    try:
+        # The named object exists exactly while a launcher holds its handle.
+        if error == 183:  # ERROR_ALREADY_EXISTS
+            raise HTTPError(409, "此游戏目录已有启动请求正在处理。请等待该请求完成。", stage="launch")
+        try:
+            running = _running_game(game)
+        except OSError as exc:
+            _launch_check_warning("Windows 无法检查已运行的游戏进程，本次仍会提交启动请求。", exc)
+            running = None
+        if running:
+            name, pid = running
+            raise HTTPError(409, f"此游戏目录的 {name} 已在运行（PID {pid}）。请切回游戏，或待它退出后重试。",
+                            stage="launch")
+        yield
+    finally:
+        kernel.CloseHandle(lock)
+
+
 def launch_offline_game(game_dir, *, original_resources=False, launch_profile="auto"):
     game = Path(game_dir).resolve()
     exe = game / "BF1OFFLINE.exe"
     if not exe.is_file():
         raise FileNotFoundError("未找到 BF1OFFLINE.exe，请检查游戏目录。")
-    profile, args = engine.launch_selection(game, "none" if original_resources else launch_profile)
-    os.startfile(str(exe), arguments=args, cwd=str(game))
+    with _game_launch_guard(game):
+        engine.check_launch_proxy_layout(game)
+        profile, args = engine.launch_selection(game, "none" if original_resources else launch_profile)
+        os.startfile(str(exe), arguments=args, cwd=str(game))
     return profile
 
 
@@ -760,7 +884,7 @@ def main(argv=None):
         except (ValueError, OSError) as exc:
             print(str(exc), file=sys.stderr, flush=True)
             return 1
-        print(f"已启动离线游戏，资源方案为 {profile or '原游戏资源'}。", flush=True)
+        print(f"已向 Windows 提交启动请求，资源方案为 {profile or '原游戏资源'}。", flush=True)
         return 0
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in 0..65535")

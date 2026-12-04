@@ -2080,27 +2080,69 @@ def _proxy_downgrade(installed):
         parse_version(installed).precedence_key() > parse_version(RELEASE_VERSION.removeprefix("v")).precedence_key())
 
 
+PROXY_INSTALL_HINT = ("补丁代理需要游戏目录中有效的原版 bf1bot.dll。请从完整补丁包运行「一键安装.bat」，"
+                      "确认安装成功时显示的目录与游戏目录一致。若安装器找不到原版，请先导入原版离线模组 ZIP。")
+
+
+def _has_upstream_module(game_dir):
+    # Match Test-OriginalBf1BotDll in the installer. Existing files may be truncated or renamed proxies.
+    path = game_dir / "bf1bot.dll"
+    if not _safe_entry(path) or path.stat().st_size < OFFLINE_MOD_MIN_BYTES:
+        return False
+    with path.open("rb") as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or not dos.startswith(b"MZ"):
+            return False
+        pe_offset, = struct.unpack_from("<I", dos, 60)
+        if not 64 <= pe_offset <= 0x10000:
+            return False
+        stream.seek(pe_offset)
+        nt = stream.read(84)
+    return (len(nt) == 84 and nt[:6] == b"PE\0\0\x64\x86"
+            and struct.unpack_from("<H", nt, 22)[0] & 0x2000 != 0
+            and struct.unpack_from("<H", nt, 24)[0] == 0x20B
+            and struct.unpack_from("<I", nt, 80)[0] > 0xECA368)
+
+
+def _project_proxy_image(path):
+    if _safe_entry(path) and path.stat().st_size <= 2 * 1024 * 1024:
+        image = path.read_bytes()
+        if b"dinput8 proxy attach" in image:
+            return image
+    return None
+
+
+def _proxy_install_hint(game_dir):
+    if (game_dir / "BF1OFFLINE.exe").is_file() and not _has_upstream_module(game_dir):
+        return PROXY_INSTALL_HINT
+    return None
+
+
+def check_launch_proxy_layout(game_dir):
+    target = game_dir / PROXY_FILE
+    if not _safe_entry(target):
+        if _has_upstream_module(game_dir) or _installed_semver(game_dir):
+            raise ConfigError("此游戏目录缺少启动补丁所需的 dinput8.dll。请从完整补丁包运行「一键安装.bat」。")
+    elif _project_proxy_image(target) is not None and not _has_upstream_module(game_dir):
+        raise ConfigError(PROXY_INSTALL_HINT)
+
+
 def _proxy_update_available(game_dir):
     if _proxy_downgrade(_installed_semver(game_dir)):
         return False
     source, target = _proxy_dll_path(), game_dir / PROXY_FILE
-    if not (game_dir / "bf1bot.dll").is_file() or not source.is_file():
+    if not _has_upstream_module(game_dir) or not source.is_file():
         return False
     if not _safe_entry(target):
-        with source.open("rb") as handle:
-            return b"dinput8 proxy attach" in handle.read(2 * 1024 * 1024)
+        return _project_proxy_image(source) is not None
     if source.samefile(target):
         return False
     # When a DLL already exists, only preselect a replacement for our own proxy.
-    marker = b"dinput8 proxy attach"
-    _safe_entry(target)
-    _safe_entry(source)
-    with target.open("rb") as handle:
-        installed = handle.read(2 * 1024 * 1024)
-        if marker not in installed or handle.read(1):
-            return False
-    supplied = source.read_bytes()
-    return marker in supplied and supplied != installed
+    installed = _project_proxy_image(target)
+    if installed is None:
+        return False
+    supplied = _project_proxy_image(source)
+    return supplied is not None and supplied != installed
 
 
 def deploy_to_game_dir(config, game_dir, options=None):
@@ -2119,7 +2161,10 @@ def deploy_to_game_dir(config, game_dir, options=None):
                 if _proxy_downgrade(installed):
                     raise ConfigError(f"游戏目录已安装 v{installed}，不能用配置台 {RELEASE_VERSION} 覆盖 dinput8.dll。"
                                       "请使用新版补丁包目录中的「参数控制台.bat」。")
+                if not _has_upstream_module(game_dir):
+                    raise ConfigError(PROXY_INSTALL_HINT)
             copy_proxy = options["copy_proxy_dll"] if "copy_proxy_dll" in options else _proxy_update_available(game_dir)
+            install_hint = None if copy_proxy else _proxy_install_hint(game_dir)
             op.fields["copy_proxy_dll"] = copy_proxy
             op.emit("Deployment preflight passed")
             # Keep one pristine snapshot of the files this console may overwrite.
@@ -2162,7 +2207,7 @@ def deploy_to_game_dir(config, game_dir, options=None):
             elite_profile = elite_profile_status(game_dir)
         op.emit("Deployment committed", written=changed)
         return dict(game_dir=str(game_dir), backup_id=backup_id, written=changed, row_count=preview["row_count"],
-                    elite_profile=elite_profile)
+                    elite_profile=elite_profile, proxy_install_hint=install_hint)
 
 
 def _backup_contents(path):
@@ -2315,6 +2360,7 @@ def inspect_game_dir(game_dir):
                 files={name: _file_info(game_dir / name) for name in GAME_FILES},
                 installed_version=installed,
                 proxy_downgrade_blocked=downgrade,
+                proxy_install_hint=_proxy_install_hint(game_dir),
                 proxy_update_available=not downgrade and _proxy_update_available(game_dir),
                 elite_profile=elite_profile_status(game_dir),
                 patch_log=read_patch_log(game_dir / LOG_FILE),

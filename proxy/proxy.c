@@ -36,9 +36,6 @@ static HMODULE g_self = NULL;
 static HMODULE g_real = NULL;
 static INIT_ONCE g_real_once = INIT_ONCE_STATIC_INIT;
 static LONG g_mod_started = 0;
-static LONG g_warn_pending = 0;
-static HANDLE g_warn_event = NULL;
-static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = NULL;
 
 static WCHAR g_selfpath[PATH_CAP];
 static WCHAR g_exepath[PATH_CAP];
@@ -3411,19 +3408,6 @@ static bool plausible_mod(HANDLE f) {
     nt.OptionalHeader.SizeOfImage > 0xeca368;
 }
 
-static LONG WINAPI warn_unhandled_filter(EXCEPTION_POINTERS *ep) {
-  if (InterlockedCompareExchange(&g_warn_pending, 0, 0)) {
-    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    PVOID addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : NULL;
-    plog("fatal host exception 0x%08lX at %p while warning dialog active; holding exit until dismissed",
-         (unsigned long)code, addr);
-    if (g_warn_event) WaitForSingleObject(g_warn_event, 60000);
-    ExitProcess(1);
-  }
-  if (g_prev_uef) return g_prev_uef(ep);
-  return EXCEPTION_CONTINUE_SEARCH;
-}
-
 static DWORD WINAPI show_warning(LPVOID param) {
   (void)param;
   HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -3438,8 +3422,6 @@ static DWORD WINAPI show_warning(LPVOID param) {
   } else {
     plog("warning dialog unavailable: user32.dll load failed (win32=%lu)", GetLastError());
   }
-  InterlockedExchange(&g_warn_pending, 0);
-  if (g_warn_event) SetEvent(g_warn_event);
   return 0;
 }
 
@@ -3448,20 +3430,11 @@ static void warn_user(const WCHAR *message) {
   wcsncpy(g_warn_msg, message, cap - 1);
   g_warn_msg[cap - 1] = 0;
 
-  if (!g_warn_event) g_warn_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-  else ResetEvent(g_warn_event);
-
-  InterlockedExchange(&g_warn_pending, 1);
-  g_prev_uef = SetUnhandledExceptionFilter(warn_unhandled_filter);
-
   HANDLE t = CreateThread(NULL, 0, show_warning, NULL, 0, NULL);
   if (t) {
     CloseHandle(t);
   } else {
     plog("warning dialog unavailable (win32=%lu)", GetLastError());
-    InterlockedExchange(&g_warn_pending, 0);
-    if (g_warn_event) SetEvent(g_warn_event);
-    SetUnhandledExceptionFilter(g_prev_uef);
   }
 }
 
@@ -3513,6 +3486,14 @@ static void init_mod(void) {
   plog("LoadLibraryW(adjacent bf1bot.dll) -> %p win32=%lu", (void *)m, err);
   if (!m || m == g_self) {
     plog("offline mod unavailable; System32 passthrough");
+    if (!m) {
+      WCHAR message[256];
+      swprintf(message, sizeof(message) / sizeof(*message),
+               L"原版 bf1bot.dll 加载失败（Windows 错误 %lu）。\n"
+               L"请核对游戏目录中的 bf1bot.dll 是否来自完整的 BF1BOT v0.3 原版包，并检查依赖文件是否齐全。\n"
+               L"本次已使用系统 DirectInput。", err);
+      warn_user(message);
+    }
     return;
   }
 

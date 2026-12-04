@@ -18,6 +18,8 @@ $SrcProxy    = Join-Path $FilesDir "dinput8.dll"
 $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
+# Only this independently identified upstream binary may be restored automatically from a backup.
+$BackupOriginalSha256 = "4516018d57128b9f563f332dd0148bafb064581558170db6907c097c8c10285e"
 
 function Write-Info([string]$Msg) { Write-Host $Msg -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host $Msg -ForegroundColor Green }
@@ -66,6 +68,49 @@ function Test-OriginalBf1BotDll {
         }
     } catch {
         return $false
+    }
+}
+
+function Get-BackupItem([string]$Path, [switch]$Directory) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.PSIsContainer -eq $Directory.IsPresent -and
+        -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not $item.LinkType) {
+        return $item
+    }
+}
+
+function Find-OriginalBf1BotBackup([string]$Dir) {
+    if (-not (Get-BackupItem $Dir -Directory)) { return }
+    $vanilla = Join-Path $Dir "bf1bot_vanilla_backup"
+    $snapshots = @($vanilla)
+    $snapshots += @(Get-ChildItem -LiteralPath $Dir -Directory -Filter "bf1bot_patch_backup_*" -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch '^bf1bot_patch_backup_[0-9]{8}-[0-9]{6}_[0-9A-Fa-f]{32}\z' } |
+        Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+    $guiRoot = Get-BackupItem (Join-Path $Dir ".bf1bot_gui_backups") -Directory
+    if ($guiRoot) {
+        $snapshots += @(Get-ChildItem -LiteralPath $guiRoot.FullName -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -cmatch '^[0-9]{8}_[0-9]{6}(?:_[0-9]{3,})?\z' } |
+            Sort-Object Name -Descending | ForEach-Object { $_.FullName })
+    }
+    foreach ($snapshot in $snapshots) {
+        if (-not (Get-BackupItem $snapshot -Directory)) { continue }
+        $names = @("dinput8.dll")
+        if ($snapshot -eq $vanilla) { $names += "bf1bot.dll" }
+        elseif ([IO.Path]::GetDirectoryName($snapshot) -eq $Dir) { $names += "dinput8.dll.orig_dup" }
+        foreach ($name in $names) {
+            $item = Get-BackupItem (Join-Path $snapshot $name)
+            if (-not $item -or $item.Length -ne 7498780) { continue }
+            try {
+                # Keep the verified bytes so a later change to the backup cannot change what is installed.
+                $bytes = [IO.File]::ReadAllBytes($item.FullName)
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "") }
+                finally { $sha.Dispose() }
+                if ($digest -eq $BackupOriginalSha256) {
+                    return [PSCustomObject]@{ Path = $item.FullName; Bytes = $bytes }
+                }
+            } catch { continue }
+        }
     }
 }
 
@@ -401,10 +446,14 @@ try {
     $botExists = [IO.File]::Exists($dstBot)
     $botValid = Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash
     $dinValid = Test-OriginalBf1BotDll -Path $dstProxy -ProxySha256 $proxyHash
+    $originalBackup = $null
     if (-not $botValid -and -not $dinValid) {
-        Write-Err "[错误] 未在目录中检测到原版 BF1BOT v0.3 模组：$targetDir"
-        Write-Err "请先安装原版 BF1BOT_3779779 Pre-Alpha v0.3，再运行一键安装。"
-        exit 1
+        $originalBackup = Find-OriginalBf1BotBackup $targetDir
+        if (-not $originalBackup) {
+            Write-Err "[错误] 未在目录中检测到原版模组，本目录的备份中也没有通过校验的原版 DLL：$targetDir"
+            Write-Err "请在本包的「参数控制台 → 部署与备份 → 原版离线模组导入」为该游戏目录导入原版模组 ZIP，再运行「一键安装.bat」。"
+            exit 1
+        }
     }
 
     $extRows = [Collections.Generic.List[string]]::new()
@@ -425,10 +474,15 @@ try {
     if (-not $botValid) { $targets += $dstBot }
     $backup = Join-Path $targetDir ("bf1bot_patch_backup_" + (Get-Date -Format "yyyyMMdd-HHmmss") + "_" + [Guid]::NewGuid().ToString("N"))
     $saved = @{}
-    $keepBackup = $botExists -or [IO.File]::Exists($dstPatches) -or [IO.File]::Exists($dstTweaks) -or [IO.File]::Exists($dstSpotIni)
+    foreach ($path in $targets) {
+        $targetItem = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($targetItem -and ($targetItem.LinkType -or ($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "游戏目录中的安装目标是链接，请检查后重试：$path"
+        }
+        if ($targetItem -and $targetItem.PSIsContainer) { throw "需要文件，但发现了同名目录：$path" }
+    }
     [IO.Directory]::CreateDirectory($backup) | Out-Null
     foreach ($path in $targets) {
-        if ([IO.Directory]::Exists($path)) { throw "需要文件，但发现了同名目录：$path" }
         if (-not [IO.File]::Exists($path)) { continue }
         $name = [IO.Path]::GetFileName($path)
         if ($path -eq $dstBot) { $name = "bf1bot.dll.invalid_replaced" }
@@ -437,7 +491,10 @@ try {
         [IO.File]::Copy($path, $saved[$path])
     }
     try {
-        if (-not $botValid) {
+        if ($originalBackup) {
+            Write-Info "[自修复] 正在从已核验的本地备份恢复 bf1bot.dll：$($originalBackup.Path)"
+            [IO.File]::WriteAllBytes($dstBot, $originalBackup.Bytes)
+        } elseif (-not $botValid) {
             if ($botExists) { Write-Warn "[自修复] 已备份误放的 bf1bot.dll，正在重新部署原版模组。" }
             else { Write-Info "[首次安装] 正在保存原版 bf1bot.dll。" }
             [IO.File]::Copy($dstProxy, $dstBot, $true)
@@ -489,7 +546,12 @@ try {
         }
         $rowCount = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9a-f]+\s*\|' }).Count
         $patchOk = (Get-FileHash -LiteralPath $dstPatches).Hash -eq $expectedPatchHash
-        if (-not $patchOk -or -not (Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash)) {
+        if ($originalBackup) {
+            $botOk = (Get-FileHash -LiteralPath $dstBot).Hash -eq $BackupOriginalSha256
+        } else {
+            $botOk = Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash
+        }
+        if (-not $patchOk -or -not $botOk) {
             throw "安装后文件核验失败。"
         }
         if (-not [IO.File]::Exists($dstProxy) -or (Get-FileHash -LiteralPath $dstProxy).Hash -ne $proxyHash) {
@@ -514,10 +576,9 @@ try {
         }
         throw "安装中止：$failure，备份位于 $backup"
     }
-    if ($keepBackup) {
+    if ($saved.Count -gt 0) {
         Write-Info "旧版备份目录：$backup"
     } else {
-        foreach ($copy in $saved.Values) { [IO.File]::Delete($copy) }
         [IO.Directory]::Delete($backup)
     }
 } catch {

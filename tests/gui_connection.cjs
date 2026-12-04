@@ -86,6 +86,23 @@ function page(serve = () => undefined, protocol = "http:") {
   };
 }
 
+test("scanning an incomplete installation clears a lingering proxy overwrite choice", () => {
+  const ui = page();
+  const checkbox = ui.element("chkCopyProxyDll");
+  checkbox.checked = true;
+  checkbox.dataset.userChoice = "1";
+  ui.run('app.proxyStatus = {dll: {exists: true, size: 12345}}');
+  ui.run('app.inspectData = {proxy_install_hint: "请先运行一键安装.bat"}; renderProxyDeployOption()');
+  assert.equal(checkbox.checked, false);
+  assert.equal(checkbox.disabled, true);
+  assert.equal(checkbox.dataset.userChoice, undefined);
+  assert.match(ui.element("proxyDeployWarning").textContent, /一键安装/);
+  ui.run('app.inspectData = {proxy_update_available: true}; renderProxyDeployOption()');
+  assert.equal(checkbox.disabled, false);
+  assert.equal(checkbox.checked, true);
+  assert.equal(ui.element("proxyDeployWarning").classList.contains("hidden"), true);
+});
+
 test("custom Frosty options display the launch command and keep their selection when toggling elite AI", async () => {
   const key = "custom:真实 Default", missing = "custom:已移除";
   const thirdParty = ["Realism", "Sound", "UI", "Extra"];

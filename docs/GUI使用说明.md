@@ -84,6 +84,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 ### 2.5 游戏部署、原版模组导入与日志验收
 - **扫描目录**：核验游戏根目录核心文件，解析最新同 PID 的 `bf1bot_patch.log`（补丁汇总、`watchdog`、`spot_hooks`、`spot_config`、`spot_stats`）。
 - **代理版本保护**：检测到游戏目录已安装更高的 SemVer 代理版本时，允许继续部署配置，但禁止覆盖 `dinput8.dll`；请从新版补丁包目录打开「参数控制台.bat」更新代理。
+- 首次启用代理请先运行 `一键安装.bat`，并核对安装成功提示的目标目录。配置台仍可单独部署配置。
 - **原版离线模组导入**：支持直接选择 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 安装前置原模组（`POST /api/game-dir/import-mod`），校验必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥ 1 MB 的 `dinput8.dll`，拒绝 `..` 路径穿越与超大包，解压后自动将原版 `dinput8.dll` 改名为 `bf1bot.dll`。
 - **首次纯净备份与安全回滚**：首次写入前将核心文件快照至 `<BF1_GAME_DIR>\bf1bot_vanilla_backup\`（只创建一次、不覆盖，不含 `config.txt` 与 208 MB `BF1OFFLINE.exe`，由 `GET /api/game-dir/vanilla` 显示状态）；每次部署另备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\` 并支持一键回滚，绝不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
 - **启动选项**：扫描游戏目录后，控制台会列出内置方案与自动发现的第三方 Frosty `ModData` 方案，并显示启动路径和检测到的模组。已保存的方案即使被移除也会保留在列表中，并显示缺失原因。
