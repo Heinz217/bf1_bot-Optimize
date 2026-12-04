@@ -570,6 +570,30 @@ class CompilerTests(unittest.TestCase):
             parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
             self.assertFalse(parsed["tweak_operations"]["defender_reinforcements"])
 
+    def test_ai_weapon_preference_round_trip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            patch = root / engine.PATCH_FILE
+            ini = root / engine.TWEAK_FILE
+            for accuracy, usage in ((0, 0), (42, 73), (65, 150), (100, 200)):
+                with self.subTest(accuracy=accuracy, usage=usage):
+                    modules = {"mortar_nerf": {"aim_accuracy_pct": accuracy},
+                               "fixed_weapons": {"use_frequency_pct": usage}}
+                    cfg = engine.normalize_config({"modules": modules})
+                    write_text(patch, engine.format_patch_text(engine.compile_patches(cfg)))
+                    write_text(ini, engine.update_tweaks("[unrelated]\nkey=1\n", cfg))
+                    self.assertIn("key=1", ini.read_text(encoding="utf-8-sig"))
+                    readback = engine.load_game_config(root)["config"]["modules"]
+                    self.assertEqual(readback["mortar_nerf"]["aim_accuracy_pct"], accuracy)
+                    self.assertEqual(readback["fixed_weapons"]["use_frequency_pct"], usage)
+            ini.unlink()
+            old = engine.load_game_config(root)["config"]["modules"]
+            self.assertEqual(old["mortar_nerf"]["aim_accuracy_pct"], 65)
+            self.assertEqual(old["fixed_weapons"]["use_frequency_pct"], 150)
+            for module, key, n in (("mortar_nerf","aim_accuracy_pct",101),("fixed_weapons","use_frequency_pct",-1)):
+                with self.assertRaises(engine.ConfigError):
+                    engine.normalize_config({"modules": {module: {key: n}}})
+
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
         self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])

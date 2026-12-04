@@ -189,7 +189,8 @@ test("the heavy MG shortcut respects the fixed weapon master switch", async () =
   ui.element("btnToggleBanMortar").setAttribute = () => {};
   ui.run(`
     app.config = {
-      modules: {fixed_weapons: {enabled: false, allow_heavy_mg: true}, mortar_nerf: {},
+      modules: {fixed_weapons: {enabled: false, allow_heavy_mg: true, use_frequency_pct: 150},
+                mortar_nerf: {enabled: true, team_limit: 1, aim_accuracy_pct: 42},
                 grenades: {}, support: {}, vehicle_crew: {}, autoboard: {}},
       spot: {}, mod_config: {bots_switches: {}}
     };
@@ -209,6 +210,11 @@ test("the heavy MG shortcut respects the fixed weapon master switch", async () =
   assert.equal(ui.run("app.config.modules.fixed_weapons.allow_heavy_mg"), false);
   assert.match(matrix.innerHTML, /定点重机枪 MG<\/span>\s*<span class="matrix-state">禁止上座/);
   assert.match(matrix.innerHTML, /固定炮位<\/span>\s*<span class="matrix-state">允许上座/);
+  assert.match(matrix.innerHTML, /主动使用频率 150%/);
+  assert.match(matrix.innerHTML, /瞄准精度 42%/);
+  ui.run("app.config.modules.fixed_weapons.use_frequency_pct = 0; renderPermissionMatrix()");
+  assert.equal(mg.disabled, true);
+  assert.match(matrix.innerHTML, /固定炮位<\/span>\s*<span class="matrix-state">禁止上座/);
 });
 
 test("an edit invalidates all write buttons immediately and late previews cannot overwrite it", async () => {

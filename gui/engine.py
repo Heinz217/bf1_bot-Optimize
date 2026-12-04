@@ -137,6 +137,7 @@ PARAMETERS = {
     },
     "mortar_nerf": {
         "team_limit": integer(1, 0, 8, "每队迫击炮上限。0 禁止人机通过此部署路径部署迫击炮，原版上限为 8。"),
+        "aim_accuracy_pct": integer(65, 0, 100, "100 使用原有瞄准精度。数值越低，每发炮弹的瞄准偏差越大。0 为最大偏差。"),
         "disable_auto_refill": boolean(True, "禁止自动补弹，打空后请求离座"),
         "dismount_cooldown_ticks": integer(1350, 120, 3600, "离座冷却基础值（tick）"),
         "failed_deploy_cooldown_ticks": integer(1350, 150, 3600, "部署失败后的冷却（tick）"),
@@ -155,6 +156,7 @@ PARAMETERS = {
     },
     "fixed_weapons": {
         "allow_heavy_mg": boolean(True, "允许人机登上定点重机枪。关闭后仍可使用防空炮、野战炮和攻城炮。"),
+        "use_frequency_pct": integer(150, 0, 200, "100 使用原有选择频率。调低可减少人机主动占用，调高会优先考虑附近可用炮位并提高每队操作数量上限。0 禁止新占用。"),
         "no_target_approach_m": decimal(15.0, 5.0, 30.0, "无目标时允许接近的水平距离（米）"),
         "standby_hold_m": decimal(18.0, 8.0, 35.0, "待机接近允许的水平距离（米）"),
         "max_height_diff_m": decimal(6.0, 2.0, 12.0, "定点武器允许的高度差（米）"),
@@ -178,6 +180,9 @@ PARAMETERS = {
         "probe_retry_ticks": integer(8, 4, 30, "探测重试冷却基数（tick，实际带 +0..5 抖动）"),
     },
 }
+WEAPON_INI_PARAMETERS = (("mortar", "mortar_nerf", "aim_accuracy_pct"),
+                         ("fixed_weapons", "fixed_weapons", "use_frequency_pct"))
+
 RULE_PARAMETERS = {
     "shotgun_reaction_ms": integer(0, 0, 800, "8 米内，手持霰弹枪的人机刚发现你时，至少等这段时间才开第一枪。0 恢复原版。"),
     "smoke_sight": boolean(False, "视线穿过手雷烟雾时，人机近处会间歇盲射，超过 6 米会停火。"),
@@ -1163,6 +1168,10 @@ def update_tweaks(text, config):
     values = {"enabled": int(config["mortar_enabled"]),
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
     text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
+    for section, module, key in WEAPON_INI_PARAMETERS:
+        value = config["modules"][module][key]
+        if new_file or (section, key) in existing_keys or value != PARAMETERS[module][key]["default"]:
+            text = _update_ini_section(text, {}, section, {key: (key, str(value))})
     aircraft = {key: (key, str(value)) for key, value in config["aircraft"].items()}
     text = _update_ini_section(text, {}, "aircraft", aircraft)
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
@@ -1188,7 +1197,7 @@ def _read_ini(path):
     return data.decode("utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else data.decode("utf-8-sig", errors="surrogateescape")
 
 
-def _read_numeric_section(text, section_name, specs):
+def _read_numeric_section(text, section_name, specs, *, include_defaults=True):
     values = {}
     for section, match, _ in _ini_lines(text):
         if section != section_name or not match:
@@ -1212,7 +1221,7 @@ def _read_numeric_section(text, section_name, specs):
             values[key] = _check_field(value, spec, f"{section_name}.{key}")
         except (ValueError, OverflowError):
             values[key] = spec["default"]
-    return defaults(specs) | values
+    return defaults(specs) | values if include_defaults else values
 
 
 def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None, map_list_path=None):
@@ -1312,6 +1321,9 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
+    for section, module, key in WEAPON_INI_PARAMETERS:
+        modules[module].update(_read_numeric_section(tweak_text, section, {key: PARAMETERS[module][key]},
+                                                     include_defaults=False))
     config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, tweak_operations=tweak_operations, performance=performance, aircraft=aircraft,
                                    respawn=_read_numeric_section(tweak_text, "respawn", RESPAWN_PARAMETERS),
                                    vehicle_claims=_read_numeric_section(tweak_text, "vehicle_claims", VEHICLE_CLAIM_PARAMETERS),

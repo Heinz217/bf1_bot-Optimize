@@ -2512,6 +2512,7 @@ R2_DECL(weapon_filter); R2_DECL(weapon_verify);
 R2_DECL(player_menu_count); R2_DECL(player_menu_equipped);
 R2_DECL(soldier_damage);
 R2_DECL(mortar_assets);
+R2_DECL(mortar_scatter); R2_DECL(fixed_interest); R2_DECL(fixed_weight);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 R2_DECL(bl9_kind); R2_DECL(bl9_limits); R2_DECL(bl9_input);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
@@ -2695,6 +2696,36 @@ static GameplayHook mortar_assets_hook = {
   {0x8e74a},{0}
 };
 
+/* Pick a point around the AI's target before the game checks its shot.
+   Each confirmed discharge advances rounds. Repeated aim updates for one
+   round must keep the same point or the gunner may never finish aiming. */
+static unsigned mortar_accuracy=65;
+static uint32_t bot_choice_hash(uint32_t value) {
+  value^=value>>16;
+  value*=UINT32_C(0x7feb352d);
+  value^=value>>15;
+  value*=UINT32_C(0x846ca68b);
+  return value^(value>>16);
+}
+static uint64_t mortar_offset(unsigned bot,unsigned rounds) {
+  static const float dirs[8][2]={
+    {1,0},{.7071068f,.7071068f},{0,1},{-.7071068f,.7071068f},
+    {-1,0},{-.7071068f,-.7071068f},{0,-1},{.7071068f,-.7071068f}
+  };
+  if (bot>=254 || mortar_accuracy>=100) return 0;
+  uint32_t generation=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
+  uint32_t hash=bot_choice_hash(rounds*UINT32_C(0x9e3779b9)+bot+generation*257u);
+  float radius=(100-mortar_accuracy)*0.24f*((1+(hash>>8)%256)/256.0f);
+  float offset[2]={radius*dirs[hash&7][0],radius*dirs[hash&7][1]};
+  uint64_t packed;
+  memcpy(&packed,offset,sizeof packed);
+  return packed;
+}
+static bool mortar_scatter_active;
+static GameplayHook mortar_scatter_hook={
+  0x8e7d3,6,1,"\xf2\x44\x0f\x11\x4d\x90",R2_VENEER(mortar_scatter),(Addr)mortar_offset,{0x8e7d9},{0}
+};
+
 /* The Verdun census identifies this exact vehicle blueprint. Wrecks, the
    scenery variant and other Xpack vehicles must keep their stock classes. */
 static bool is_bl9(const char *model) {
@@ -2705,6 +2736,28 @@ static bool is_bl9(const char *model) {
 enum { FIXED_ALLOW, FIXED_BLOCK_MG, FIXED_BLOCK_ALL };
 static unsigned fixed_seat_policy;
 static bool fixed_seat_active;
+static unsigned fixed_frequency=150;
+static float fixed_score_weight=1.0f;
+static bool fixed_interest_active;
+
+/* The foot planner has already checked the team, an empty operator seat and
+   its fixed-weapon type. Its reservation, reachability and entry checks follow. */
+static bool fixed_candidate(unsigned kind,unsigned total,unsigned same,unsigned bot) {
+  if (!fixed_frequency || bot>=254 || kind<1 || kind>3) return false;
+  if (fixed_frequency<100) {
+    uint64_t tick=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED);
+    if (bot_choice_hash((unsigned)(tick/120)*257u+bot)%100>=fixed_frequency) return false;
+  }
+  unsigned all_limit=2+(fixed_frequency>100)+(fixed_frequency>=175);
+  unsigned kind_limit=1+(fixed_frequency>=(kind==1 ? 200u : 150u));
+  return total<all_limit && same<kind_limit;
+}
+static GameplayHook fixed_interest_hooks[]={
+  {0x6ca91,9,1,"\xf3\x44\x0f\x10\x1d\x5a\xc6\x1b\x00",R2_VENEER(fixed_weight),
+   (Addr)&fixed_score_weight,{0x6ca9a},{0}},
+  {0x6cc1a,6,1,"\x83\x7d\x84\x02\x73\x3b",R2_VENEER(fixed_interest),
+   (Addr)fixed_candidate,{0x6cd40,0x6cc5b},{0}}
+};
 
 /* These two instruction choices are the existing GUI switches, including in
    installations with an older patch table and no additional INI settings. */
@@ -2923,6 +2976,8 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (fixed_seat_active) gameplay_watchdog(fixed_seat_hooks,FIXED_SEAT_NHOOK,1,"fixed_weapon_seats");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
   if (mortar_assets_active) gameplay_watchdog(&mortar_assets_hook,1,1,"mortar_impact_assets");
+  if (mortar_scatter_active) gameplay_watchdog(&mortar_scatter_hook,1,1,"mortar_aim_spread");
+  if (fixed_interest_active) gameplay_watchdog(fixed_interest_hooks,2,1,"fixed_weapon_frequency");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
   if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
@@ -3382,11 +3437,25 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   if (aa_pause_ticks>31) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
   mortar_assets_active=gameplay_install((Addr)m,1,&mortar_assets_hook,1,"mortar_impact_assets");
+  mortar_accuracy=profile_uint_setting(g_tweakpath,L"mortar",L"aim_accuracy_pct",65,100);
+  bool mortar_tuning=false;
+  for (int i=0;i<g_npatch;++i)
+    if (g_patches[i].rva==0x11db4f && g_patches[i].applied) { mortar_tuning=true; break; }
+  if (mortar_accuracy<100 && mortar_tuning)
+    mortar_scatter_active=gameplay_install((Addr)m,1,&mortar_scatter_hook,1,"mortar_aim_spread");
   if (GetPrivateProfileIntW(L"vehicles",L"enable_bl9_howitzer",1,g_tweakpath)==1) {
     bl9_active=gameplay_install((Addr)m,1,bl9_hooks,BL9_NHOOK,"bl9_howitzer");
     if (!bl9_active) plog("bl9_howitzer unavailable");
   }
   fixed_seat_policy=fixed_seat_settings((Addr)m);
+  fixed_frequency=profile_uint_setting(g_tweakpath,L"fixed_weapons",L"use_frequency_pct",150,200);
+  if (!fixed_frequency) fixed_seat_policy=FIXED_BLOCK_ALL;
+  if (fixed_frequency && fixed_frequency!=100 && fixed_seat_policy!=FIXED_BLOCK_ALL) {
+    fixed_score_weight=150.0f/fixed_frequency;
+    fixed_interest_active=gameplay_install((Addr)m,1,fixed_interest_hooks,2,"fixed_weapon_frequency");
+  }
+  plog("bot_weapon_settings mortar_accuracy_pct=%u scatter=%u fixed_frequency_pct=%u fixed_interest=%u",
+       mortar_accuracy,(unsigned)mortar_scatter_active,fixed_frequency,(unsigned)fixed_interest_active);
   if (claim_config()) {
     claim_active=gameplay_install((Addr)m,1,claim_hooks,CLAIM_NHOOK,"vehicle_claims");
     if (!claim_active) plog("vehicle_claims unavailable; native claims retained");

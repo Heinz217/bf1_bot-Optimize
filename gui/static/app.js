@@ -10,7 +10,7 @@ const MODULE_META = {
   dense_contact: {subtitle: "使用进点投掷冷却。", badge: "投掷武器"},
   driver_retry: {subtitle: "载具无法继续前进时，等待一段时间再尝试补位。", badge: "载具补位"},
   mortar_nerf: {
-    subtitle: "控制每队迫击炮席位（0 = 禁止部署）、禁自动补弹与射速冷却。",
+    subtitle: "调整人机迫击炮瞄准精度、每队席位、自动补弹和射击间隔。",
     badge: "武器限额",
   },
   grenades: {
@@ -95,6 +95,7 @@ const PARAM_LABELS = {
   failed_deploy_cooldown_ticks: "部署失败重试冷却",
   poll_interval_ticks: "迫击炮状态轮询间隔",
   post_shot_ticks: "AI 迫击炮射后间隔（值越大开火越慢，60–127）",
+  aim_accuracy_pct: "人机迫击炮瞄准精度（%）",
   no_discharge_retry_ticks: "未出弹重试间隔",
   aa_acquisition_range_m: "防空炮索敌距离",
   aa_priority_bonus: "防空炮优先加分",
@@ -102,6 +103,7 @@ const PARAM_LABELS = {
   crowding_weight: "局部拥挤惩罚权重",
   crowding_cap: "局部拥挤惩罚上限",
   allow_heavy_mg: "允许使用定点重机枪（Heavy MG）",
+  use_frequency_pct: "人机使用定点武器的频率（%）",
   no_target_approach_m: "无目标主动接近半径",
   standby_hold_m: "待机维持半径",
   max_height_diff_m: "定点武器高度差上限",
@@ -226,7 +228,7 @@ function fmtBytes(n) {
 
 function fmtValueHint(key, val, spec) {
   if (val == null) return "保留原值";
-  if (spec.group && key in (app.schema?.vehicle_claims || {})) return `${val}%`;
+  if (key.endsWith("_pct") || (spec.group && key in (app.schema?.vehicle_claims || {}))) return `${val}%`;
   if (key === "shotgun_reaction_ms") return val === 0 ? "原版" : `${val} ms`;
   if (key === "post_shot_ticks") return `${val} tick`;
   if (key === "fixed_aa_pause_ticks") return `${val} / 32 tick`;
@@ -872,7 +874,8 @@ function renderWeaponMatrix() {
 
   const mortarBanned = m.mortar_nerf.enabled && (!app.config.mortar_enabled || m.mortar_nerf.team_limit === 0);
   const mortarLimited = m.mortar_nerf.enabled && m.mortar_nerf.team_limit > 0;
-  const mgAllowed = m.fixed_weapons.enabled && m.fixed_weapons.allow_heavy_mg;
+  const fixedAllowed = m.fixed_weapons.enabled && m.fixed_weapons.use_frequency_pct !== 0;
+  const mgAllowed = fixedAllowed && m.fixed_weapons.allow_heavy_mg;
   const grenModOff = modSw.Grenades === false;
 
   const tiles = [
@@ -881,7 +884,7 @@ function renderWeaponMatrix() {
       stateClass: mortarBanned ? "state-banned" : mortarLimited ? "state-limited" : "state-stock",
       stateText: mortarBanned ? "已禁止" : mortarLimited ? `限 ${m.mortar_nerf.team_limit} 席` : "原版 8 席",
       detail: m.mortar_nerf.enabled
-        ? (m.mortar_nerf.disable_auto_refill ? "禁自动补弹 · 离座冷却" : "允许补弹")
+        ? `瞄准精度 ${m.mortar_nerf.aim_accuracy_pct}% · ${m.mortar_nerf.disable_auto_refill ? "禁自动补弹" : "允许补弹"}`
         : "限制模块已关闭",
       targetCard: "card-mod-mortar_nerf",
       tab: "weapons",
@@ -902,15 +905,15 @@ function renderWeaponMatrix() {
       stateText: mgAllowed ? "允许上座" : "禁止上座",
       detail: mgAllowed
         ? `接近 ${m.fixed_weapons.no_target_approach_m}m · 维持 ${m.fixed_weapons.standby_hold_m}m`
-        : m.fixed_weapons.enabled ? "其他固定炮位允许上座" : "定点武器模块已关闭",
+        : fixedAllowed ? "其他固定炮位允许上座" : "人机停止占用新炮位",
       targetCard: "card-mod-fixed_weapons",
       tab: "weapons",
     },
     {
       name: "固定炮位",
-      stateClass: m.fixed_weapons.enabled ? "state-active" : "state-banned",
-      stateText: m.fixed_weapons.enabled ? "允许上座" : "禁止上座",
-      detail: "防空炮、野战炮、要塞炮塔与 BL 9.2",
+      stateClass: fixedAllowed ? "state-active" : "state-banned",
+      stateText: fixedAllowed ? "允许上座" : "禁止上座",
+      detail: fixedAllowed ? `主动使用频率 ${m.fixed_weapons.use_frequency_pct}%` : "人机停止占用新炮位",
       targetCard: "card-mod-fixed_weapons",
       tab: "weapons",
     },
@@ -974,7 +977,7 @@ function renderWeaponMatrix() {
   banBtn.textContent = "AI 迫击炮部署开关：" + (mortarBanned ? "关" : "开");
   banBtn.setAttribute("aria-pressed", String(!mortarBanned));
   const mgBtn = document.getElementById("btnToggleHeavyMg");
-  mgBtn.disabled = !m.fixed_weapons.enabled;
+  mgBtn.disabled = !fixedAllowed;
   mgBtn.textContent = mgBtn.disabled ? "定点武器已关闭" : mgAllowed ? "禁用定点重机枪" : "允许定点重机枪";
 }
 
@@ -1191,6 +1194,7 @@ function createParamControl(targetObj, key, spec, disabled) {
       slider.value = String(finalVal);
       num.value = String(finalVal);
       hintEl.textContent = fmtValueHint(key, finalVal, spec);
+      if (key === "aim_accuracy_pct" || key === "use_frequency_pct") renderWeaponMatrix();
       if (key === "team_limit") {
         // Re-render card callout when toggling mortar limit to/from 0
         renderAllModuleGrids();

@@ -178,6 +178,48 @@ begin mortar_assets
     jmp [rip+r2_mortar_assets_slots+8]
 slots mortar_assets,2
 
+/* XMM9 holds target X/Y and XMM11 holds Z. Keep the source target untouched.
+   The three stock aim iterations and their obstruction checks consume this copy. */
+begin mortar_scatter
+    save
+    mov ecx,r13d
+    mov edx,[rbx+0x64]
+    call [rip+r2_mortar_scatter_slots]
+    movd xmm0,eax
+    addss xmm9,xmm0
+    shr rax,32
+    movd xmm0,eax
+    addss xmm11,xmm0
+    restore
+    movsd [rbp-0x70],xmm9
+    jmp [rip+r2_mortar_scatter_slots+8]
+slots mortar_scatter,2
+
+begin fixed_weight
+    push rax
+    mov rax,[rip+r2_fixed_weight_slots]
+    movss xmm11,[rax]
+    pop rax
+    jmp [rip+r2_fixed_weight_slots+8]
+slots fixed_weight,2
+
+begin fixed_interest
+    save
+    mov ecx,eax
+    mov edx,[rbp-0x7c]
+    mov r8d,[rbp-0x74]
+    cmp ecx,1
+    cmove r8d,[rbp-0x78]
+    mov r9d,[rsp+0x134]
+    call [rip+r2_fixed_interest_slots]
+    mov [rsp+0xb8],rax
+    restore
+    test al,al
+    jz 1f
+    jmp [rip+r2_fixed_interest_slots+8]
+1:  jmp [rip+r2_fixed_interest_slots+16]
+slots fixed_interest,3
+
 begin supply_begin
     save
     mov rcx,r14
