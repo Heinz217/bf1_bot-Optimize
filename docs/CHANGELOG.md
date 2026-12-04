@@ -4,7 +4,9 @@
 
 ## [Unreleased]
 
-目标版本 0.4.0-beta.1 待发布，公开测试版 0.3.0-beta.1 仍可供下载。
+## [0.4.0-beta.1] — 2026-12-04（Public Beta）
+
+本版合入了 `v0.3.0-beta.1` 主线和原旁线末版 `v0.4.0-alpha.16` 的功能。发布包与校验文件可在 [v0.4.0-beta.1 发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-beta.1) 直接下载。
 
 ### 新增
 
@@ -24,10 +26,11 @@
 ### 变更
 
 - 启用附加规则的新包默认部署为 113 条基础规则 + 3 条走廊修正，共 116 条；载具目标防抖 3 条规则可按需另选（全部启用共 119 条）。若用户已有自定义规则表，按实际配置生效。
+- `release/12.3-switch-fix` 分支已合入 `main`。其中配装身份识别，以及换边失败后的 AI 名册撤回与重试，此前已在主线生效。四个 Windows 组件已从合并提交 `d8d5650` 重新编译。本次构建的游戏内换边仍待实测。
 
 ### 兼容性
 
-- 待新安装包发布后，通过校验官方 SHA 并手动安装，完成从并行编号的一次性迁移，并保持标准 SemVer 排序。
+- 仍使用旧编号 `3.x` / `12.x` 的安装以及首次从 `v0.3.0-beta.1` 迁移的用户，应手动下载本版完整 ZIP 与同页 `SHA256SUMS.txt`，核对后备份现有配置再安装。配置格式保持 `config_schema=1`，常规版本遵循标准 SemVer 顺序。
 
 ## [0.3.0-beta.1] — 2026-12-03（Public Beta 构建）
 
@@ -67,15 +70,25 @@
 
 ### 升级说明
 
-- 当前标签对应的 GitHub 发行页为 [v0.3.0-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1)，获取压缩包后可通过配套 `SHA256SUMS.txt` 校验附件完整性。上一公开版本对应的 GitHub 发行页为 [v3.5-r3](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v3.5-r3)。
+- `v0.3.0-beta.1` 发布时的上一版为旧编号 `v3.5-r3`，现归档在规范版本 [v0.2.0-beta.3](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.2.0-beta.3)。前往 [v0.3.0-beta.1 发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 可下载完整 ZIP，并按同页 `SHA256SUMS.txt` 校验文件完整性。
 - 配置格式版本保持为 `1`，从旧 `3.x`（如 `v3.5-r3`）升级至新基线时可保留既有自定义 INI 配置；为稳妥起见，升级前仍建议先备份原有文件与配置。
 - 完整解压后可通过发行包根目录的 `VERSION`、`manifest.json` 或本地 Web 配置台页头确认当前发行版本与构建标识。
 
 ## 历史版本（Legacy）
 
-原主线旧开发编号止于 `v3.5-r3`。此后平行分支 `release/12.4` 先后使用过三套旁线编号：`v12.4.0`–`v12.4.7`、`v3.5-r4`–`v3.5-r11` 与 `v3.6.0`–`v3.6.15`，上述全部标签均予保留，当前 GitHub Releases 的 Latest 标签仍为 `v3.6.14`。其中 `v3.6.0`–`v3.6.6` 与另外两套序列从起点起逐一对应同一提交；`v12.4.7` 与 `v3.5-r11` 指向同一提交，而 `v3.6.7` 为后续的重命名提交（三者提交 SHA 并非全部相同）；`v3.6.8`–`v3.6.15` 仅存在 `v3.6.x` 标签。
+主线的旧开发编号体系使用至 `v3.5-r3`，后续版本已改用规范编号。原 `release/12.4` 旁线曾使用 `v12.4.0–v12.4.7`、`v3.5-r4–v3.5-r11` 与 `v3.6.0–v3.6.15` 三套编号。仓库已于 2026-12-04 完成历史版本归档迁移。GitHub 上的旧标签和旧发行页已经移除，历史版本请使用下表的规范版本查阅。
 
-上述旁线功能迭代已合入主线待发布的 `0.4.0-beta.1` 源码（在维护者实际发布前，主线公开下载仍为已发布的 Public Beta [`v0.3.0-beta.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1)）。普通 SemVer 比较保持原样，旁线用户首次迁回新主线时，须手动下载已发布的新主线完整包并核对 `SHA256SUMS.txt` 后解压安装，切勿使用已部署的旧脚本查找 beta 版本。以下保留原旁线历史发布记录，完整三序列标签对照详见 `docs/发布约定.md`。
+其中 `v3.6.0`–`v3.6.6` 与另外两套序列从起点起逐一对应同一提交；`v12.4.7` 与 `v3.5-r11` 指向同一提交，而 `v3.6.7` 为后续的重命名提交（三者提交 SHA 并非全部相同）；`v3.6.8`–`v3.6.15` 仅存在 `v3.6.x` 标签。
+
+| 历史编号 | 规范编号 |
+| --- | --- |
+| `v3.4` | [v0.1.0-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.1.0-beta.1) |
+| `v3.5-r2-preview2`、`v3.5-r2-preview1`（同指一笔提交，迁移以 preview2 为准） | [v0.2.0-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.2.0-beta.1) |
+| `v3.5-r2-preview3` | [v0.2.0-beta.2](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.2.0-beta.2) |
+| `v3.5-r3` | [v0.2.0-beta.3](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.2.0-beta.3) |
+| `v3.6.0` 至 `v3.6.15` | [v0.4.0-alpha.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-alpha.1) 至 [v0.4.0-alpha.16](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-alpha.16)（按序对应） |
+
+下方按原编号保留各版本当时的发布记录、现场反馈与验证。上述三套旁线编号的细节见 [历史旁线编号对照](发布约定.md)。
 
 ## 3.6.15 - 2026-12-04（修复"缺少 dinput8.dll"：安装器加包体检与写入校验）
 
