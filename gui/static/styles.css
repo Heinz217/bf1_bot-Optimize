@@ -1604,3 +1604,9 @@ input[type="range"]:disabled {
 .nav-item.search-dim .nav-badge {
   display: none;
 }
+
+.soft-rule {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 14px 0;
+}

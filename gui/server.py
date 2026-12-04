@@ -62,11 +62,16 @@ class LocalServer(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR can bind another socket to an occupied port.
     allow_reuse_address = False
 
-    def __init__(self, port, *, static_root, state_path, game_dir, log, frontline=False):
+    def __init__(self, port, *, static_root, state_path, game_dir, log, frontline=False, launch_profile=None):
         self.static_root = Path(static_root).resolve()
         self.state_path = Path(state_path)
         self.game_dir = game_dir
-        self.frontline = bool(frontline)
+        if launch_profile is None:
+            launch_profile = "frontline" if frontline else "none"
+        if launch_profile not in engine.LAUNCH_PROFILES:
+            launch_profile = "none"
+        self.launch_profile = launch_profile
+        self.frontline = launch_profile == "frontline"
         self.diagnostics = log
         self._started = False
         super().__init__((HOST, port), Handler)
@@ -75,16 +80,23 @@ class LocalServer(ThreadingHTTPServer):
     def authority(self):
         return f"{HOST}:{self.server_address[1]}"
 
-    def remember(self, game_dir=None, frontline=None):
+    def remember(self, game_dir=None, frontline=None, launch_profile=None):
         """Persist the remembered game directory and the launch options together."""
         with engine.WRITE_LOCK:
             if game_dir is not None:
                 self.game_dir = game_dir
-            if frontline is not None:
-                self.frontline = bool(frontline)
+            if launch_profile is not None:
+                if launch_profile not in engine.LAUNCH_PROFILES:
+                    raise ValueError("unknown launch profile: " + str(launch_profile))
+                self.launch_profile = launch_profile
+            elif frontline is not None:
+                self.launch_profile = "frontline" if frontline else "none"
+            self.frontline = self.launch_profile == "frontline"
             # Keep the file minimal: only persist the switch when it is on, so a
             # default install keeps the historical {"game_dir": ...} shape.
             payload = {"game_dir": self.game_dir}
+            if self.launch_profile != "none":
+                payload["launch_profile"] = self.launch_profile
             if self.frontline:
                 payload["frontline"] = True
             if not self.state_path.is_file() or _stored_state(self.state_path) != payload:
@@ -130,6 +142,14 @@ def _stored_game_dir(state_path):
 
 def _stored_frontline(state_path):
     return bool(_stored_state(state_path).get("frontline"))
+
+
+def _stored_launch_profile(state_path):
+    data = _stored_state(state_path)
+    key = data.get("launch_profile")
+    if isinstance(key, str) and key in engine.LAUNCH_PROFILES:
+        return key
+    return "frontline" if data.get("frontline") else "none"
 
 
 def _detect_script():
@@ -190,7 +210,7 @@ def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STAT
     log = diagnostics.DiagnosticLog(log_dir, repo=engine.REPO)
     started_at = perf_counter()
     opts = dict(static_root=static_root, state_path=state_path, game_dir=_stored_game_dir(state_path),
-                log=log, frontline=_stored_frontline(state_path))
+                log=log, launch_profile=_stored_launch_profile(state_path))
     try:
         server = LocalServer(port, **opts)
     except OSError as exc:
@@ -443,8 +463,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/launch-options":
                 if not self.server.game_dir:
                     raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
-                return 200, {"frontline": self.server.frontline,
-                             "profile": engine.frontline_profile(self.server.game_dir)}
+                game = self.server.game_dir
+                return 200, {"profile_key": self.server.launch_profile,
+                             "frontline": self.server.frontline,
+                             "profile": engine.launch_profile_status(game, self.server.launch_profile),
+                             "profiles": {key: engine.launch_profile_status(game, key)
+                                          for key in engine.LAUNCH_PROFILES},
+                             "labels": engine.LAUNCH_PROFILE_LABELS}
             if path == "/api/game-dir/vanilla":
                 query = parse_qs(self.requestline.split()[1].partition("?")[2], keep_blank_values=True)
                 wanted = (query.get("game_dir") or [""])[0]
@@ -521,16 +546,30 @@ class Handler(BaseHTTPRequestHandler):
             exe = Path(self.server.game_dir) / "BF1OFFLINE.exe"
             if not exe.is_file():
                 raise HTTPError(404, "未找到 BF1OFFLINE.exe，请检查游戏目录。")
-            arguments = engine.launch_args(exe.parent, self.server.frontline)
+            try:
+                arguments = engine.launch_args(exe.parent, profile=self.server.launch_profile)
+            except engine.ConfigError as exc:
+                raise HTTPError(400, str(exc), stage="launch", category="validation_error")
             os.startfile(str(exe), arguments=arguments, cwd=str(exe.parent))
             return 200, {"launched": True}
         if path == "/api/launch-options":
-            frontline = _required(body, "frontline")
-            if not isinstance(frontline, bool):
-                raise HTTPError(400, "frontline 必须是布尔值", stage="validate", category="validation_error")
-            self.server.remember(frontline=frontline)
-            profile = engine.frontline_profile(self.server.game_dir) if self.server.game_dir else None
-            return 200, {"frontline": self.server.frontline, "profile": profile}
+            key = body.get("profile")
+            if key is None and "frontline" in body:
+                legacy = body.get("frontline")
+                if not isinstance(legacy, bool):
+                    raise HTTPError(400, "frontline 必须是布尔值", stage="validate", category="validation_error")
+                key = "frontline" if legacy else "none"
+            if not isinstance(key, str) or key not in engine.LAUNCH_PROFILES:
+                raise HTTPError(400, "profile 必须是 " + ", ".join(engine.LAUNCH_PROFILES),
+                                stage="validate", category="validation_error")
+            self.server.remember(launch_profile=key)
+            game = self.server.game_dir
+            return 200, {"profile_key": self.server.launch_profile,
+                         "frontline": self.server.frontline,
+                         "profile": engine.launch_profile_status(game, key) if game else None,
+                         "profiles": {k: engine.launch_profile_status(game, k)
+                                      for k in engine.LAUNCH_PROFILES} if game else {},
+                         "labels": engine.LAUNCH_PROFILE_LABELS}
         if path == "/api/game-dir/import-mod":
             result = engine.import_offline_mod(_required(body, "zip_path"), _required(body, "game_dir"))
             self.server.remember(result["game_dir"])

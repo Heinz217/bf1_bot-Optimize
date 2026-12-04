@@ -1894,26 +1894,50 @@ async function saveToRepo() {
   }
 }
 
+const LAUNCH_PROFILE_ORDER = ["none", "frontline", "elite", "elite-frontline"];
+
 async function refreshLaunchOptions() {
-  const chk = document.getElementById("chkFrontline");
+  const sel = document.getElementById("selLaunchProfile");
   const pill = document.getElementById("frontlinePill");
   const hint = document.getElementById("frontlineHint");
+  const eliteChk = document.getElementById("chkEliteAI");
+  if (eliteChk && app.config && app.config.elite_kits) {
+    eliteChk.checked = Boolean(app.config.elite_kits.enabled);
+  }
   if (!app.gameDir) {
     if (pill) pill.textContent = "方案：未扫描目录";
     return;
   }
   try {
     const res = await api("GET", "/api/launch-options");
-    if (chk) chk.checked = Boolean(res.frontline);
-    const ready = res.profile && res.profile.ready;
+    const labels = res.labels || {};
+    const profiles = res.profiles || {};
+    if (sel) {
+      const current = res.profile_key || "none";
+      sel.replaceChildren(...LAUNCH_PROFILE_ORDER.map((key) => {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = labels[key] || key;
+        const st = profiles[key];
+        if (st && !st.ready) opt.textContent += "（方案缺失）";
+        if (key === current) opt.selected = true;
+        return opt;
+      }));
+    }
+    const st = res.profile || profiles[res.profile_key || "none"];
+    const ready = st ? st.ready : false;
     if (pill) {
       pill.textContent = ready ? "方案：已就绪" : "方案：缺失";
       pill.className = "pill pill-mono " + (ready ? "pill-ok" : "pill-warn");
     }
     if (hint) {
-      hint.textContent = ready
-        ? "启动时将带上 -dataPath \"ModData/BF1Bot-Frontline\"。"
-        : (res.profile && res.profile.reason ? res.profile.reason + "。" : "");
+      if (st && st.profile) {
+        hint.textContent = ready
+          ? "启动时将带上 -dataPath \"ModData/" + st.profile + "\"。"
+          : ((st.reason || "方案缺失") + "。");
+      } else {
+        hint.textContent = "不加载任何 ModData，使用原版资源。";
+      }
     }
   } catch (err) {
     if (pill) pill.textContent = "方案：未知";
@@ -1921,15 +1945,34 @@ async function refreshLaunchOptions() {
 }
 
 async function saveLaunchOptions() {
-  const chk = document.getElementById("chkFrontline");
+  const sel = document.getElementById("selLaunchProfile");
+  if (!sel) return;
   try {
-    const res = await api("POST", "/api/launch-options", { frontline: Boolean(chk && chk.checked) });
-    toast(res.frontline ? "已启用凡尔登末区出生点修正" : "已关闭凡尔登末区出生点修正");
+    await api("POST", "/api/launch-options", { profile: sel.value });
+    const opt = sel.options[sel.selectedIndex];
+    toast("启动方案已保存：" + (opt ? opt.textContent : sel.value));
     await refreshLaunchOptions();
   } catch (err) {
-    if (chk) chk.checked = !chk.checked;
     toast(err.message, "danger");
   }
+}
+
+function syncEliteToggle() {
+  const chk = document.getElementById("chkEliteAI");
+  const sel = document.getElementById("selLaunchProfile");
+  if (!chk || !app.config || !app.config.elite_kits) return;
+  const on = Boolean(chk.checked);
+  app.config.elite_kits.enabled = on;
+  app.config.elite_kits.player_enabled = false;
+  if (on && app.config.elite_kits.max_per_team < 2) app.config.elite_kits.max_per_team = 2;
+  if (sel) {
+    const cur = sel.value;
+    if (on && cur === "none") { sel.value = "elite"; }
+    if (!on && (cur === "elite" || cur === "elite-frontline")) { sel.value = "none"; }
+  }
+  schedulePreview();
+  if (sel) saveLaunchOptions().catch(() => {});
+  toast(on ? "已启用人机精英兵（记得重新部署一次）" : "已关闭人机精英兵（记得重新部署一次）", on ? "warn" : "ok");
 }
 
 async function refreshVanillaStatus() {
@@ -2140,7 +2183,12 @@ function bindEvents() {
   });
   document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
   document.getElementById("btnImportMod").addEventListener("click", importOfflineMod);
-  document.getElementById("chkFrontline").addEventListener("change", saveLaunchOptions);
+  const launchSel = document.getElementById("selLaunchProfile");
+  if (launchSel) launchSel.addEventListener("change", saveLaunchOptions);
+  const launchBtn = document.getElementById("btnSaveLaunchOptions");
+  if (launchBtn) launchBtn.addEventListener("click", saveLaunchOptions);
+  const eliteChk = document.getElementById("chkEliteAI");
+  if (eliteChk) eliteChk.addEventListener("change", syncEliteToggle);
   document.getElementById("chkCopyProxyDll").addEventListener("change", event => {
     event.target.dataset.userChoice = "1";
   });

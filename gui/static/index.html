@@ -402,15 +402,22 @@
             <div class="card-head">
               <div>
                 <h3>启动选项</h3>
-                <p class="muted">凡尔登行动末区出生点修正：只移动第三战区的四个后场备用出生点，不改寻路、速度与交火行为。需先在 Frosty Mod Manager 建好 <code>BF1Bot-Frontline</code> 方案并追加 <code>Frosty/Mods/BF1-Verdun-Frontline.fbmod</code>。</p>
+                <p class="muted">控制台只负责「选择」一个已由 Frosty 生成好的 ModData 方案，不会替你生成资源。方案缺失时下方会给出原因。</p>
               </div>
               <span class="pill pill-mono" id="frontlinePill">方案：未检测</span>
             </div>
-            <label class="check-label">
-              <input type="checkbox" id="chkFrontline">
-              <span>启动游戏时加载 <code>ModData/BF1Bot-Frontline</code></span>
-            </label>
+            <div class="dir-bar">
+              <select id="selLaunchProfile" class="select-compact" aria-label="启动方案"></select>
+              <button id="btnSaveLaunchOptions" class="btn btn-secondary" type="button">保存启动方案</button>
+            </div>
             <p class="muted" id="frontlineHint"></p>
+            <hr class="soft-rule">
+            <label class="check-label">
+              <input type="checkbox" id="chkEliteAI">
+              <span><strong>人机精英兵（实验性）</strong>　部署时写入 <code>[elite_kits] enabled=1</code>，让 AI 在出生时拿到哨兵 / 喷火兵装备</span>
+            </label>
+            <p class="muted">需要 Frosty 里已生成 <code>ModData/BF1Bot-Elite-AI</code>（内含 <code>Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod</code>），并把上面的启动方案切到「人机精英兵」。<br>
+            若出现部署界面卡住 / 选不了兵种，请取消勾选并重新部署，再切回「不加载 ModData」即可恢复。</p>
           </div>
 
 

@@ -71,11 +71,12 @@ ms=61000 thread=1 sparta_level_unload_cleanup
 
 
 class CompilerTests(unittest.TestCase):
-    def test_elite_config_is_pinned_off(self):
-        """精英兵已从控制台下线：配置读入与写回都被钉成关闭。
+    def test_elite_config_keeps_bot_switch_and_pins_player_off(self):
+        """人机侧精英兵重新开放为实验开关，玩家侧菜单仍钉死关闭。
 
-        资源层会改写前端 NetworkRegistry、开启后部署界面失效，因此即使 ini 里
-        写着 enabled=1 或旧预设带着开启状态，也不允许它重新生效。
+        玩家菜单会改写前端 NetworkRegistry，实测会让部署界面选不了兵种，所以
+        player_enabled 永远是 0。人机侧只依赖 Frosty 已生成的 ModData 方案与 ini
+        开关，控制台照常写入 [elite_kits] enabled，不再强制清成 0。
         """
         elite = dict(enabled=True, max_per_team=2, respawn_cooldown_s=0, classes="runner, SENTRY")
         built = self.round_trip({"elite_kits": elite})
@@ -83,31 +84,35 @@ class CompilerTests(unittest.TestCase):
         written = built["files"][engine.TWEAK_FILE]
         self.assertIn("classes=Sentry,Runner", written)
         self.assertIn("[elite_kits]", written)
-        self.assertIn("enabled=0", written)
-        self.assertNotIn("[elite_kits]\r\nenabled=1", written)
+        self.assertIn("enabled=1", written)
         self.assertNotIn("player_enabled=1", written)
-        # 越界值仍然被拒绝（归一化逻辑保留，只是开关被钉死）
+        # 越界值仍然被拒绝
         for values in ({"max_per_team": 257}, {"respawn_cooldown_s": -1}, {"classes": "Unknown"}):
             self.assertFalse(engine.preview_config({"elite_kits": values})["valid"])
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            for name in (engine.PATCH_FILE, engine.SPOT_FILE):
-                write_text(root / name, built["files"][name])
-            legacy = "[custom]\r\nkeep=yes\r\n"
-            tweaks = root / engine.TWEAK_FILE
-            write_text(tweaks, legacy)
-            config = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertEqual(config["elite_kits"], engine.default_config()["elite_kits"])
-            saved = engine.update_tweaks(legacy, config)
-            self.assertTrue(saved.startswith(legacy))
-            self.assertIn("[elite_kits]\r\nenabled=0", saved)
-            # 旧 ini 里写着开启时，读入同样被钉成关闭，其余字段照常归一化。
-            write_text(tweaks, "[elite_kits]\nenabled=2\nplayer_enabled=1\nmax_per_team=500\nclasses=unknown,sentry\n")
-            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
-            self.assertFalse(parsed["elite_kits"]["enabled"])
-            self.assertFalse(parsed["elite_kits"]["player_enabled"])
-            self.assertEqual(parsed["elite_kits"]["max_per_team"], 256)
-            self.assertEqual(parsed["elite_kits"]["classes"], "Sentry")
+
+    def test_launch_profiles_detect_and_select_frosty_schemes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            self.assertEqual(engine.launch_args(game, profile="none"), "")
+            status = engine.launch_profile_status(game, "elite")
+            self.assertFalse(status["ready"])
+            self.assertEqual(status["profile"], engine.ELITE_AI_PROFILE)
+            with self.assertRaises(engine.ConfigError):
+                engine.launch_args(game, profile="elite")
+            for profile, mod in ((engine.ELITE_AI_PROFILE, engine.ELITE_MOD),
+                                 (engine.FRONTLINE_PROFILE, engine.FRONTLINE_MOD)):
+                patch = game / "ModData" / profile / "Patch"
+                patch.mkdir(parents=True, exist_ok=True)
+                (patch / "layout.toc").touch()
+                write_text(patch / "mods.json", json.dumps([{"name": mod}]))
+            self.assertTrue(engine.launch_profile_status(game, "elite")["ready"])
+            self.assertEqual(engine.launch_args(game, profile="elite"),
+                             '-dataPath "ModData/' + engine.ELITE_AI_PROFILE + '"')
+            self.assertEqual(engine.launch_args(game, profile="frontline"),
+                             '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
+            self.assertEqual(engine.launch_args(game, frontline=True),
+                             '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
+            self.assertEqual(engine.launch_args(game, frontline=False), "")
 
     def test_elite_launch_never_uses_custom_data_path(self):
         """启动参数恒定为空：无论 ini 写什么、ModData 方案是否存在。"""
@@ -116,10 +121,10 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(engine.elite_launch_args(game), "")
             for bots, player in ((True, False), (False, True), (True, True)):
                 cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
-                self.assertFalse(cfg["elite_kits"]["enabled"])
+                self.assertEqual(cfg["elite_kits"]["enabled"], bots)
                 self.assertFalse(cfg["elite_kits"]["player_enabled"])
                 written = engine.update_tweaks("", cfg)
-                self.assertIn("enabled=0", written)
+                self.assertIn("enabled=" + ("1" if bots else "0"), written)
                 self.assertNotIn("player_enabled=1", written)
                 write_text(game / engine.TWEAK_FILE, written)
                 name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"

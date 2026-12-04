@@ -89,15 +89,20 @@ python gui/server.py --port 18765
 
 详细用法见 [docs/GUI使用说明.md](docs/GUI使用说明.md)。
 
-#### 精英兵部署（已下线，请勿启用）
+#### 人机精英兵（实验性，默认关闭）
 
-精英兵部署已从控制台移除，原因有以下三点，均为实机复现：
+人机侧精英兵重新开放为一个**实验开关**，但资源仍然需要你自己用 Frosty 生成：
 
-1. 资源改写前端 `levels/frontend/soldierpresentationsublevel_networkregistry_win32`，这是部署界面「能选哪些兵种」的注册表；
-2. 开启后人机局会在过场动画阶段被踢回主界面（`sparta_battle_started` 后 1.7–2.5 秒卸图、整局无 `native_round_phase`）；
-3. 只开人机侧也会让部署界面停在「足够玩家就绪后开始回合」，普通兵种同样无法部署、聊天发不出去、换边点不动。
+1. **资源层**：`Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod` 为五种精英职业（Sentry / Flamethrower / AntiTank / Raider / Runner）生成人机专用士兵蓝图，并注册到地图网络表；
+2. **Frosty 方案**：在 Frosty 里把它应用成名为 `ModData/BF1Bot-Elite-AI` 的方案（再加 `BF1-Verdun-Frontline.fbmod` 可生成 `BF1Bot-Elite-AI-Frontline`）；
+3. **控制台**：「部署与备份 → 启动选项」勾选 **人机精英兵（实验性）**，启动方案会自动切到「人机精英兵」；然后「一键部署」（写入 `[elite_kits] enabled=1`）→「启动游戏」（自动带 `-dataPath "ModData/BF1Bot-Elite-AI"`）。
 
-控制台现在：schema 不再暴露 `elite_kits`、前端无任何入口、`normalize_config` 把两个开关钉死为关闭、部署时强制写回 `enabled=0`/`player_enabled=0`、`elite_launch_args()` 恒返回空串。`Frosty/` 下的两个文件仅作留存，**请勿在 Frosty Mod Manager 中手动启用**。
+**已知风险（务必知道）**：人机包仍需把新士兵蓝图登记进前端 `soldierpresentationsublevel_networkregistry_win32`，早期实测出现过部署界面停在「足够玩家就绪后开始回合」、普通兵种也选不了。若遇到：
+
+- 取消勾选「人机精英兵」→ 一键部署（写回 `enabled=0`）→ 启动方案切回「不加载 ModData」→ 重启游戏即可恢复；
+- 玩家侧精英菜单（`BF1-Player-Elite-Menu.fbmod`）**仍然禁用**：`player_enabled` 永远被钉成 0，因为它改写的是部署界面的职业注册表，风险更高。
+
+**离线也要一致**：精英兵开关、ini 与启动方案三者必须一起生效——直接用 `BF1OFFLINE.exe` 启动（不带 `-dataPath`）时，人机也会按 ini 尝试发放精英装备，但游戏里没有对应蓝图，请统一用控制台「启动游戏」。
 
 #### 凡尔登行动末区出生点修正（启动选项）
 
@@ -217,7 +222,7 @@ bf1_bot-Optimize/
 - **免责声明**：本项目仅用于单机 / 离线人机行为研究与学习，不涉及联机、反作弊绕过或任何商业分发。使用前请备份存档，使用本工具产生的一切风险由使用者自行承担。
 - **不含游戏本体与闭源模组**：仓库与发布包**不包含**《战地 1》任何游戏文件，也不包含原版离线模组 `BF1BOT_3779779 Pre-Alpha v0.3` 的二进制；玩家需自行准备 `BF1BOT_3779779_Pre-Alpha_v0.3.zip`，再通过配置台的「原版离线模组导入」安装。该模组的著作权归其作者所有。
 - **联机不可用**：本项目面向离线人机模式（`BF1OFFLINE.exe`），不支持、也不应尝试用于官方联机对局；上游原版模组说明书中亦写明「此版本暂时不支持联机」。
-- **已知致命问题（精英兵）**：精英兵部署会破坏部署界面，已从控制台下线并强制关闭。若在旧版本中开启过，升级后点一次「一键部署」会自动写回 `enabled=0` / `player_enabled=0`。**请勿手动在 Frosty Mod Manager 中启用** `Frosty/Mods/` 下的精英兵资源。
+- **实验性功能（人机精英兵）**：默认关闭，需要 Frosty 生成 `ModData/BF1Bot-Elite-AI` 后在控制台开启；若部署界面异常，取消勾选并重新部署即可回滚（玩家侧精英菜单永久禁用）。
 - **AI 辅助与责任边界**：本项目在需求设计、架构决策与实机测试由维护者负责，代码实现、逆向整理、自动化脚本与文档大量借助 AI 辅助完成；关键改动均配合离线校验与实机验证复核，但**不承诺无缺陷**，请在理解风险后使用。
 - **致谢**：感谢 **Misaka_Mikoto_01** 开发的原版 **BF1BOT_3779779 Pre-Alpha v0.3** 离线人机模组；装备目录数据参考 **siilm/battlefield-director**（MIT）与 **bili-22/BF1.ServerAdminTools** 的武器数据整理；换边/满员逻辑与代理补丁源自上游 **BF1BOT AI Patch** 社区贡献。
 
