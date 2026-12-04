@@ -22,6 +22,32 @@ static SpotVec origin = {0, 0, 0}, dest = {24, 0, 0};
 static int native_ok = 1;
 static unsigned mock_native_calls = 0;
 static unsigned scan_age, scan_gate=1;
+static DWORD WINAPI count_relays(LPVOID arg) {
+  enum PerfKind kind=(enum PerfKind)(uintptr_t)arg;
+  for (unsigned i=0;i<50000;++i) perf_exit(spot_enter(),kind);
+  return 0;
+}
+
+static void test_concurrent_counters(void) {
+  HANDLE threads[6];
+  HookPerf all={0};
+  perf_drain();
+  for (unsigned i=0;i<6;++i) {
+    threads[i]=CreateThread(NULL,0,count_relays,(LPVOID)(uintptr_t)(i%PERF_KINDS),0,NULL);
+    assert(threads[i]);
+  }
+  DWORD state;
+  do {
+    state=WaitForMultipleObjects(6,threads,TRUE,1);
+    assert(state==WAIT_TIMEOUT || state==WAIT_OBJECT_0);
+    HookPerf part=perf_drain();
+    for (unsigned k=0;k<PERF_KINDS;++k) {
+      all.calls[k]+=part.calls[k]; all.ticks[k]+=part.ticks[k];
+    }
+  } while (state==WAIT_TIMEOUT);
+  for (unsigned i=0;i<6;++i) CloseHandle(threads[i]);
+  for (unsigned k=0;k<PERF_KINDS;++k) assert(all.calls[k]==100000 && all.ticks[k]>0);
+}
 static Addr comp_target;
 
 static void *region(size_t n) { void *p = VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); assert(p); return p; }
@@ -81,9 +107,9 @@ static void reset_state(void) {
   spot_last_native = 0; spot_rate_sec = 0; spot_rate_count = 0; spot_mount_at = 0;
 }
 static void reset_counters(void) {
-  InterlockedExchange(&spot_calls, 0); InterlockedExchange(&spot_native, 0);
-  InterlockedExchange(&spot_fail_cd, 0); InterlockedExchange(&spot_throttled, 0);
-  __atomic_store_n(&spot_qpc_sum, (LONG64)0, __ATOMIC_RELAXED);
+  perf_drain();
+  InterlockedExchange(&spot_native, 0);
+  InterlockedExchange(&spot_fail_cd, 0);
   mock_native_calls = 0;
 }
 static LONG64 now_qpc(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
@@ -149,6 +175,7 @@ static void run_crowd(const char *rva_image) {
 }
 
 int main(int argc, char **argv) {
+  test_concurrent_counters();
   wcscpy(g_logpath, L"spot-perf.log");
   spot_game = (Addr)region(0x4000000);
   spot_mod = (Addr)region(0xf00000);
@@ -212,6 +239,7 @@ int main(int argc, char **argv) {
     spot_after_scan(AP(idx), idx, &origin, &origin, 0.5f);
   }
   tA = us_since(q); nA = spot_native; LONG mockA = (LONG)mock_native_calls;
+  LONG callsA=perf_drain().calls[PERF_SPOT];
 
   /* B: shipped defaults, 100-bot burst of 10,000 hook calls. */
   spot_max_per_sec = 6; spot_min_interval_ms = 150; spot_fail_cooldown_ms = 2500; spot_mounted_interval_ms = 250;
@@ -222,7 +250,7 @@ int main(int argc, char **argv) {
     init_comp(SP(NBOTS + (idx - 1) % NBOTS));
     spot_after_scan(AP(idx), idx, &origin, &origin, 0.5f);
   }
-  tB = us_since(q); nB = spot_native; thB = spot_throttled;
+  tB = us_since(q); nB = spot_native; thB = perf_drain().throttled;
 
   /* C: failure storm with the historical behaviour (no fail cooldown, no budget). */
   spot_max_per_sec = 0; spot_min_interval_ms = 0; spot_fail_cooldown_ms = 0; spot_mounted_interval_ms = 0;
@@ -253,14 +281,14 @@ int main(int argc, char **argv) {
     dest.x = 24;
     spot_after_ray(&origin, &dest, (Addr)AP(1), SP(0), 2.5f);
   }
-  tE = us_since(q); nE = spot_native; thE = spot_throttled;
+  tE = us_since(q); nE = spot_native; HookPerf phaseE=perf_drain(); thE = phaseE.throttled;
 
-  printf("phase A full pipeline, limiters off: native=%ld calls=%ld us=%.0f (%.2f us/call)\n", nA, spot_calls, tA, tA / NITERS);
+  printf("phase A full pipeline, limiters off: native=%ld calls=%ld us=%.0f (%.2f us/call)\n", nA, callsA, tA, tA / NITERS);
   printf("phase B shipped defaults, 100 bots:   native=%ld throttled=%ld us=%.0f (%.2f us/call)\n", nB, thB, tB, tB / NITERS);
   printf("phase C failure storm, old behaviour: native=%ld us=%.0f (%.2f us/call)\n", nC, tC, tC / NITERS);
   printf("phase D failure storm, fail_cd=2500:  native=%ld fail_cd=%ld us=%.0f (%.2f us/call)\n", nD, fD, tD, tD / NITERS);
   printf("phase E ray burst, mount_ms=250:      native=%ld throttled=%ld us=%.0f (%.2f us/call)\n", nE, thE, tE, tE / NITERS);
-  printf("mock native calls=%u  spot_calls=%ld  spot_native=%ld\n", mock_native_calls, spot_calls, spot_native);
+  printf("mock native calls=%u  spot_calls=%ld  spot_native=%ld\n", mock_native_calls, phaseE.calls[PERF_SPOT], spot_native);
 
   assert(nA == NITERS && mockA == NITERS);
   assert(nB <= 6 && thB >= NITERS - 6);

@@ -106,10 +106,10 @@ int main(void) {
   assert(route_exit_stamp(driver,100,2340,900)==2340);
   assert(route_exit_stamp(driver,100,2341,900)==100);
   assert(route_exit_stamp(driver,100,2341,1800)==100);
-  LONG calls_before=v35_calls;
+  perf_drain();
   repair_route_reply(driver,7,2400,-1);
   assert(route_exit_stamp(driver,110,2400,900)==2400);
-  assert(v35_calls==calls_before+2);
+  assert(perf_drain().calls[PERF_REPAIR]==2);
   assert(route_exit_stamp(driver,110,2417,900)==110);
   *(int *)(driver+0xc54)=32;
   assert(route_exit_stamp(driver,110,2417,900)==110);
