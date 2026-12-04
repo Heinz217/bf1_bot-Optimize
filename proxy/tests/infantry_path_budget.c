@@ -110,6 +110,31 @@ static int run_batch(void) {
   return 0;
 }
 
+static int mixed_route_ticks(int short_routes, int short_end) {
+  const uint64_t start=800;
+  Search *long_route=&jobs[0], *short_route=&jobs[1];
+  ++AT(unsigned,repair_mod,MOD_GENERATION);
+  new_search(long_route,CELLS-1,start);
+  for (int elapsed=0;elapsed<100;++elapsed) {
+    uint64_t now=start+elapsed;
+    AT(uint64_t,repair_mod,MOD_TICK)=now;
+    for (int i=0;i<short_routes;++i) {
+      new_search(short_route,short_end,now);
+      assert(poll_route(short_route->route)==1);
+      assert(AT(int,short_route->query,0x38)==short_end);
+    }
+    int state=poll_route(long_route->route);
+    if (state==1) {
+      for (int x=1;x<CELLS;++x)
+        assert(long_route->parent[x*LAYERS]==(x-1)*LAYERS);
+      return elapsed+1;
+    }
+    assert(state==0);
+  }
+  assert(0 && "the mixed batch did not finish the long route");
+  return 0;
+}
+
 int main(int argc,char **argv) {
   assert(argc==2);
   setup(argv[1]);
@@ -118,6 +143,14 @@ int main(int argc,char **argv) {
   int spread_peak=run_batch();
   assert(path_reduced_steps && spread_peak<stock_peak);
 
+  int isolated=mixed_route_ticks(0,0);
+  int mixed=mixed_route_ticks(12,1);
+  int busy=mixed_route_ticks(96,1);
+  printf("Long route, simulated ticks: isolated=%d, after 12 adjacent routes=%d, after 96=%d\n",
+         isolated,mixed,busy);
+  fflush(stdout);
+  assert(mixed==isolated && busy>isolated);
+
   Search *s=&jobs[0];
   /* A newly loaded generation, an idle tick gap, and an older pending route
      each receive the full native slice, even after a contended batch. */
@@ -125,8 +158,8 @@ int main(int argc,char **argv) {
     uint64_t now=500+10*cause;
     AT(uint64_t,repair_mod,MOD_TICK)=now;
     for (int i=0;i<6;++i) {
-      new_search(s,0,now);
-      assert(poll_route(s->route)==1);
+      new_search(s,CELLS-1,now);
+      assert(poll_route(s->route)==0);
     }
     if (cause==0) ++AT(unsigned,repair_mod,MOD_GENERATION);
     if (cause==1) now+=3;

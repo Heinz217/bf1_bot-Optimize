@@ -1283,9 +1283,10 @@ static float unstuck_speed_max = 0.85f, unstuck_min_move_m = 1.5f;
 static Addr repair_mod;
 /* Each native search is owned by its simulation thread. Its open set lives
    across ticks, and the caller expires the request at 300 ticks. */
+enum { PATH_CLOCK_NODES = 32 };
 static _Thread_local struct {
   uint64_t tick;
-  unsigned generation, calls, previous;
+  unsigned generation, work_units, previous_units;
 } path_work;
 static volatile LONG path_full_steps, path_reduced_steps;
 
@@ -1293,26 +1294,36 @@ static int infantry_path_step(Addr query, int nodes, double milliseconds, uint64
   const uint64_t tick=__atomic_load_n((uint64_t *)(repair_mod+MOD_TICK),__ATOMIC_RELAXED);
   const unsigned generation=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
   if (tick!=path_work.tick || generation!=path_work.generation) {
-    path_work.previous=generation==path_work.generation && tick>path_work.tick &&
-                       tick-path_work.tick==1 ? path_work.calls : 0;
+    path_work.previous_units=generation==path_work.generation && tick>path_work.tick &&
+                             tick-path_work.tick==1 ? path_work.work_units : 0;
     path_work.tick=tick;
     path_work.generation=generation;
-    path_work.calls=0;
+    path_work.work_units=0;
   }
-  unsigned calls=++path_work.calls;
-  unsigned demand=calls>path_work.previous ? calls : path_work.previous;
+  unsigned demand=path_work.work_units+PATH_CLOCK_NODES;
+  if (path_work.previous_units>demand) demand=path_work.previous_units;
   /* Share three stock slices as contention grows. Keep making progress on
      every call, and grant the original budget for the latter half of a
      request's lifetime so a long route can finish before native expiry. */
   double budget=milliseconds;
-  if (demand>3 && started<=tick && tick-started<150) {
-    double share=2.4/demand;
+  if (demand>3*PATH_CLOCK_NODES && started<=tick && tick-started<150) {
+    double share=2.4*PATH_CLOCK_NODES/demand;
     if (share<0.25) share=0.25;
     if (share<budget) budget=share;
   }
   InterlockedIncrement(budget<milliseconds ? &path_reduced_steps : &path_full_steps);
   typedef int (*NativeStep)(Addr,int,double);
-  return ((NativeStep)(repair_mod+0x120e0))(query,nodes,budget);
+  int state=((NativeStep)(repair_mod+0x120e0))(query,nodes,budget);
+  unsigned units=PATH_CLOCK_NODES;
+  if (state==1 && started==tick) {
+    /* Native A* checks elapsed time every 32 heap pops. On success the
+       owned query records expanded nodes at +0x38, excluding the goal. */
+    unsigned expanded;
+    memcpy(&expanded,(const void *)(query+0x38),sizeof(expanded));
+    if (expanded<PATH_CLOCK_NODES) units=expanded+1;
+  }
+  path_work.work_units+=units;
+  return state;
 }
 
 static volatile LONG repair_counts[R2_NSTATS];

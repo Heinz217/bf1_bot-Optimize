@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
   | 参数 | 默认 | 说明 |
   | :--- | :--- | :--- |
   | `prefer_vcache_or_pcores` | `auto` | `auto` 交由 Windows 调度完整掩码（推荐）；`force` 钉最大缓存簇/性能核；`all` 单处理器组申请全核心；`off` 不碰亲和性 |
-  | `spread_infantry_path_work` | 开 | 同帧多人寻路分摊时间片，降低瞬时卡顿 |
+  | `spread_infantry_path_work` | 开 | 按同时寻路的负载分配时间片。已完成的短路线按实际展开的节点数计入 |
   | `sample_bot_motion_logs` | 开 | 每 120 AI tick（约 4 s）采样一次运动/武器日志；关则恢复 30 tick |
   | `boost_priority` | `0` | 进程优先级：`0` 不提升、`1` 高于正常、`2` 高 |
   | `disable_power_throttling` | 开 | 关闭 Windows 节能节流（EcoQoS） |
