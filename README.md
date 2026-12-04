@@ -223,11 +223,31 @@ bf1_bot-Optimize/
 
 ---
 
-## 安全、免责与致谢
+## 安全与免责声明
 
 - **离线限定与免责**：本项目仅面向《战地 1》离线人机模式（`BF1OFFLINE.exe`）研究与单机体验，不支持也不应用于任何官方联机对局或商业分发；使用前请备份配置与存档，相关风险由使用者自行承担。
 - **AI 辅助与质量边界**：本项目大量借助 AI 辅助编程与文档整理，关键改动均结合单元测试与实机日志复核，但处于 Public Beta 阶段**不承诺无缺陷**，欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 反馈问题。
-- **致谢**：感谢 **Misaka_Mikoto_01** 开发的原版 **BF1BOT_3779779 Pre-Alpha v0.3**；装备目录数据参考 **siilm/battlefield-director**（MIT）与 **bili-22/BF1.ServerAdminTools**；感谢所有参与逆向、测试与提交反馈的社区贡献者。
+
+---
+
+## 致谢
+
+> [!NOTE]
+> 本项目的实现离不开上游离线模组作者、开源社区项目与每一位实机测试玩家的支持，在此向以下项目与贡献者致以诚挚感谢：
+
+- **Misaka_Mikoto_01** — 原版 **`BF1BOT_3779779 Pre-Alpha v0.3`** 离线人机模组作者，为本项目提供了全部离线人机运行基础（本仓库与发行包不含其闭源二进制）。
+
+- **[siilm/battlefield-director](https://github.com/siilm/battlefield-director)**（`MIT`）— 提供了人机近距开火反应窗与手雷烟雾视线遮挡的原生观测思路，以及部分装备数据参考。
+
+- **[bili-22/BF1.ServerAdminTools](https://github.com/bili-22/BF1.ServerAdminTools)** — 提供了《战地 1》完整中文武器与装备目录的数据来源参考（`Features/Data/WeaponData.cs`）。
+
+- **[Battlefield 1 Wiki](https://battlefield1-archive.fandom.com/wiki/Weapons)** — 提供了全兵种及 DLC 武器资料的核对参考。
+
+- **Frosty Toolsuite（Frosty Editor 1.0.6.3 / Frosty Mod Manager）** — 提供了模组编辑 SDK 与加载框架，支撑征服胜分、精英兵与地图出生点等可选资源插件。
+
+- **所有社区贡献者与测试玩家** — 感谢每一位参与逆向分析、代码协作、实机日志回传、问题排查与体验反馈的朋友。
+
+---
 
 ## 许可证
 
