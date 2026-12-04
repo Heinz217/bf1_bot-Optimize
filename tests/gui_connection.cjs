@@ -72,7 +72,7 @@ function page(serve = () => undefined, protocol = "http:") {
   });
   const run = code => vm.runInContext(code, context);
   run(source);
-  run("const readPanelLogs = refreshAppLogs");
+  run("const readPanelLogs = refreshAppLogs, renderPermissionMatrix = renderWeaponMatrix");
   run("renderPresets = renderAllControls = renderWeaponMatrix = renderNavBadges = () => {}");
   run("refreshAppLogs = refreshLaunchOptions = async () => {}; toast = msg => messages.push(msg)");
   return {
@@ -102,6 +102,36 @@ test("bootstrap recovers on the same page and binds each write button once", asy
   assert.equal(ui.element("globalBanner").classList.contains("hidden"), true);
   ui.assertWritesDisabled(false);
   for (const id of writeButtons) assert.equal(ui.element(id).listeners.get("click").length, 1);
+});
+
+test("the heavy MG shortcut respects the fixed weapon master switch", async () => {
+  const ui = page();
+  await ui.start();
+  const mg = ui.element("btnToggleHeavyMg"), matrix = ui.element("weaponMatrix");
+  matrix.querySelectorAll = () => [];
+  ui.element("btnToggleBanMortar").setAttribute = () => {};
+  ui.run(`
+    app.config = {
+      modules: {fixed_weapons: {enabled: false, allow_heavy_mg: true}, mortar_nerf: {},
+                grenades: {}, support: {}, vehicle_crew: {}, autoboard: {}},
+      spot: {}, mod_config: {bots_switches: {}}
+    };
+    renderAllModuleGrids = renderPermissionMatrix;
+    schedulePreview = () => {};
+    renderPermissionMatrix();
+  `);
+  assert.equal(mg.disabled, true);
+  await ui.click("btnToggleHeavyMg");
+  assert.equal(ui.run("app.config.modules.fixed_weapons.enabled"), false);
+  assert.equal(ui.run("app.config.modules.fixed_weapons.allow_heavy_mg"), true);
+  assert.match(matrix.innerHTML, /固定炮位<\/span>\s*<span class="matrix-state">禁止上座/);
+  ui.run("app.config.modules.fixed_weapons.enabled = true; renderPermissionMatrix()");
+  assert.equal(mg.disabled, false);
+  await ui.click("btnToggleHeavyMg");
+  assert.equal(ui.run("app.config.modules.fixed_weapons.enabled"), true);
+  assert.equal(ui.run("app.config.modules.fixed_weapons.allow_heavy_mg"), false);
+  assert.match(matrix.innerHTML, /定点重机枪 MG<\/span>\s*<span class="matrix-state">禁止上座/);
+  assert.match(matrix.innerHTML, /固定炮位<\/span>\s*<span class="matrix-state">允许上座/);
 });
 
 test("an edit invalidates all write buttons immediately and late previews cannot overwrite it", async () => {

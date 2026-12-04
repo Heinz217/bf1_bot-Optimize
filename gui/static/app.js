@@ -899,9 +899,9 @@ function renderWeaponMatrix() {
       name: "定点重机枪 MG",
       stateClass: mgAllowed ? "state-active" : "state-banned",
       stateText: mgAllowed ? "允许上座" : "禁止上座",
-      detail: m.fixed_weapons.enabled
+      detail: mgAllowed
         ? `接近 ${m.fixed_weapons.no_target_approach_m}m · 维持 ${m.fixed_weapons.standby_hold_m}m`
-        : "定点武器模块已关闭",
+        : m.fixed_weapons.enabled ? "其他固定炮位允许上座" : "定点武器模块已关闭",
       targetCard: "card-mod-fixed_weapons",
       tab: "weapons",
     },

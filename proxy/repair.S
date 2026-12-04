@@ -163,6 +163,21 @@ begin soldier_damage
     jmp [rip+r2_soldier_damage_slots+16]
 slots soldier_damage,3
 
+/* The stock mortar tick has just observed a magazine decrease and logged it.
+   RBP points to its weapon snapshot, with the deployed model at RBP+0x340. */
+begin mortar_assets
+    save
+    mov ecx,r13d
+    mov rdx,rbx
+    mov r8,rbp
+    lea r9,[rbp+0x340]
+    call [rip+r2_mortar_assets_slots]
+    restore
+    mov ecx,[rbp+0x24]
+    mov rax,[rbp+0x10]
+    jmp [rip+r2_mortar_assets_slots+8]
+slots mortar_assets,2
+
 begin supply_begin
     save
     mov rcx,r14

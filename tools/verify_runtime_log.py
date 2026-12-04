@@ -3,6 +3,7 @@ import os
 import re
 import sys
 from collections import Counter
+from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 
@@ -27,6 +28,113 @@ MOVEMENT = set("""operations_retreat_phase_begin operations_retreat_phase_end na
 frontline_task_invalidated navigation_stuck infantry_obstruction_probe vault_candidate vault_native_accepted vault_result
 route_local_recovery_begin route_local_recovery_result corridor_path_suspended alpha_infantry_spawn_actual""".split())
 SWITCH_MS = 30000
+MORTAR_MODEL = "gameplay/gadgets/support/mortar/mortar_deployed_he"
+MORTAR_WINDOW_MS = 15000  # Stock Mortar_Projectile_Frag.TimeToLive is 15 seconds.
+MORTAR_EVENTS = {"mortar_seat_entered", "mortar_seat_exit", "mortar_deploy_begin", "mortar_native_shot",
+                 "mortar_impact_assets", "native_damage", "native_vehicle_damage", "alpha_infantry_spawn_actual",
+                 "vehicle_native_enter", "bots_level", "sparta_level_loaded_ready", "native_round_phase"}
+MORTAR_BINDINGS = {"stock": "原版路径", "other_shell": "其他炮弹", "no_blueprint": "缺蓝图", "data_mismatch": "蓝图与炮弹数据不符",
+                   "no_explosion": "缺爆炸数据", "disabled": "爆炸数据停用", "no_effect": "缺效果引用",
+                   "other_effect": "其他效果", "unreadable": "无法读取", "unchecked": "未核验"}
+
+
+def entity_id(value):
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value or ""):
+        return None
+    address = int(value, 16)
+    return address if 0 < address < 0xffffffffffffffff else None
+
+
+class MortarEvidence:
+    """Associate health records with a firing seat and its latest recorded target."""
+
+    def __init__(self):
+        self.seats = {}
+        self.shots = {}
+        self.round = None
+
+    def clear(self):
+        self.seats.clear()
+        self.shots.clear()
+        self.round = None
+
+    def observe(self, ms, event, data, count):
+        if event == "mortar_impact_assets":
+            count["mortar_asset_rows"] += 1
+        if event in ("bots_level", "sparta_level_loaded_ready"):
+            self.clear()
+            return
+        if event == "native_round_phase":
+            phase = data.get("entity"), data.get("generation"), data.get("phase")
+            if phase != self.round:
+                self.clear()
+                self.round = phase
+            return
+        bot = data.get("index", data.get("shooter"))
+        if not bot or len(bot) > 3 or not bot.isascii() or not bot.isdecimal():
+            return
+        if event in ("mortar_seat_entered", "mortar_seat_exit", "mortar_deploy_begin", "alpha_infantry_spawn_actual"):
+            self.seats.pop(bot, None)
+            self.shots.pop(bot, None)
+            entity = entity_id(data.get("entity"))
+            if (event == "mortar_seat_entered" and entity and data.get("seat") == "0"
+                    and data.get("model", "").lower() == MORTAR_MODEL):
+                self.seats[bot] = entity, ms
+            return
+        seat = self.seats.get(bot)
+        if not seat or seat[1] > ms:
+            return
+        entity = seat[0]
+        if event == "vehicle_native_enter":
+            if data.get("confirmed") == "1" and entity_id(data.get("entity")) != entity:
+                self.seats.pop(bot)
+                self.shots.pop(bot, None)
+            return
+        if event == "mortar_native_shot":
+            self.shots.pop(bot, None)
+            before, after = data.get("ammo_before", ""), data.get("ammo_after", "")
+            target = entity_id(data.get("target"))
+            if (target and data.get("kind") in ("0", "1") and len(before) <= 10 and len(after) <= 10
+                    and before.isdecimal() and after.isdecimal()
+                    and int(before) > int(after)):
+                self.shots[bot] = dict(ms=ms, kind=data["kind"], target=target, rounds=data.get("rounds"), local=None)
+            return
+        shot = self.shots.get(bot)
+        if event == "mortar_impact_assets":
+            if entity_id(data.get("entity")) == entity:
+                count["mortar_asset_samples"] += 1
+                for field in ("shell", "impact", "dud"):
+                    status = data.get(field)
+                    count[f"mortar_{field}_{status if status in MORTAR_BINDINGS else 'unreadable'}"] += 1
+                role = data.get("target_role")
+                if (shot and shot["local"] is None and shot["kind"] == "0" and 0 <= ms - shot["ms"] <= MORTAR_WINDOW_MS and shot["rounds"]
+                        and shot["rounds"] == data.get("rounds") and shot["target"] == entity_id(data.get("target"))
+                        and role in ("local_soldier", "other_soldier")):
+                    shot["local"] = role == "local_soldier"
+                    count["mortar_soldier_identity_samples"] += 1
+                    count["mortar_local_soldier_targets"] += shot["local"]
+            return
+        if not shot or not 0 <= ms - shot["ms"] <= MORTAR_WINDOW_MS:
+            return
+        if self.round and self.round[1] and data.get("generation", self.round[1]) != self.round[1]:
+            return
+        vehicle = event == "native_vehicle_damage"
+        if (shot["kind"] != ("1" if vehicle else "0") or
+                entity_id(data.get("attacker_vehicle" if vehicle else "shooter_vehicle")) != entity or
+                entity_id(data.get("target" if vehicle else "victim_body")) != shot["target"]):
+            return
+        try:
+            flags = int(data["flags"], 0)
+            before, after = float(data["before"]), float(data["after"])
+        except (KeyError, ValueError):
+            return
+        # The upstream cavalry observer at 0x13c2ba..0x13c373 names bit 2
+        # of the original DamageInfo flags "explosive".
+        if flags >= 0 and flags & 4 and isfinite(before) and isfinite(after) and before > 0 and before > after:
+            count["mortar_target_vehicle_damage" if vehicle else "mortar_target_soldier_damage"] += 1
+            if shot["local"]:
+                count["mortar_local_soldier_damage"] += 1
+
 
 def proxy_build_info(line):
     """Read current release fields and the older (build N / vX.Y) attachment."""
@@ -64,6 +172,7 @@ def family(model):
 
 def read_log(lines, extra=None, movement=None, air_deployment=None):
     counts, plans, active, models, bots = Counter(), [], {}, {}, set()
+    mortar = MortarEvidence() if extra is not None else None
     last = start = None
     air = None
     match = 1
@@ -77,6 +186,8 @@ def read_log(lines, extra=None, movement=None, air_deployment=None):
         if movement is not None and (event in MOVEMENT or event == "sparta_level_unload_cleanup"):
             movement.append((ms, event, dict(FIELDS.findall(line))))
         if event == "sparta_level_unload_cleanup":
+            if mortar is not None:
+                mortar.clear()
             air = None
             if start is not None:
                 played += max(0, ms-start)
@@ -104,13 +215,16 @@ def read_log(lines, extra=None, movement=None, air_deployment=None):
                     d = dict(FIELDS.findall(line))
                     if d.get("mode", "AirAssault0") != "AirAssault0" or d.get("map", air["map"]) != air["map"]:
                         air = None
-        if event not in BASE and event not in TELEMETRY and event not in ("support_begin", "vehicle_crew_request",
+        mortar_event = mortar is not None and event in MORTAR_EVENTS
+        if not mortar_event and event not in BASE and event not in TELEMETRY and event not in ("support_begin", "vehicle_crew_request",
                 "vehicle_occupancy_confirmed", "vehicle_crew_release", "vehicle_crew_delivery",
                 "native_vehicle_census", "setbot_command", "alpha_infantry_spawn_actual", "bots_spawn_requested"):
             continue
         d = dict(FIELDS.findall(line))
         if extra is not None:
             count, detail, objectives, points, ranges = extra
+            if mortar_event:
+                mortar.observe(ms, event, d, count)
             if event in TELEMETRY:
                 count[event] += 1
             if event == "mortar_deploy_begin":
@@ -298,6 +412,25 @@ def main(path):
         print(f"  {name}: {count[name]} ({rate})")
     caps = ", ".join(f"{k.rsplit('_',1)[1]} 席={v} 次" for k,v in sorted(count.items()) if k.startswith("mortar_limit_"))
     print(f"  迫击炮部署记录的队伍上限：{caps or '未见'}")
+    if count["mortar_native_shot"] or count["mortar_asset_rows"]:
+        print(f"  HE 炮位扣弹后 15 秒内，同一人机、炮位与最近目标的原生爆炸伤害掉血记录"
+              f"（步兵 {count['mortar_target_soldier_damage']} 条，载具 {count['mortar_target_vehicle_damage']} 条）。")
+        if count["mortar_soldier_identity_samples"]:
+            print(f"  已核对身份的步兵目标有 {count['mortar_soldier_identity_samples']} 条扣弹记录，"
+                  f"其中本地玩家 {count['mortar_local_soldier_targets']} 条，关联该玩家实际掉血 {count['mortar_local_soldier_damage']} 条。")
+        else:
+            print("  本日志未记录可核验的步兵目标身份，玩家本人是否掉血待确认。")
+        if count["mortar_asset_samples"]:
+            for field, label in (("shell", "炮弹蓝图"), ("impact", "正常弹着效果"), ("dud", "哑弹效果")):
+                counts_text = "，".join(f"{label_text} {count['mortar_'+field+'_'+status]}"
+                                       for status, label_text in MORTAR_BINDINGS.items() if count['mortar_'+field+'_'+status])
+                print(f"  炮位实际读取的{label}（{counts_text}）。")
+        unmatched_assets = count["mortar_asset_rows"] - count["mortar_asset_samples"]
+        if unmatched_assets:
+            print(f"  另有 {unmatched_assets} 条资源记录未能匹配已入座的 HE 炮位。")
+        if not count["mortar_asset_rows"]:
+            print("  此日志未记录炮位实际加载的炮弹和弹着效果引用。")
+        print("  日志按目标实体关联掉血，逐发命中和客户端特效播放仍需单独证据。")
     print(f"  存活 bot 就近补位确认：{len(detail)} 次")
     for line in detail:
         print("    " + line)

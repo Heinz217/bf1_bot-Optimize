@@ -121,15 +121,7 @@ static unsigned elite_config(bool enabled) {
 }
 
 static bool elite_read_name(Addr asset, char *path, size_t capacity) {
-  Addr name = spot_ptr(asset + 0x10);
-  for (size_t pos = 0; name && pos < capacity;) {
-    size_t n = 4096 - ((name + pos) & 4095);
-    if (n > capacity - pos) n = capacity - pos;
-    if (!spot_read(name + pos, path + pos, n)) return false;
-    if (memchr(path + pos, 0, n)) return true;
-    pos += n;
-  }
-  return false;
+  return read_game_string(spot_ptr(asset + 0x10), path, capacity);
 }
 
 static unsigned elite_type(Addr kit) {

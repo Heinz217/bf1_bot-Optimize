@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### 修复与诊断
+
+- 参数控制台支持断线后的同地址原页面「重试连接」，重连时保留未保存的修改并恢复部署校验，当前预览通过后即可再次保存或部署。
+- 关闭定点武器时，现已拦住旧版漏掉的两个入口，阻止人机走向已选炮位和直接部署到炮位。队友仍可补位普通载具。
+- 改进对局日志分析，能区分原生扣弹与同一高爆迫击炮对原目标确有爆炸掉血的记录，同时新增诊断，可识别已加载的炮弹以及普通爆炸、哑弹这两条效果引用。客户端最终是否播放爆炸仍需对局画面确认。
+- 打包前及 ZIP 验证时均会检查安装和配置台启动脚本的编码与 Windows 换行，以防止中文脚本在 Windows PowerShell 5.1 无法解析的情况进入后续发行包。
+
 ## [0.4.1] — 2026-12-04（正式版）
 
 正式包已公开并设为 GitHub `Latest`，可直接从 [v0.4.1 正式发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1) 下载完整 ZIP（`BF1BOT-AI-Patch-v0.4.1-win-x64.zip`）和同页校验文件 [`SHA256SUMS.txt`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/download/v0.4.1/SHA256SUMS.txt)。旧版 `v0.4.0` 自带更新器已通过 DryRun 验证可在线发现并校验该包（仅演练校验，未安装或修改游戏目录）。

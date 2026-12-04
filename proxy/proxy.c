@@ -177,12 +177,17 @@ static int load_patches(void) {
     return 0;
   }
   char line[1024];
-  bool first = true;
+  bool first = true, explicit_empty = false;
   while (fgets(line, sizeof(line), f)) {
     if (!strchr(line, '\n') && !feof(f)) goto bad_table;
     if (first && !strncmp(line, "\xef\xbb\xbf", 3)) memmove(line, line + 3, strlen(line + 3) + 1);
-    first = false;
     trim(line);
+    if (first) {
+      const char *zero = strstr(line, " / 0 entries:");
+      explicit_empty = !strncmp(line, "# Target BF1BOT ", 16) && zero &&
+                       !strcmp(zero, " / 0 entries: RVA | EXPECT | BYTES | WHY");
+      first = false;
+    }
     if (!line[0] || line[0] == '#' || line[0] == ';') continue;
     char *bar1 = strchr(line, '|');
     if (!bar1) goto bad_table;
@@ -219,7 +224,7 @@ static int load_patches(void) {
   if (ferror(f)) goto bad_table;
   fclose(f);
   plog("patches: loaded %d entries from adjacent bf1bot_patches.txt", g_npatch);
-  return g_npatch != 0;
+  return g_npatch != 0 || explicit_empty;
 bad_table:
   fclose(f);
   plog("invalid patch table near entry %d; nothing applied", g_npatch + 1);
@@ -494,6 +499,17 @@ static bool spot_read(Addr a, void *out, SIZE_T length) {
 static Addr spot_ptr(Addr a) {
   Addr v = 0;
   return spot_read(a, &v, sizeof(v)) ? v : 0;
+}
+/* Avoid probing an unreadable page beyond a short, terminated asset name. */
+static bool read_game_string(Addr name, char *path, size_t capacity) {
+  for (size_t pos = 0; name && pos < capacity;) {
+    size_t n = 4096 - ((name + pos) & 4095);
+    if (n > capacity - pos) n = capacity - pos;
+    if (!spot_read(name + pos, path + pos, n)) return false;
+    if (memchr(path + pos, 0, n)) return true;
+    pos += n;
+  }
+  return false;
 }
 static uint32_t spot_int(Addr a) {
   uint32_t v;
@@ -2356,6 +2372,7 @@ R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(weapon_filter); R2_DECL(weapon_verify);
 R2_DECL(player_menu_count); R2_DECL(player_menu_equipped);
 R2_DECL(soldier_damage);
+R2_DECL(mortar_assets);
 R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
 R2_DECL(bl9_kind); R2_DECL(bl9_limits); R2_DECL(bl9_input);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
@@ -2445,12 +2462,137 @@ static GameplayHook aa_pause_hook = {
   {MOD_TICK,0xeca360,0x84d4e},{0}
 };
 
+/* BF1OFFLINE's ProjectileEntityData.Explosion / BulletEntityData.DudExplosion
+   point to separate ExplosionEntityData records. Only read the extended
+   BulletEntityData layout for the primary shell of the known HE blueprint. */
+static const char *mortar_effect_binding(Addr projectile, unsigned field, const char *expected) {
+  Addr explosion, effect;
+  BYTE enabled;
+  char name[128];
+  if (!spot_read(projectile+field,&explosion,sizeof explosion)) return "unreadable";
+  if (!explosion) return "no_explosion";
+  if (!spot_read(explosion+0xcf,&enabled,sizeof enabled) ||
+      !spot_read(explosion+0x60,&effect,sizeof effect)) return "unreadable";
+  if (!enabled) return "disabled";
+  if (!effect) return "no_effect";
+  if (!elite_read_name(effect,name,sizeof name) || !name[0]) return "unreadable";
+  return !_stricmp(name,expected) ? "stock" : "other_effect";
+}
+
+/* 0x8e788 passes state+0x18 to 0xa5ba0, which separately checks the
+   ServerPlayer and its current soldier. A non-bot victim index alone cannot
+   identify the local player. */
+static const char *mortar_target_role(const BYTE *state) {
+  unsigned kind;
+  Addr player, target;
+  memcpy(&kind,state+0x3c,sizeof kind);
+  if (kind!=0) return kind==1 ? "vehicle" : "unknown";
+  memcpy(&player,state+0x18,sizeof player);
+  memcpy(&target,state+0x20,sizeof target);
+  Addr game=spot_ptr(repair_mod+0xeca360), local=spot_ptr(repair_mod+MOD_LOCAL_ID);
+  if (!game || !local || !player || !target || (local>>8)==(UINT64_C(0x4246314400000000)>>8) ||
+      spot_ptr(player)!=game+PLAYER_VT || spot_ptr(player+0x1d18)!=target || spot_ptr(target)!=game+SOLDIER_VT)
+    return "unknown";
+  Addr identity=spot_ptr(player+0x38);
+  if (!identity) return "unknown";
+  return identity==local ? "local_soldier" : "other_soldier";
+}
+
+static void mortar_impact_assets(unsigned bot, const BYTE *state, const BYTE *snapshot, const char *model) {
+  if (_stricmp(model,"Gameplay/Gadgets/Support/Mortar/Mortar_Deployed_HE")) return;
+  /* 0x103865..0x1039ad saves the validated runtime weapon and the exact
+     ProjectileData used for its solver in the mortar tick's snapshot. */
+  Addr weapon, projectile;
+  memcpy(&weapon,snapshot+0x10,sizeof weapon);
+  memcpy(&projectile,snapshot+0x18,sizeof projectile);
+  Addr primary=spot_ptr(spot_ptr(weapon+0x130)+0x10);
+  Addr blueprint, object;
+  char name[128];
+  const char *shell="unreadable", *impact="unchecked", *dud="unchecked";
+  if (primary && spot_read(primary+0xf0,&blueprint,sizeof blueprint)) {
+    if (!blueprint) shell="no_blueprint";
+    else if (elite_read_name(blueprint,name,sizeof name) && name[0]) {
+      if (_stricmp(name,"Gameplay/Gadgets/Support/Mortar/Mortar_Projectile_Frag")) shell="other_shell";
+      else if (spot_read(blueprint+0x40,&object,sizeof object)) {
+        if (!object || object!=projectile) shell="data_mismatch";
+        else {
+          shell="stock";
+          impact=mortar_effect_binding(projectile,0xb8,"FX/Weapons/Grenades/FX_Grenade_AT");
+          dud=mortar_effect_binding(projectile,0x138,"FX/Weapons/Grenades/FX_Grenade_Frag_01");
+        }
+      }
+    }
+  }
+  Addr entity, target;
+  unsigned rounds;
+  memcpy(&entity,state+8,sizeof entity);
+  memcpy(&target,state+0x20,sizeof target);
+  memcpy(&rounds,state+0x64,sizeof rounds);
+  ((void (*)(const char *,...))(repair_mod+0xc57e0))(
+      "mortar_impact_assets index=%u entity=%p rounds=%u target=%p target_role=%s shell=%s impact=%s dud=%s",
+      bot,(void *)entity,rounds,(void *)target,mortar_target_role(state),shell,impact,dud);
+}
+
+static bool mortar_assets_active;
+static GameplayHook mortar_assets_hook = {
+  0x8e743,7,1,"\x8b\x4d\x24\x48\x8b\x45\x10",R2_VENEER(mortar_assets),(Addr)mortar_impact_assets,
+  {0x8e74a},{0}
+};
+
 /* The Verdun census identifies this exact vehicle blueprint. Wrecks, the
    scenery variant and other Xpack vehicles must keep their stock classes. */
 static bool is_bl9(const char *model) {
   return model && (*model=='X' || *model=='x') &&
          !_stricmp(model,"Xpack1/Gameplay/Vehicles/GBR_BL9/GBR_BL9");
 }
+
+enum { FIXED_ALLOW, FIXED_BLOCK_MG, FIXED_BLOCK_ALL };
+static unsigned fixed_seat_policy;
+static bool fixed_seat_active;
+
+/* These two instruction choices are the existing GUI switches, including in
+   installations with an older patch table and no additional INI settings. */
+static unsigned fixed_seat_settings(Addr mod) {
+  if (!spot_bytes(mod+0x6ce92,"\xe9\xe9\xab\x1b\x00",5)) return FIXED_BLOCK_ALL;
+  if (!spot_bytes(mod+0x6cc15,"\x83\xf9\x02",3)) return FIXED_BLOCK_MG;
+  return FIXED_ALLOW;
+}
+
+static bool fixed_seat_blocked(const char *model) {
+  if (fixed_seat_policy==FIXED_ALLOW) return false;
+  unsigned kind=((unsigned (*)(const char *))(repair_mod+MOD_FIXED_KIND))(model);
+  return kind==3 || (fixed_seat_policy==FIXED_BLOCK_ALL &&
+                     (kind==1 || kind==2 || is_bl9(model)));
+}
+
+typedef BYTE (*VehicleSnapshot)(Addr,CrewSnapshot *);
+
+/* Both stock on-foot paths require a fresh snapshot before any navigation,
+   side-seat handoff or native entry, even when the target is already cached. */
+static BYTE fixed_board_snapshot(Addr entity,CrewSnapshot *out) {
+  return ((VehicleSnapshot)(repair_mod+MOD_VEHICLE))(entity,out) && !fixed_seat_blocked(out->model);
+}
+
+/* The crew planner reads the model at entity->data+0x1d8. Its cached request
+   and post-spawn correction use the same seat-array field at entity+0x1c0.
+   Crew deployment does not require the world transform of a foot target. */
+static Addr fixed_crew_seats(Addr array_field) {
+  Addr seats=((CrewRead)(repair_mod+0x413e0))(array_field);
+  if (!seats) return 0;
+  Addr data=spot_ptr(array_field-0x1c0+0x30);
+  char model[sizeof(((CrewSnapshot *)0)->model)];
+  if (read_game_string(spot_ptr(data+0x1d8),model,sizeof(model)) && fixed_seat_blocked(model)) return 0;
+  return seats;
+}
+
+static GameplayHook fixed_seat_hooks[] = {
+  {0x6cba3,5,1,"\xe8\xb8\x74\x09\x00",R2_VENEER(p1_call),(Addr)fixed_board_snapshot,{0x6cba8},{0}},
+  {0x6cf24,5,1,"\xe8\x37\x71\x09\x00",R2_VENEER(p1_call),(Addr)fixed_board_snapshot,{0x6cf29},{0}},
+  {0x7d495,5,1,"\xe8\x46\x3f\xfc\xff",R2_VENEER(p1_call),(Addr)fixed_crew_seats,{0x7d49a},{0}},
+  {0xefe57,5,1,"\xe8\x84\x15\xf5\xff",R2_VENEER(p1_call),(Addr)fixed_crew_seats,{0xefe5c},{0}},
+  {0xeb651,5,1,"\xe8\x8a\x5d\xf5\xff",R2_VENEER(p1_call),(Addr)fixed_crew_seats,{0xeb656},{0}}
+};
+#define FIXED_SEAT_NHOOK (sizeof(fixed_seat_hooks)/sizeof(*fixed_seat_hooks))
 
 /* The mod's mortar seat publishes world-space aim into its own bot input row
    after applying the mounted controller (0x8ed45). AimArtillery uses the same
@@ -2620,7 +2762,9 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
   if (bl9_active) gameplay_watchdog(bl9_hooks,BL9_NHOOK,1,"bl9_howitzer");
+  if (fixed_seat_active) gameplay_watchdog(fixed_seat_hooks,FIXED_SEAT_NHOOK,1,"fixed_weapon_seats");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
+  if (mortar_assets_active) gameplay_watchdog(&mortar_assets_hook,1,1,"mortar_impact_assets");
   if (crate_active) gameplay_watchdog(crate_hooks,CRATE_NHOOK,1,"ammo_crate");
   if (soldier_damage_active) gameplay_watchdog(&soldier_damage_hook,1,1,"soldier_damage");
   if (loadout_mask) gameplay_watchdog(loadout_hooks,LOADOUT_NHOOK,loadout_mask,"bot_loadout");
@@ -3079,9 +3223,16 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
   if (aa_pause_ticks>31) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
+  mortar_assets_active=gameplay_install((Addr)m,1,&mortar_assets_hook,1,"mortar_impact_assets");
   if (GetPrivateProfileIntW(L"vehicles",L"enable_bl9_howitzer",1,g_tweakpath)==1) {
     bl9_active=gameplay_install((Addr)m,1,bl9_hooks,BL9_NHOOK,"bl9_howitzer");
     if (!bl9_active) plog("bl9_howitzer unavailable");
+  }
+  fixed_seat_policy=fixed_seat_settings((Addr)m);
+  if (fixed_seat_policy!=FIXED_ALLOW) {
+    fixed_seat_active=gameplay_install((Addr)m,1,fixed_seat_hooks,FIXED_SEAT_NHOOK,"fixed_weapon_seats");
+    plog("fixed_weapon_seats policy=%s installed=%d",
+         fixed_seat_policy==FIXED_BLOCK_ALL ? "block_all" : "block_heavy_mg",fixed_seat_active);
   }
 
   p1_mod=(Addr)m;
