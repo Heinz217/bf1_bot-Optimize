@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.5.0-beta.1] — 2026-12-04（公开测试版）
+
+### 新功能
+
+- 配置台「启动选项」自动发现并校验第三方或自定义 Frosty `ModData/<方案名>`，显示启动命令和检测到的模组。支持没有 `Patch/mods.json` 但目录布局有效的 Frosty Editor 方案；所选方案缺失或无效时会提示原因并阻止启动，不会静默回退原版。
+- 配置台和 `启动离线游戏.bat` 共用已保存的启动方案；切换人机精英兵开关或更新补丁包时保留自定义方案选择。
+
+### 兼容性
+
+- 配置格式仍为 `config_schema=1`；0.x Public Beta 阶段的功能与配置兼容性仍可能调整。
+- `v0.4.2-beta.1` 和 `v0.4.1` 用户可通过 beta 渠道升级；Stable 渠道仍推荐下载 [`v0.4.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1)。
+
 ## [0.4.2-beta.1] — 2026-12-04（公开测试版）
 
 ### 修复与诊断

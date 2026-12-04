@@ -8,7 +8,7 @@
 ![AI-Assisted](https://img.shields.io/badge/developed%20with-AI%20assistance-purple)
 
 > **重要说明**
-> - 本源码与标签 `v0.4.2-beta.1` 属于 Public Beta 渠道，0.x 阶段的功能与配置兼容性仍可能调整，当前正式推荐下载仍是 [v0.4.1 正式版](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1)。
+> - 本源码与标签 `v0.5.0-beta.1` 属于 Public Beta 渠道，0.x 阶段的功能与配置兼容性仍可能调整，当前正式推荐下载仍是 [v0.4.1 正式版](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1)。
 > - **不含游戏本体与闭源模组**：本仓库与发行包**不包含**《战地 1》任何游戏文件、原版闭源模组（`BF1BOT_3779779 Pre-Alpha v0.3`，作者 `Misaka_Mikoto_01`）或预编译二进制。
 > - **AI 辅助编写声明**：本项目由维护者负责需求规划、架构决策与实机验证，代码实现、逆向整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
 
@@ -56,7 +56,9 @@
 1. 完全退出游戏（含 `BF1OFFLINE.exe` 及控制台窗口）。
 2. 从 [v0.4.1 正式发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1) 下载完整 ZIP（`BF1BOT-AI-Patch-v0.4.1-win-x64.zip`）和同页校验文件 `SHA256SUMS.txt`，核对整包 SHA-256 后**完整解压**到任意本地目录（勿在压缩包预览窗口中直接双击）。
 3. 双击 `一键安装.bat`：自动定位游戏目录、将原版 `dinput8.dll` 安全改名为 `bf1bot.dll`、备份旧配置、复制核心文件并执行 SHA-256 复核（升级时保留自定义补丁表与 INI）。
-4. 双击解压目录中的 `启动离线游戏.bat` 启动游戏（启用精英兵或凡尔登方案时会自动加载对应的已应用 Frosty 方案）。
+4. 双击解压目录中的 `启动离线游戏.bat`，使用配置台保存的方案启动游戏。
+
+已在 Frosty 应用第三方方案时，可在配置台「启动选项」选择自动发现的 `ModData` 方案；`启动离线游戏.bat` 会沿用所选方案。
 
 ### 更新与历史版本迁移
 > 已安装 `v0.4.0` 或带 `一键更新-本地包.bat` 和 `一键检查更新.bat` 的规范版 `v0.4.0-beta.1`，均可用本地包更新或直接在线更新至 `v0.4.1`（beta 渠道更新器允许选择版本更高的正式版）。规范版 `v0.4.0-alpha.9` 至 `v0.4.0-alpha.14` 支持在线更新，`v0.4.0-alpha.15` 和 `v0.4.0-alpha.16` 另支持本地包更新。`v0.3.0-beta.1` 或使用历史 3.x/12.x 旧编号的用户，推荐手动下载规范完整 ZIP 与同页 `SHA256SUMS.txt`，核对后完成首次迁移，之后即可一键更新。
