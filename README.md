@@ -8,7 +8,7 @@
 ![AI-Assisted](https://img.shields.io/badge/developed%20with-AI%20assistance-purple)
 
 > **重要说明**
-> - **Public Beta 状态**：本项目处于公开测试阶段，功能与配置兼容性仍可能调整，更新前建议备份现有配置。唯一项目发行号见根目录 [`VERSION`](VERSION)（当前开发目标为 `0.4.0-beta.1` 待发布，公开测试版 [`v0.3.0-beta.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 仍可供下载）。
+> - **Public Beta 状态**：本项目处于公开测试阶段，功能与配置兼容性仍可能调整，更新前建议备份现有配置。唯一项目发行号见根目录 [`VERSION`](VERSION)（[`v0.4.0-beta.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-beta.1) 已公开，是目前推荐下载的 Public Beta）。
 > - **不含游戏本体与闭源模组**：本仓库与发行包**不包含**《战地 1》任何游戏文件、原版闭源模组（`BF1BOT_3779779 Pre-Alpha v0.3`，作者 `Misaka_Mikoto_01`）或预编译二进制。
 > - **AI 辅助编写声明**：本项目由维护者负责需求规划、架构决策与实机验证，代码实现、逆向整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
 
@@ -54,12 +54,12 @@
 
 ### 方式一：一键安装与启动（推荐）
 1. 完全退出游戏（含 `BF1OFFLINE.exe` 及控制台窗口）。
-2. 前往已公开发布的 [v0.3.0-beta.1（Public Beta）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.3.0-beta.1) 下载完整 ZIP 与同页 `SHA256SUMS.txt`，核对整包 SHA-256 后**完整解压**到任意本地目录（勿在压缩包预览窗口中直接双击）。
+2. 前往已公开发布且目前推荐的 [v0.4.0-beta.1（Public Beta）](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-beta.1) 下载完整 ZIP 与同页 `SHA256SUMS.txt`，核对整包 SHA-256 后**完整解压**到任意本地目录（勿在压缩包预览窗口中直接双击）。
 3. 双击 `一键安装.bat`：自动定位游戏目录、将原版 `dinput8.dll` 安全改名为 `bf1bot.dll`、备份旧配置、复制核心文件并执行 SHA-256 复核（升级时保留自定义补丁表与 INI）。
 4. 双击解压目录中的 `启动离线游戏.bat` 启动游戏（启用精英兵或凡尔登方案时会自动加载对应的已应用 Frosty 方案）。
 
 ### 更新与历史版本迁移
-> 内置一键更新器属于 `0.4.0-beta.1` 新特性，仅在新版本正式发布后的新包中可用；已发布的 `v0.3.0-beta.1` 旧包及历史 `release/12.4` 旁线均需在 `v0.4.0-beta.1` 正式发布后手动下载完整 ZIP 与同页 `SHA256SUMS.txt` 完成首次迁移（切勿用旧旁线脚本查找 beta 版本）。
+> `v0.3.0-beta.1` 和仍使用旧编号的 `release/12.4` 旁线首次迁移至 `v0.4.0-beta.1` 时，可手动下载完整 ZIP 与同页 `SHA256SUMS.txt`，核对后安装；规范版 `v0.4.0-alpha.9` 至 `v0.4.0-alpha.14` 支持在线更新，`v0.4.0-alpha.15` 和 `v0.4.0-alpha.16` 另支持本地包更新。
 
 - **在线检查更新（新包）**：双击 `一键检查更新.bat`。优先直连 GitHub，失败时可按 `scripts/update_mirrors.txt` 的 `[api]` / `[download]` 回退至 HTTPS 镜像；镜像仅用于发现或传输，安装前强制核对官方 GitHub API 哈希或官方 `SHA256SUMS.txt`。支持 `-NoMirror`（仅直连）与 `-CheckOnly`（仅检查）。
 - **本地包离线更新（新包）**：将官方完整 ZIP 与同页 `SHA256SUMS.txt` 放入同一目录，双击 `一键更新-本地包.bat`（或直接将 ZIP 拖到脚本上），校验通过后自动备份并安装。
@@ -196,7 +196,7 @@ bf1_bot-Optimize/
 - [历史发布标签索引（release/12.4 旁线对照）](docs/发布约定.md)
 - [逆向与验证记录（v3.3）](docs/逆向与验证-v3.3.md) · [部署说明（v3.4 历史归档）](docs/部署说明.md)
 
-> **版本编号说明**：原主线旧开发编号止于 `v3.5-r3`，之后切换为 SemVer 2.0.0 Public Beta（`v0.3.0-beta.1` 起），完整保留全部功能而非回退；平行旁线 `release/12.4` 留存的历史标签（`v12.4.0–7`、`v3.5-r4–11`、`v3.6.0–15`，GitHub Latest 目前仍指向 `v3.6.14`）原样保留，详见 [docs/版本管理与发行.md](docs/版本管理与发行.md) 与 [docs/发布约定.md](docs/发布约定.md)。
+> **版本编号说明**：原主线旧开发编号止于 `v3.5-r3`，之后切换为 SemVer 2.0.0 Public Beta（`v0.3.0-beta.1` 起），完整保留全部功能而非回退；平行旁线 `release/12.4` 使用旧编号（`v12.4.0–7`、`v3.5-r4–11`、`v3.6.0–15`）的 Release 已归档并从公开发布列表中移除，其中原 `v3.6.0–15` 对应规范 `v0.4.0-alpha.1` 至 `v0.4.0-alpha.16`，详见 [docs/版本管理与发行.md](docs/版本管理与发行.md) 与 [docs/发布约定.md](docs/发布约定.md)。
 
 ---
 
