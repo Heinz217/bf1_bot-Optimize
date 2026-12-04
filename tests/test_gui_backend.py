@@ -107,35 +107,44 @@ class CompilerTests(unittest.TestCase):
                 write_text(patch / "mods.json", json.dumps([{"name": mod}]))
             self.assertTrue(engine.launch_profile_status(game, "elite")["ready"])
             self.assertEqual(engine.launch_args(game, profile="elite"),
-                             '-dataPath "ModData/' + engine.ELITE_AI_PROFILE + '"')
+                             '-dataPath "ModData/BF1Bot-Elite-AI-PostSpawn"')
             self.assertEqual(engine.launch_args(game, profile="frontline"),
                              '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
             self.assertEqual(engine.launch_args(game, frontline=True),
                              '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
             self.assertEqual(engine.launch_args(game, frontline=False), "")
 
-    def test_elite_launch_never_uses_custom_data_path(self):
-        """启动参数恒定为空：无论 ini 写什么、ModData 方案是否存在。"""
+    def test_elite_launch_rejects_old_or_player_profiles_and_requires_frontline(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
-            self.assertEqual(engine.elite_launch_args(game), "")
-            for bots, player in ((True, False), (False, True), (True, True)):
-                cfg = engine.normalize_config({"elite_kits": {"enabled": bots, "player_enabled": player}})
-                self.assertEqual(cfg["elite_kits"]["enabled"], bots)
-                self.assertFalse(cfg["elite_kits"]["player_enabled"])
-                written = engine.update_tweaks("", cfg)
-                self.assertIn("enabled=" + ("1" if bots else "0"), written)
-                self.assertNotIn("player_enabled=1", written)
-                write_text(game / engine.TWEAK_FILE, written)
-                name = "BF1Bot-Elite-Player" if player else "BF1Bot-Elite-AI"
+            def scheme(name, *mods):
                 patch = game / "ModData" / name / "Patch"
                 patch.mkdir(parents=True, exist_ok=True)
                 (patch / "layout.toc").touch()
-                write_text(patch / "mods.json", json.dumps([{"name": "BF1 Bot Elite Deployment"}]))
-                self.assertEqual(engine.elite_launch_args(game), "")
-            # 手写 ini 直接开启也不会带 -dataPath。
-            write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\nplayer_enabled=1\n")
+                write_text(patch / "mods.json", json.dumps([{"name": mod} for mod in mods]))
+
+            scheme("BF1Bot-Elite-AI", engine.ELITE_MOD)
+            self.assertFalse(engine.launch_profile_status(game, "elite")["ready"])
+            scheme(engine.ELITE_AI_PROFILE, engine.ELITE_MOD, "BF1 Player Elite Menu")
+            with self.assertRaisesRegex(engine.ConfigError, "玩家精英兵菜单"):
+                engine.launch_args(game, profile="elite")
+            combined = "BF1Bot-Elite-AI-PostSpawn-Frontline"
+            scheme(combined, engine.ELITE_MOD)
+            with self.assertRaisesRegex(engine.ConfigError, engine.FRONTLINE_MOD):
+                engine.launch_args(game, profile="elite-frontline")
+            scheme(combined, engine.ELITE_MOD, engine.FRONTLINE_MOD)
+            self.assertEqual(engine.launch_args(game, profile="elite-frontline"),
+                             '-dataPath "ModData/BF1Bot-Elite-AI-PostSpawn-Frontline"')
             self.assertEqual(engine.elite_launch_args(game), "")
+
+    def test_legacy_player_setting_is_ignored_and_disabled_in_ini(self):
+        cfg = engine.normalize_config({"elite_kits": {"enabled": True, "player_enabled": True}})
+        self.assertTrue(cfg["elite_kits"]["enabled"])
+        self.assertNotIn("player_enabled", cfg["elite_kits"])
+        self.assertNotIn("player_enabled", engine.get_schema()["default_config"]["elite_kits"])
+        written = engine.update_tweaks("[elite_kits]\nplayer_enabled=1\n", cfg)
+        self.assertIn("player_enabled=0", written)
+        self.assertNotIn("player_enabled=1", written)
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
@@ -163,6 +172,16 @@ class CompilerTests(unittest.TestCase):
             self.assertIn("Prefer_VCache_Or_PCores = auto ; keep", reset)
             engine.rollback_backup(root, result["backup_id"])
             self.assertEqual(path.read_bytes(), initial)
+
+    def test_combat_sight_round_trip(self):
+        result = self.round_trip({"rules": {"shotgun_reaction_ms": 400, "smoke_sight": True}})
+        tweaks = result["files"][engine.TWEAK_FILE]
+        self.assertIn("shotgun_reaction_ms=400", tweaks)
+        self.assertIn("smoke_sight=1", tweaks)
+        reset = engine.update_tweaks(tweaks, engine.default_config())
+        self.assertIn("shotgun_reaction_ms=0", reset)
+        self.assertIn("smoke_sight=0", reset)
+        self.assertFalse(engine.preview_config({"rules": {"shotgun_reaction_ms": 801}})["valid"])
 
     def test_infantry_restrictions_round_trip(self):
         rules = {"ban_scout": True, "banned_weapons": "RemingtonM10, U_M1911", "soldier_damage_percent": 200}

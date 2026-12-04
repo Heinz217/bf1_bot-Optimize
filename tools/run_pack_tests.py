@@ -7,11 +7,10 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
-from pack_release import CONQUEST_PLUGIN, ELITE_PLUGIN, GUI_FILES
+from pack_release import CONQUEST_PLUGIN, ELITE_MOD, ELITE_PLUGIN, GUI_FILES
 
 INSTALL = "一键安装.bat"
 UNINSTALL = "一键卸载还原.bat"
-ELITE_MODS = ("Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod", "Frosty/Mods/BF1-Player-Elite-Menu.fbmod")
 FILES = "dinput8.dll", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini"
 ORIGINAL = bytearray(7_498_780)
 struct.pack_into("<H", ORIGINAL, 0, 0x5A4D)
@@ -50,18 +49,15 @@ def main():
         root = Path(workspace)
         package = z.namelist()[0].split("/")[0]
         archive_entries = set(z.namelist())
-        for plugin in (CONQUEST_PLUGIN, ELITE_PLUGIN):
-            if f"{package}/{plugin}" in archive_entries:
-                names.add(plugin)
-        elite_mod_entries = {f"{package}/{mod}" for mod in ELITE_MODS}
-        if elite_mod_entries <= archive_entries:
-            names.update(ELITE_MODS)
+        for entry in (CONQUEST_PLUGIN, ELITE_PLUGIN, ELITE_MOD):
+            if f"{package}/{entry}" in archive_entries:
+                names.add(entry)
         assert re.fullmatch(r"BF1BOT-AI-Patch-[0-9A-Za-z.\-]+", package), package
         assert sorted(z.namelist()) == sorted(f"{package}/{n}" for n in names)
         assert z.testzip() is None
         for member in z.infolist():
             data = z.read(member)
-            is_elite_mod = member.filename in elite_mod_entries
+            is_elite_mod = member.filename == f"{package}/{ELITE_MOD}"
             assert member.file_size < (5_000_000 if is_elite_mod else 500_000), member.filename
             if member.filename == f"{package}/gui/engine.py":
                 # These are standard toolchain discovery paths shipped in the configurator.

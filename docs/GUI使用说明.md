@@ -69,6 +69,7 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
   | `spot_bot_cooldown_ms` | `6000` | `1000..30000` | 单个人机标记冷却（毫秒） |
   | `spot_target_cooldown_ms` | `7500` | `1000..30000` | 同一目标重复标记冷却（毫秒） |
   > 提示：如果修改了除 `enable_auto_spot` 之外的距离/冷却参数，请使用 MSYS2 ucrt64 重新运行 `proxy\build.ps1` 编译新版 `proxy\dinput8.dll` 并部署到游戏目录，旧版 DLL 只读取 `enable_auto_spot`。
+- **人机开火与烟雾**：打开「对局设置」，点「应用推荐 → 一键部署」，再重启游戏。推荐首枪反应窗为 **400 ms**：只影响 8 米内手持霰弹枪、刚发现你的步兵人机，设为 0 恢复原版。烟雾遮挡独立开关：步兵人机视线穿过手雷烟雾时，6 米内间歇盲射，超过 6 米停火。烟区按手雷落点估算。两项默认关闭，基于 [Battlefield Director v0.1.0](https://github.com/siilm/battlefield-director/tree/v0.1.0) 的原生开火与烟雾观测思路改写。
 - **原模组配置（`config.txt` / `[Bots]`）**：初始人机数量写 `[Bots] Count`（`0–255`），另有 **21 项原生 `[Bots]` 子开关**（含 `DefenderCounterattack`）（`Loadout` / `Spawn` / `Simulate` / `Navigate` / `Combat` / `Support` / `Grenades` / `Vehicles` / `VehicleDeploy` / `VehicleDrive` / `Aircraft` / `AircraftCombat` / `Cavalry` / `WaterTransport` / `Mortars` / `Behemoths` / `RandomClassRanks` / `GeometryProbe` / `VehicleProbe` / `BayonetCharge`），各项默认「保留原值」。仅在部署页勾选“同步更新 `config.txt`”时按需增量更新，原有注释与未知字段全部保留。
 - **防空炮强度（`bf1bot_tweaks.ini` / `[aircraft]`）**：人机操作定点防空炮对空射击时，每 32 个模拟 tick 停火的 tick 数（各炮位按人机编号错开）。**默认 24**（约削减 75% 持续火力），可调 `0-31`，`0` 为原版节奏。控制台「对局设置」页的「防空炮强度」折叠区可直接调整，部署时写入。
 - **对局模式（`MapList.txt`）**：模组**不读** `config.txt` 里的模式，离线服务端只从游戏目录的 `MapList.txt` 取模式（每行格式 `关卡路径;模式;重复次数`）。控制台选好模式后，部署时只替换每行第二段，关卡路径与重复次数原样保留；选「保留」时完全不碰该文件，回滚会一并还原。
@@ -116,19 +117,22 @@ python gui\server.py --port 18765 --game-dir "<BF1_GAME_DIR>"
 
 ---
 
-## 3. 精英兵部署（已下线，请勿启用）
+## 3. 人机精英兵
 
-控制台**已移除**精英兵部署的全部入口。原因如下（均经实机复现）：
+在「部署与备份 → 启动选项」勾选「人机精英兵」，点「一键部署」，再点「启动游戏」。控制台使用 Frosty 已生成的 `ModData/BF1Bot-Elite-AI-PostSpawn`；同时开启凡尔登末区出生点修正时，使用 `ModData/BF1Bot-Elite-AI-PostSpawn-Frontline`。
 
-1. 精英兵资源包会改写前端 `levels/frontend/soldierpresentationsublevel_networkregistry_win32`，也就是部署界面「能选哪些兵种」的注册表；
-2. 开启后进入人机局会在过场动画阶段被踢回主界面：补丁日志 `bot_loadout installed=4 mask=12`，`sparta_battle_started` 之后 1.7–2.5 秒卸图，整局没有 `native_round_phase`；
-3. 只开人机侧也会让部署界面停在「足够玩家就绪后开始回合」——回合计时其实在跑，但普通兵种同样点不了、聊天发不出去、换边无响应。
+方案缺失时，用新版 `BF1-Bot-Elite-Deploy.fbmod` 生成对应目录。组合方案还需要 `BF1-Verdun-Frontline.fbmod`。新版只给 bot 配装；玩家仍用原版兵种部署，控制台不会启动含旧玩家精英菜单的方案。
 
-控制台现在的强制措施：
+关闭时取消勾选并重新部署。凡尔登出生点修正会保留。
 
-- `GET /api/schema` 不再返回 `elite_kits`，前端也不再有卡片、导航副标题、`elite_classes` 控件与相关样式；
-- `engine._pin_elite()` 把 `enabled` / `player_enabled` 一律钉为 `False`，旧预设或历史 ini 都无法把它打开；
-- 部署时 `[elite_kits]` 被强制写成 `enabled=0` / `player_enabled=0`；
-- `engine.elite_launch_args()` 恒返回空串，启动游戏不再拼接 `-dataPath "ModData/BF1Bot-Elite-*"`。
+## 4. 多人机局卡顿
 
-`Frosty/Mods/` 下的 `BF1-Bot-Elite-Deploy.fbmod` 与 `Frosty/Plugins/BF1EliteDeploy.dll` 仅作留存，**请勿在 Frosty Mod Manager 中手动启用**。若旧版本里开启过精英兵，升级后点一次「一键部署」即可把 ini 写回关闭状态。
+CPU 调度先保持「自动」，别用总占用率判断是否锁核。日志里 `allowed_lps` 等于 `system_lps`，说明进程的亲和性没限制它可用的逻辑核心。
+
+如果镜头转动掉帧、GPU 经常接近满载，先在游戏「选项 → 影像 → 进阶」把帧率限制设为 60 FPS，用同一地图、同一人机数量重试；不要同时改画质。如果画面帧率正常但全场角色一起顿住，看对应 `reports/runtime_*.log` 的 `server_health measured_hz` 是否明显低于 60。两种情况分别看客户端帧时间和本地服务器 tick，别用强制绑核处理。
+
+## 5. 行动模式防守补位（试验）
+
+用支持该功能的代理时，在游戏目录的 `bf1bot_tweaks.ini` 中设置 `[operations]` 的 `defender_reinforcements=1`，重启游戏。原点平静、附近另一处己方据点持续受压 2 秒后，最多调 4 名步兵，并按派出时统计给原点保留至少 4 人。原点重新承压或增援点压力消退后，交还原版任务。
+
+验收时先在 `bf1bot_patch.log` 找 `defender_relief action=lend` 和 `action=release`，再按 bot 编号在运行日志对照 `defender_pressure`、`navigation_plan` 和实际位移。改回 `0` 并重启可关闭。

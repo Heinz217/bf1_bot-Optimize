@@ -56,6 +56,8 @@ const MODULE_META = {
 };
 
 const PARAM_LABELS = {
+  shotgun_reaction_ms: "霰弹枪首枪反应窗",
+  smoke_sight: "烟雾遮挡人机视线",
   random_bot_names: "随机人机名",
   ban_assault: "禁用 AI 突击兵",
   ban_medic: "禁用 AI 医疗兵",
@@ -208,6 +210,7 @@ function fmtBytes(n) {
 
 function fmtValueHint(key, val, spec) {
   if (val == null) return "保留原值";
+  if (key === "shotgun_reaction_ms") return val === 0 ? "原版" : `${val} ms`;
   if (key === "post_shot_ticks") return `${val} tick`;
   if (key.endsWith("_ticks")) {
     return `${val} tick (≈ ${(val / 60).toFixed(2)} s)`;
@@ -1012,6 +1015,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     slider.step = String(step);
     slider.value = String(targetObj[key]);
     slider.disabled = disabled;
+    slider.setAttribute("aria-label", label);
 
     const num = document.createElement("input");
     num.type = "number";
@@ -1040,9 +1044,10 @@ function createParamControl(targetObj, key, spec, disabled) {
     };
 
     slider.addEventListener("input", () => applyNum(slider.value));
-    if (key === "respawn_cooldown_s") num.addEventListener("input", () => {
+    if (key === "respawn_cooldown_s" || key === "shotgun_reaction_ms") num.addEventListener("input", () => {
       if (num.value !== "" && num.validity.valid) {
         targetObj[key] = num.valueAsNumber;
+        slider.value = num.value;
         hintEl.textContent = fmtValueHint(key, targetObj[key], spec);
         schedulePreview();
       }
@@ -1122,7 +1127,23 @@ function renderWeaponExtensions() {
 }
 
 /* ---------- Rendering: AutoSpot + Proxy Status + Mod Config ---------- */
+const COMBAT_SIGHT_KEYS = ["shotgun_reaction_ms", "smoke_sight"];
+
+function renderCombatSight() {
+  const controls = document.getElementById("combatSightControls");
+  controls.replaceChildren(...COMBAT_SIGHT_KEYS.map((key) =>
+    createParamControl(app.config.rules, key, app.schema.rules[key], false)));
+  document.getElementById("combatSightRecommended").onclick = () => {
+    Object.assign(app.config.rules, { shotgun_reaction_ms: 400, smoke_sight: true });
+    renderCombatSight();
+    document.getElementById("combatSightRecommended").focus();
+    schedulePreview();
+    toast("已选中 400 ms 和烟雾遮挡，点「一键部署」生效");
+  };
+}
+
 function renderSpotAndModTab() {
+  renderCombatSight();
   // 1. AutoSpot card
   const spotCard = document.getElementById("spotConfigCard");
   spotCard.innerHTML = "";
@@ -1162,7 +1183,7 @@ function renderSpotAndModTab() {
   const rulesList = document.createElement("div");
   rulesList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.rules)) {
-    if (key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
+    if (COMBAT_SIGHT_KEYS.includes(key) || key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);
@@ -1963,12 +1984,13 @@ function syncEliteToggle() {
   if (!chk || !app.config || !app.config.elite_kits) return;
   const on = Boolean(chk.checked);
   app.config.elite_kits.enabled = on;
-  app.config.elite_kits.player_enabled = false;
   if (on && app.config.elite_kits.max_per_team < 2) app.config.elite_kits.max_per_team = 2;
   if (sel) {
     const cur = sel.value;
     if (on && cur === "none") { sel.value = "elite"; }
-    if (!on && (cur === "elite" || cur === "elite-frontline")) { sel.value = "none"; }
+    if (on && cur === "frontline") { sel.value = "elite-frontline"; }
+    if (!on && cur === "elite") { sel.value = "none"; }
+    if (!on && cur === "elite-frontline") { sel.value = "frontline"; }
   }
   schedulePreview();
   if (sel) saveLaunchOptions().catch(() => {});

@@ -19,6 +19,7 @@ GUI_FILES = (
 )
 CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
 ELITE_PLUGIN = "Frosty/Plugins/BF1EliteDeploy.dll"
+ELITE_MOD = "Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -126,10 +127,9 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
             if plugin.name != Path(entry).name or not plugin.is_file():
                 raise ValueError(f"Expected a compiled {Path(entry).name}")
             entries[f"{folder}/{entry}"] = plugin
-    mod_entries = {f"{folder}/Frosty/Mods/{name}": name for name in
-                   ("BF1-Bot-Elite-Deploy.fbmod", "BF1-Player-Elite-Menu.fbmod")}
+    elite_entry = f"{folder}/{ELITE_MOD}"
     if elite_mods is not None:
-        entries.update({entry: elite_mods / name for entry, name in mod_entries.items()})
+        entries[elite_entry] = elite_mods / Path(ELITE_MOD).name
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(out_path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
         for arc_name, src in entries.items():
@@ -144,7 +144,7 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
             raise AssertionError(f"Expected {len(entries)} entries, got {len(infos)}")
         for info in infos:
             low = info.filename.lower()
-            if low.endswith(("bf1bot.dll", ".exe", ".log")) or (info.file_size > 500_000 and info.filename not in mod_entries):
+            if low.endswith(("bf1bot.dll", ".exe", ".log")) or (info.file_size > 500_000 and info.filename != elite_entry):
                 raise AssertionError(f"Forbidden or oversized archive entry: {info.filename} ({info.file_size} B)")
             if low.count("/") == 1 and low.endswith(".dll"):
                 raise AssertionError(f"Proxy DLL must live under files/, not package root: {info.filename}")
@@ -162,7 +162,7 @@ def main() -> int:
     parser.add_argument("--proxy", type=Path, default=REPO / "proxy" / "dinput8.dll", help="Compiled proxy DLL")
     parser.add_argument("--conquest-plugin", type=Path, help="Optional compiled Frosty Editor plugin")
     parser.add_argument("--elite-plugin", type=Path, help="Optional compiled Frosty elite deployment plugin")
-    parser.add_argument("--elite-mods", type=Path, help="Directory containing both exported elite .fbmod files")
+    parser.add_argument("--elite-mods", type=Path, help="Directory containing the exported bot elite .fbmod")
     args = parser.parse_args()
     build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin, args.elite_plugin, args.elite_mods)
     return 0

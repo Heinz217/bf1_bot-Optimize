@@ -4,6 +4,45 @@
 
 > **版本号已统一为三段式（3 开头）**：本文件里的 `v3.5-rN` 是历史标签，对应正式版本号为 `3.6.(N-4)`（例：v3.5-r11 即 3.6.7）。对照表见 docs/发布约定.md。
 
+## 3.6.12 - 2026-12-04（人机精英兵改用 PostSpawn 方案；新增开火/烟雾调节）
+
+**主题**：上一版重新开放的人机精英兵仍会写前端 `NetworkRegistry`，实测把部署界面弄死。本版换成「服务端出生事件」路线，彻底不碰前端注册表；另加两项人机开火调节。
+
+### 人机精英兵（重做）
+
+- **导出器**（`tools/elite_deploy/BF1EliteDeploy.cs`）：
+  - 不再克隆 `MPSoldier_GameplayPrefab`，不再注册私有事件 `BF1BotEliteApplyToSpawnOwner`；
+  - 改为复用原版出生链：`OnSpawned` → gate → `BFCustomizeSoldierEntityData` → 配发精英主武器；
+  - **彻底移除玩家菜单包导出**（`ExportPlayer` 删除，`BF1-Player-Elite-Menu.fbmod` 不再产出，包内也不再携带）。
+- **fbmod 不再改前端**：新包与旧包字符串扫描对比——旧包含 2 条 `levels/frontend/soldierpresentationsublevel_networkregistry_win32`，新包 **0 条**；地图 NetworkRegistry 仍保留 32 条，精英蓝图名 `BF1Bot/EliteDeploy/*` 仍 20 条。
+- **控制台**：`[elite_kits]` 移除 `player_enabled` 字段（每次部署恒写 0）；启动方案改名为 `ModData/BF1Bot-Elite-AI-PostSpawn` 与 `ModData/BF1Bot-Elite-AI-PostSpawn-Frontline`；勾选「人机精英兵」会自动切方案。
+- **实机证据**（`bf1bot_patch.log`，pid=34912）：`elite_deployment team=1 bot=1 kit=Sentry stage=blueprint_selected` → 数秒后 `stage=unconfirmed life=1 body=... primary_entity=... primary_verified`。说明服务器确实按精英蓝图刷出了人机、主武器校验通过；`unconfirmed` 是套件字段读不到，不影响主武器配发。
+
+### 人机开火与烟雾（新增，默认关闭）
+
+- `[rules] shotgun_reaction_ms`（0–800，0=原版）：8 米内手持霰弹枪的人机发现玩家后，至少等这么久才开第一枪；
+- `[rules] smoke_sight`：手雷烟雾遮挡时，人机近处间歇盲射、超过 6 米停火；
+- 控制台「对局设置 → 人机开火与烟雾」提供两项参数与「应用推荐」（400 ms + 开烟雾），改完需重新部署并重启游戏。
+
+### 其它
+
+- 新增实验钩子 `defender_relief.inc`（`[operations] defender_reinforcements=1` 才启用，默认 0）：把部分防守方借调去受威胁的友方据点；
+- 代理重新编译（导入表仍为 KERNEL32 + ucrtbase，6 项导出校验通过）；
+- 仓库测试 **56/56**。
+
+## 3.6.11 - 2026-12-04（人机精英兵重新开放为实验开关，补记）
+
+- `_pin_elite()` 不再把 `[elite_kits] enabled` 钉成 0（此前每次部署强制写回，导致「资源明明在机器上却永远用不了」）；`player_enabled` 仍钉死 0。
+- 启动方案从单个 Frontline 开关扩展为 `none / frontline / elite / elite-frontline`，启动游戏按方案拼 `-dataPath`，方案缺失时返回明确错误。
+- 控制台「启动选项」改为方案下拉 + 「人机精英兵（实验性）」勾选。
+- 发布：`v3.6.11`（Preview）。
+
+## 3.6.10 - 2026-12-04（修复默认包误禁用迫击炮，补记）
+
+- 根因：打包产物 `files/bf1bot_tweaks.ini` 的 `[rules]` 段残留测试值 `banned_gadgets=FlareGun,Mortar`，一键安装把它复制进游戏目录后，普通人机**根本不携带迫击炮**（逐项禁用是硬禁用，优先级高于每队上限）。
+- 修复：清空包内默认值；一键安装新增升级自动修复（只匹配完全相同的 `FlareGun,Mortar` 组合，不动用户自填名单）；注意 PowerShell 正则替换必须用单引号 `'$1'`，否则整行被清空。
+- 发布：`v3.6.10`（Preview）。
+
 ## v3.5-r11 - 2026-12-04（小白友好：一键安装器全面加固）
 
 **背景**：使用者常见四个顾虑：没装 Python、游戏路径含特殊字符、持续更新难以正确安装、出问题难卸载。

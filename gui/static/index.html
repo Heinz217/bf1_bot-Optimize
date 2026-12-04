@@ -112,7 +112,7 @@
             </span>
             <span class="nav-label">
               <strong>对局设置</strong>
-              <small>人机数量 · 对局规则 · 处理器</small>
+              <small>首枪反应 · 烟雾 · 人机数量</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
           </button>
@@ -247,6 +247,16 @@
             </div>
           </div>
 
+<div class="card" id="combatSightCard">
+  <div class="card-head">
+    <div>
+      <h3>人机开火与烟雾</h3>
+      <p class="muted">改完点顶部「一键部署」，重启游戏生效。</p>
+    </div>
+    <button class="btn btn-secondary" type="button" id="combatSightRecommended">应用推荐</button>
+  </div>
+  <div class="param-list" id="combatSightControls"></div>
+</div>
 <details class="fold" name="matchSection" open><summary>常用规则</summary>
 <div class="card" id="rulesCard"></div>
 </details>
@@ -416,8 +426,7 @@
               <input type="checkbox" id="chkEliteAI">
               <span><strong>人机精英兵（实验性）</strong>　部署时写入 <code>[elite_kits] enabled=1</code>，让 AI 在出生时拿到哨兵 / 喷火兵装备</span>
             </label>
-            <p class="muted">需要 Frosty 里已生成 <code>ModData/BF1Bot-Elite-AI</code>（内含 <code>Frosty/Mods/BF1-Bot-Elite-Deploy.fbmod</code>），并把上面的启动方案切到「人机精英兵」。<br>
-            若出现部署界面卡住 / 选不了兵种，请取消勾选并重新部署，再切回「不加载 ModData」即可恢复。</p>
+            <p class="muted">勾选后点「一键部署」，再点「启动游戏」。使用 Frosty 生成的 <code>ModData/BF1Bot-Elite-AI-PostSpawn</code>；搭配凡尔登出生点修正时使用 <code>ModData/BF1Bot-Elite-AI-PostSpawn-Frontline</code>。玩家仍用原版兵种部署。</p>
           </div>
 
 

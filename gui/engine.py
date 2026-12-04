@@ -171,6 +171,8 @@ PARAMETERS = {
     },
 }
 RULE_PARAMETERS = {
+    "shotgun_reaction_ms": integer(0, 0, 800, "8 米内，手持霰弹枪的人机刚发现你时，至少等这段时间才开第一枪。0 恢复原版。"),
+    "smoke_sight": boolean(False, "视线穿过手雷烟雾时，人机近处会间歇盲射，超过 6 米会停火。"),
     "prefer_ammo_crate": boolean(False, "支援兵在可用装备中优先选弹药箱，并沿用原生缺弹检测及投放冷却。"),
     "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
     **{f"ban_{key}": boolean(False, f"普通 AI 步兵重新部署时禁用{label}，至少保留一个兵种。")
@@ -185,7 +187,6 @@ MAX_BANNED_GADGETS = 64
 ELITE_CLASSES = {"Sentry": "哨兵", "Flamethrower": "喷火兵", "AntiTank": "坦克猎手", "Raider": "战壕奇兵", "Runner": "Runner"}
 ELITE_PARAMETERS = {
     "enabled": boolean(False, "启用配套 .fbmod 后，服务器在 AI 出生时发放所选精英兵的装备。"),
-    "player_enabled": boolean(False, "在玩家的部署界面显示精英兵。人机名额和冷却不影响玩家。"),
     "max_per_team": integer(1, 0, 256, "各队独立计数。0 表示不部署。"),
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
@@ -542,8 +543,6 @@ def default_config():
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
         "spot": defaults(SPOT_PARAMETERS),
         "rules": defaults(RULE_PARAMETERS),
-        # Kept for configuration-shape stability; always pinned to disabled by
-        # _pin_elite() because the feature is withdrawn from the console.
         "elite_kits": defaults(ELITE_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
         "aircraft": defaults(AIRCRAFT_PARAMETERS),
@@ -635,25 +634,12 @@ def _normalize_map_list(value):
     return {"mode": mode}
 
 
-def _pin_elite(elite):
-    """Keep the player-side elite menu off; the bot-side switch stays user-owned.
-
-    The player menu rewrites the frontend deploy-class registry and left the
-    deploy screen unusable in testing, so it stays pinned off. The bot-side
-    package (BF1-Bot-Elite-Deploy.fbmod) is exposed again as an experimental
-    switch; the console only writes [elite_kits] enabled/max_per_team/classes and
-    lets the launcher pick ModData/BF1Bot-Elite-AI instead of editing data.
-    """
-    elite["player_enabled"] = False
-    if not elite.get("enabled"):
-        elite["enabled"] = False
-    return elite
-
-
 def normalize_config(config, extensions=None):
     if extensions is None:
         extensions = _load_extensions()
     _object(config, default_config().keys(), "config")
+    elite = _object(config.get("elite_kits", {}), ELITE_PARAMETERS.keys() | {"player_enabled"}, "elite_kits").copy()
+    elite.pop("player_enabled", None)
     modules = _object(config.get("modules", {}), PARAMETERS.keys(), "modules")
     normalized = {}
     for name in PARAMETERS:
@@ -677,7 +663,7 @@ def normalize_config(config, extensions=None):
     if all(rules[key] for key in INFANTRY_BANS):
         raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
-                rules=rules, elite_kits=_pin_elite(_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits")),
+                rules=rules, elite_kits=_normalize_fields(elite, ELITE_PARAMETERS, "elite_kits"),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
                 aircraft=_normalize_fields(config.get("aircraft", {}), AIRCRAFT_PARAMETERS, "aircraft"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
@@ -1126,7 +1112,8 @@ def update_tweaks(text, config):
                    for key, value in config["performance"].items()
                    if key in existing or value != PERFORMANCE_PARAMETERS[key]["default"]}
     text = _update_ini_section(text, {}, "performance", performance)
-    elite = config["elite_kits"]
+    elite = {"enabled": False, "player_enabled": False}
+    elite.update(config["elite_kits"], player_enabled=False)
     return _update_ini_section(text, {}, "elite_kits", {
         key: (key, str(int(value)) if isinstance(value, bool) else str(value))
         for key, value in elite.items()
@@ -1294,14 +1281,14 @@ def frontline_profile(game):
     return {"ready": True, "path": path, "reason": ""}
 
 
-ELITE_AI_PROFILE = "BF1Bot-Elite-AI"
-ELITE_AI_FRONTLINE_PROFILE = "BF1Bot-Elite-AI-Frontline"
+ELITE_AI_PROFILE = "BF1Bot-Elite-AI-PostSpawn"
+ELITE_AI_FRONTLINE_PROFILE = "BF1Bot-Elite-AI-PostSpawn-Frontline"
 ELITE_MOD = "BF1 Bot Elite Deployment"
 LAUNCH_PROFILES = {
     "none": None,
-    "frontline": (FRONTLINE_PROFILE, FRONTLINE_MOD),
-    "elite": (ELITE_AI_PROFILE, ELITE_MOD),
-    "elite-frontline": (ELITE_AI_FRONTLINE_PROFILE, ELITE_MOD),
+    "frontline": (FRONTLINE_PROFILE, (FRONTLINE_MOD,)),
+    "elite": (ELITE_AI_PROFILE, (ELITE_MOD,)),
+    "elite-frontline": (ELITE_AI_FRONTLINE_PROFILE, (ELITE_MOD, FRONTLINE_MOD)),
 }
 LAUNCH_PROFILE_LABELS = {
     "none": "不加载 ModData（原版资源）",
@@ -1324,7 +1311,7 @@ def launch_profile_status(game, key="none"):
     expected = LAUNCH_PROFILES[key]
     if expected is None:
         return {"key": key, "ready": True, "profile": None, "path": "", "reason": ""}
-    profile, mod_name = expected
+    profile, mod_names = expected
     patch = Path(game) / "ModData" / profile / "Patch"
     path = str(patch.parent)
     if not ((patch / "mods.json").is_file() and (patch / "layout.toc").is_file()):
@@ -1335,9 +1322,12 @@ def launch_profile_status(game, key="none"):
     except (OSError, ValueError) as exc:
         return {"key": key, "ready": False, "profile": profile, "path": path,
                 "reason": f"mods.json 无法解析：{exc}"}
-    if mod_name not in names:
+    if ELITE_MOD in mod_names and "BF1 Player Elite Menu" in names:
         return {"key": key, "ready": False, "profile": profile, "path": path,
-                "reason": f"方案里没有 {mod_name}，请追加对应 fbmod 后重新应用"}
+                "reason": "方案包含玩家精英兵菜单，请移除该 fbmod 后重新应用"}
+    if missing := [name for name in mod_names if name not in names]:
+        return {"key": key, "ready": False, "profile": profile, "path": path,
+                "reason": f"方案里没有 {', '.join(missing)}，请追加对应 fbmod 后重新应用"}
     return {"key": key, "ready": True, "profile": profile, "path": path, "reason": ""}
 
 
