@@ -94,7 +94,7 @@ $outDir = Join-Path $env:TEMP 'bf1bot-frosty-build'
 | :--- | :--- | :--- |
 | **Git Tag** | `v<VERSION>`，必须与根目录 `VERSION` 完全一致，且指向干净提交 | `v0.4.0-beta.1` |
 | **Release 标题** | `BF1BOT AI Patch v<VERSION>`（可追加简短中文主题） | `BF1BOT AI Patch v0.4.0-beta.1` |
-| **Pre-release 勾选** | 凡含 `alpha` / `beta` / `rc` 标识**必须勾选** Pre-release；仅 `1.0.0+` 稳定版取消勾选 | 勾选（Public Beta） |
+| **Pre-release 勾选** | 凡含 `alpha` / `beta` / `rc` 标识**必须勾选** Pre-release；无预发布标识的稳定版（如 `0.4.0`、`1.0.0+`）取消勾选 | 勾选（Public Beta）/ 不勾选（Stable） |
 | **标准附件** | 仅上传 `tools/pack_release.py` 生成并通过 `--verify` 的正式归档与校验文件 | `BF1BOT-AI-Patch-v0.4.0-beta.1-win-x64.zip`、`SHA256SUMS.txt` |
 
 ### 5.2 正文撰写红线
