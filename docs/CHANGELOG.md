@@ -4,7 +4,11 @@
 
 ## [Unreleased]
 
+- 文档同步稳定版与公测版两渠道的下载入口，以及各版本 ZIP 与同页 `SHA256SUMS.txt` 的分别校验方法。
+
 ## [0.4.2-beta.1] — 2026-12-04（公开测试版）
+
+v0.4.2-beta.1 已作为公开测试版（Pre-release）发布于[测试版发布页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.2-beta.1)，自愿试用时请使用该页提供的同版 `SHA256SUMS.txt` 核对对应 ZIP 的 SHA-256。
 
 ### 修复与诊断
 
