@@ -271,9 +271,12 @@ def main():
                 assert not (updated / "bf1bot.dll").exists()
                 bat(previous_package, LOCAL_UPDATE, 0, "安装成功", *local_args, temp=scratch)
                 check_installed(updated)
-                state_file, = scratch.rglob(".gui_state.json")
+                staged, = [path for path in previous_package.parent.iterdir()
+                           if path.is_dir() and path.name.startswith(package + "-")]
+                state_file = staged / "gui/.gui_state.json"
                 state = json.loads(state_file.read_bytes().decode("utf-8-sig"))
                 assert Path(state["game_dir"]) == updated and state["config_source"] == "game", state
+                assert not any(scratch.rglob("gui/.gui_state.json")), "新包不应再解压到临时目录"
         print("PASS 双击更新入口、版本选择与隔离的本地包校验")
         print(f"ZIP 已核对 {len(names)} 个发布文件。")
 
