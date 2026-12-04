@@ -17,7 +17,7 @@ $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
 $SrcSpotIni  = Join-Path $FilesDir "bf1bot_spot.ini"
 $SrcTweaks   = Join-Path $FilesDir "bf1bot_tweaks.ini"
 $VersionFile = Join-Path $PackageRoot "VERSION.txt"
-$PkgVersion  = "3.6.9"
+$PkgVersion  = "3.6.10"
 $PkgPatches  = 113
 $PkgTotal    = 119
 if (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
@@ -444,6 +444,13 @@ if (Test-Path -LiteralPath $dstTweaks -PathType Leaf) {
         $tw = $tw.TrimEnd() + [Environment]::NewLine + "[aircraft]" + [Environment]::NewLine + "fixed_aa_pause_ticks=24" + [Environment]::NewLine
         [System.IO.File]::WriteAllText($dstTweaks, $tw, (New-Object System.Text.UTF8Encoding($false)))
         Write-Info "已为现有 bf1bot_tweaks.ini 补充 [aircraft] 防空炮强度（默认 24）。"
+    }
+    # 修复旧版默认包误加的禁用项：banned_gadgets=FlareGun,Mortar
+    $tw2 = [System.IO.File]::ReadAllText($dstTweaks)
+    if ($tw2 -match "(?im)^\s*banned_gadgets\s*=\s*FlareGun\s*,\s*Mortar\s*$") {
+        $tw2 = [regex]::Replace($tw2, "(?im)^(\s*banned_gadgets\s*=\s*)FlareGun\s*,\s*Mortar\s*$", '$1')
+        [System.IO.File]::WriteAllText($dstTweaks, $tw2, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Warn "检测到旧版默认包误把「迫击炮 / 信号枪」加进了禁用道具，已自动清除（人机会重新携带迫击炮）。"
     }
 } else {
     Copy-Item -LiteralPath $SrcTweaks -Destination $dstTweaks -Force
