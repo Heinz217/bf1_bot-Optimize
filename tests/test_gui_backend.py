@@ -258,7 +258,84 @@ class CompilerTests(unittest.TestCase):
             self.assertTrue(status["ready"])
             self.assertIsNone(status["profile"])
             write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\n")
-            self.assertEqual(engine.launch_profile_status(game, "auto")["profile"], profile.name)
+            status = engine.launch_profile_status(game, "auto")
+            self.assertEqual(status["profile"], profile.name)
+            self.assertFalse(status["custom"])
+            self.assertEqual(status["mods"], ["Other mod", engine.ELITE_AI_MOD])
+            self.assertEqual(status["third_party_mods"], ["Other mod"])
+
+    def test_custom_profile_mod_inventory_and_elite_ai_readiness_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            name = "真实 战场-2"
+            key = f"custom:{name}"
+            profile = frosty_profile(game, name)
+            manifest = profile / "Patch/mods.json"
+            status = engine.launch_profile_status(game, key)
+            self.assertTrue(status["ready"] and status["custom"] and status["mods_json_present"])
+            self.assertEqual(status["mods"], ["Other mod"])
+            self.assertEqual(status["third_party_mods"], ["Other mod"])
+            self.assertFalse(status["elite_ai_ready"])
+            self.assertEqual(engine.launch_selection(game, key), (name, f'-dataPath "ModData/{name}"'))
+
+            mods = engine.read_json(manifest) + [{"name": engine.ELITE_PLAYER_MOD}, {"name": engine.FRONTLINE_MOD}]
+            for ai, ready in (({"category": RELEASE_CATEGORY, "version": "0.4.1"}, True),
+                              ({"version": "1.2.0"}, True), ({"category": "Gameplay", "version": "1.0"}, False)):
+                with self.subTest(ai=ai):
+                    write_text(manifest, json.dumps(mods + [ai | {"name": engine.ELITE_AI_MOD}]))
+                    status = engine.launch_profile_status(game, key)
+                    self.assertTrue(status["ready"])
+                    self.assertIs(status["elite_ai_ready"], ready)
+                    self.assertEqual(status["mods"], [m["name"] for m in mods] + [engine.ELITE_AI_MOD])
+                    self.assertEqual(status["third_party_mods"], ["Other mod"])
+
+            manifest.unlink()
+            status = engine.launch_profile_status(game, key)
+            self.assertTrue(status["ready"])
+            self.assertFalse(status["mods_json_present"])
+            self.assertFalse(status["elite_ai_ready"])
+            self.assertEqual((status["mods"], status["third_party_mods"]), ([], []))
+            self.assertEqual(engine.launch_selection(game, key), (name, f'-dataPath "ModData/{name}"'))
+
+    def test_custom_profile_requires_current_frosty_layout_and_valid_manifest_if_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            key = "custom:Default"
+            profile = frosty_profile(game, "Default")
+            (game / "Update").mkdir()
+            (game / "Data").mkdir()
+            (game / "Patch").mkdir()
+            (profile / "Update").mkdir()
+            layout = (profile / "Patch/layout.toc").read_bytes()
+            (game / "Patch/layout.toc").write_bytes(layout)
+            for relative in ("Data/layout.toc", "Patch/initfs_win32"):
+                (game / relative).write_bytes(b"base")
+                (profile / relative).write_bytes(b"base")
+            self.assertTrue(engine.launch_profile_status(game, key)["ready"])
+
+            for relative, reason in (("Data", "Data 或 Update"), ("Update", "Data 或 Update"),
+                                     ("Data/layout.toc", "Data/layout.toc"), ("Patch/initfs_win32", "Patch/initfs_win32")):
+                with self.subTest(relative=relative):
+                    path = profile / relative
+                    path.rename(profile / "removed")
+                    self.assertIn(reason, engine.launch_profile_status(game, key)["reason"])
+                    with self.assertRaisesRegex(engine.ConfigError, reason):
+                        engine.launch_selection(game, key)
+                    (profile / "removed").rename(path)
+            for content, reason in ((b"", "Patch/layout.toc"),
+                                    (layout[:-5] + struct.pack("<i", 33) + b"\0", "补丁版本")):
+                (profile / "Patch/layout.toc").write_bytes(content)
+                with self.assertRaisesRegex(engine.ConfigError, reason):
+                    engine.launch_selection(game, key)
+            (profile / "Patch/layout.toc").write_bytes(layout)
+            for data in ("{", "{}", "[null]", "[{}]", '[{"name":42}]', '[{"name":"Mod", "version":NaN}]'):
+                with self.subTest(data=data):
+                    write_text(profile / "Patch/mods.json", data)
+                    status = engine.launch_profile_status(game, key)
+                    self.assertFalse(status["ready"])
+                    self.assertTrue(status["mods_json_present"])
+                    with self.assertRaisesRegex(engine.ConfigError, "Patch/mods.json"):
+                        engine.launch_selection(game, key)
 
     def test_standalone_launcher_uses_same_profile_without_opening_gui(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1160,6 +1237,8 @@ class HTTPTests(unittest.TestCase):
         frosty_profile(game, engine.FRONTLINE_PROFILE, engine.FRONTLINE_MOD)
         status = self.request("POST", "/api/launch-options", {"frontline": True})
         self.assertTrue(status["profile"]["ready"])
+        status = self.request("POST", "/api/launch-options", {"profile": None, "frontline": True})
+        self.assertEqual(status["profile_key"], "frontline")
         self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "frontline")
         with patch.object(server.os, "startfile", create=True) as start, patch.object(server, "STATE_PATH", self.state_path):
             self.assertEqual(self.request("POST", "/api/game/launch", {})["profile"], engine.FRONTLINE_PROFILE)
@@ -1172,6 +1251,70 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "none")
         write_text(self.state_path, json.dumps({"game_dir": str(game), "frontline": True}))
         self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "frontline")
+
+    def test_custom_profile_api_persists_and_launches_for_both_entry_points(self):
+        game = self.game_dir
+        exe = game / "BF1OFFLINE.exe"
+        exe.touch()
+        name = "真实 Default"
+        key = f"custom:{name}"
+        options_route, launch_route = "/api/launch-options", "/api/game/launch"
+        self.request("POST", options_route, {"profile": key})
+        unscanned = self.request("GET", options_route)
+        self.assertEqual(unscanned["custom_profiles"], [key])
+        self.assertIn(name, unscanned["labels"][key])
+        self.assertEqual(unscanned["profiles"], {})
+        self.assertIsNone(unscanned["profile"])
+
+        self.request("POST", "/api/game-dir/inspect", {"game_dir": str(game)})
+        profile = frosty_profile(game, name)
+        frosty_profile(game, "Default")
+        options = self.request("GET", options_route)
+        self.assertEqual(options["custom_profiles"], ["custom:Default", key])
+        self.assertEqual(list(options["profiles"]), [*engine.LAUNCH_PROFILES, "custom:Default", key])
+        self.assertEqual(list(options["labels"]), list(options["profiles"]))
+        self.assertIn(name, options["labels"][key])
+        self.assertEqual(options["profiles"][key]["third_party_mods"], ["Other mod"])
+        self.assertEqual(options["profile"], options["profiles"][key])
+        self.assertTrue(options["profile"]["ready"])
+        self.assertEqual(self.request("POST", options_route, {"profile": "custom:Default"})["profile_key"], "custom:Default")
+        self.assertEqual(self.request("POST", options_route, {"profile": key})["profile_key"], key)
+        persisted = self.state_path.read_bytes()
+        self.assertEqual(json.loads(persisted)["launch_profile"], key)
+        self.assertEqual(server._stored_state(self.state_path)["launch_profile"], key)
+        for bad in (None, [], {}, "custom:../escape", r"custom:..\escape", 'custom:bad"', "custom:", "custom:Default."):
+            with self.subTest(profile=bad):
+                body = {"profile": bad} if bad is None else {"profile": bad, "frontline": True}
+                error = self.request("POST", options_route, body, status=400)
+                self.assertIn("有效的 ModData 文件夹名", error["error"])
+                self.assertEqual(self.state_path.read_bytes(), persisted)
+
+        with patch.object(server.os, "startfile", create=True) as start, patch.object(server, "STATE_PATH", self.state_path):
+            for launch in (lambda: self.request("POST", launch_route, {})["profile"], lambda: server.launch_from_package(None)):
+                start.reset_mock()
+                self.assertEqual(launch(), name)
+                start.assert_called_once_with(str(exe), arguments=f'-dataPath "ModData/{name}"', cwd=str(game))
+            start.reset_mock()
+            self.assertEqual(server.main(["--launch-game"]), 0)
+            start.assert_called_once_with(str(exe), arguments=f'-dataPath "ModData/{name}"', cwd=str(game))
+            start.reset_mock()
+            self.assertIsNone(self.request("POST", launch_route, {"original_resources": True})["profile"])
+            start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
+
+            shutil.rmtree(profile)
+            options = self.request("GET", options_route)
+            self.assertEqual(options["profile_key"], key)
+            self.assertEqual(options["custom_profiles"], ["custom:Default", key])
+            self.assertIn(name, options["labels"][key])
+            self.assertFalse(options["profile"]["ready"])
+            reason = f"缺少 ModData/{name} 方案"
+            self.assertIn(reason, options["profile"]["reason"])
+            start.reset_mock()
+            self.assertIn(reason, self.request("POST", launch_route, {}, status=400)["error"])
+            with self.assertRaisesRegex(engine.ConfigError, reason):
+                server.launch_from_package(None)
+            start.assert_not_called()
+            self.assertEqual(self.state_path.read_bytes(), persisted)
 
     def test_pristine_packaged_defaults_and_explicit_empty_selection(self):
         root = self.state_path.parent / "package"

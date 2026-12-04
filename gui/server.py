@@ -83,7 +83,7 @@ class LocalServer(ThreadingHTTPServer):
             directory = self.game_dir if game_dir is None else game_dir
             source = self.config_source if config_source is None and directory == self.game_dir else config_source
             key = self.launch_profile if launch_profile is None else launch_profile
-            if key not in engine.LAUNCH_PROFILES:
+            if not engine.is_valid_launch_profile_key(key):
                 raise engine.ConfigError("未知的启动方案")
             saved = self.package_saved or (engine.PACKAGED and config_source == "repo")
             if ((directory, source, key, saved) == (self.game_dir, self.config_source, self.launch_profile, self.package_saved)
@@ -103,10 +103,14 @@ class LocalServer(ThreadingHTTPServer):
 
     def launch_options(self):
         with engine.WRITE_LOCK:
-            profiles = {key: engine.launch_profile_status(self.game_dir, key)
-                        for key in engine.LAUNCH_PROFILES} if self.game_dir else {}
+            custom = dict(engine.discover_custom_profiles(self.game_dir)) if self.game_dir else {}
+            name = engine.custom_profile_name(self.launch_profile)
+            if name is not None:
+                custom.setdefault(self.launch_profile, name)
+            labels = engine.LAUNCH_PROFILE_LABELS | {key: engine.custom_profile_label(name) for key, name in custom.items()}
+            profiles = {key: engine.launch_profile_status(self.game_dir, key) for key in labels} if self.game_dir else {}
             return dict(profile_key=self.launch_profile, frontline=self.launch_profile == "frontline",
-                        profile=profiles.get(self.launch_profile), profiles=profiles, labels=engine.LAUNCH_PROFILE_LABELS)
+                        profile=profiles.get(self.launch_profile), profiles=profiles, labels=labels, custom_profiles=list(custom))
 
     def state(self):
         with engine.WRITE_LOCK:
@@ -164,7 +168,7 @@ def _stored_state(state_path):
     if not isinstance(data, dict):
         data = {}
     key = data.get("launch_profile")
-    if not isinstance(key, str) or key not in engine.LAUNCH_PROFILES:
+    if not engine.is_valid_launch_profile_key(key):
         key = ("frontline" if data["frontline"] else "none") if type(data.get("frontline")) is bool else "auto"
     source = data.get("config_source") if data.get("config_source") in ("repo", "game") else None
     return dict(game_dir=data.get("game_dir") if isinstance(data.get("game_dir"), str) else None,
@@ -646,8 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(legacy, bool):
                     raise HTTPError(400, "frontline 必须是布尔值", stage="validate", category="validation_error")
                 key = "frontline" if legacy else "none"
-            if not isinstance(key, str) or key not in engine.LAUNCH_PROFILES:
-                raise HTTPError(400, "profile 必须是 " + ", ".join(engine.LAUNCH_PROFILES),
+            if not engine.is_valid_launch_profile_key(key):
+                raise HTTPError(400, "profile 必须是内置启动方案或 custom:<有效的 ModData 文件夹名>。",
                                 stage="validate", category="validation_error")
             with engine.WRITE_LOCK:
                 self.server.remember(launch_profile=key)

@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 - **代理版本保护**：检测到游戏目录已安装更高的 SemVer 代理版本时，允许继续部署配置，但禁止覆盖 `dinput8.dll`；请从新版补丁包目录打开「参数控制台.bat」更新代理。
 - **原版离线模组导入**：支持直接选择 `BF1BOT_3779779_Pre-Alpha_v0.3.zip` 安装前置原模组（`POST /api/game-dir/import-mod`），校验必须含 `BF1OFFLINE.exe`、`2042LSX.dll` 与 ≥ 1 MB 的 `dinput8.dll`，拒绝 `..` 路径穿越与超大包，解压后自动将原版 `dinput8.dll` 改名为 `bf1bot.dll`。
 - **首次纯净备份与安全回滚**：首次写入前将核心文件快照至 `<BF1_GAME_DIR>\bf1bot_vanilla_backup\`（只创建一次、不覆盖，不含 `config.txt` 与 208 MB `BF1OFFLINE.exe`，由 `GET /api/game-dir/vanilla` 显示状态）；每次部署另备份至 `<BF1_GAME_DIR>\.bf1bot_gui_backups\<时间戳>\` 并支持一键回滚，绝不修改 `BF1OFFLINE.exe`、`bf1bot.dll`、`2042LSX.dll` 与 `navigation.bf1pack`。
-- **启动选项（凡尔登末区出生点修正）**：通过 `GET/POST /api/launch-options` 读写开关并校验 `ModData/BF1Bot-Frontline/Patch/{mods.json,layout.toc}`，缺失时显示「方案：缺失」并拒绝静默回退原版。
+- **启动选项**：扫描游戏目录后，控制台会列出内置方案与自动发现的第三方 Frosty `ModData` 方案，并显示启动路径和检测到的模组。已保存的方案即使被移除也会保留在列表中，并显示缺失原因。
 - **对局遥测验收**：调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片与完整报告展示行为频次、前线切换、卡死/翻越、攻城炮、空中突击部署与 `spot_stats`。
 
 ### 2.6 运行诊断与全链路追溯日志（`bf1bot_logs/`）
@@ -100,13 +100,14 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 
 精英兵与凡尔登出生点修正均为**可选实验功能**，控制台仅负责校验与匹配已应用的 Frosty `ModData` 方案，不替代 Frosty Mod Manager 生成 `ModData`。
 
-- **主线自动匹配**：在对局设置勾选**仅人机**、**仅玩家**或**人机 + 玩家**并部署后，点击「启动游戏」或运行 `启动离线游戏.bat` 会自动匹配兼容方案（`BF1Bot-Elite-AI` / `BF1Bot-Elite-Player` / `BF1Bot-Elite-Both`）。
+- **第三方或混合方案**：在 Frosty Mod Manager 中应用方案，生成 `ModData/<方案名>`（如 `ModData/Default`），再扫描游戏目录。在「启动选项」选择并保存对应的自定义方案，控制台和 `启动离线游戏.bat` 都会使用它。Frosty Editor 生成的方案即使没有 `Patch/mods.json`，只要基础目录及补丁布局校验通过，也可启动；控制台此时不显示模组清单。
+- **主线自动匹配**：选择「按已部署的人机和玩家开关匹配」时，控制台和 `启动离线游戏.bat` 会按游戏目录中已部署的精英兵开关匹配方案（`BF1Bot-Elite-AI` / `BF1Bot-Elite-Player` / `BF1Bot-Elite-Both`）。
 - **专用方案**：
   - `BF1Bot-Elite-AI-PostSpawn`：仅人机 PostSpawn 专用；
   - `BF1Bot-Elite-AI-PostSpawn-Frontline`：人机 PostSpawn + 凡尔登末区出生点修正；
   - `BF1Bot-Frontline`：仅凡尔登末区出生点修正。
 - **防混包与资源版本**：专用 PostSpawn 方案仅接受经校验的合规已应用方案，**严禁混入玩家菜单包**；历史 `Gameplay 1.0` 存在同名不同内容情况，校验失败时请用 `准备精英兵资源.bat`（Frosty Editor 1.0.6.3）重新导出类别为 `BF1BOT Elite Resources`、版本与发行 SemVer 一致的新包并在 Frosty 中重新应用。
-- **关闭与原方式启动**：取消勾选对应开关并重新「一键部署」即可关闭；人机、玩家与凡尔登开关彼此独立。缺少对应 Frosty `ModData` 时，勾选人机精英兵不会改掉现有启动方案；启动被拦截时可点「按原方式启动本次游戏」临时跳过所有 `ModData` 方案。
+- **人机精英兵与原方式启动**：选择自定义方案时，需通过人机精英兵资源校验才能勾选人机精英兵；切换开关不会更改所选方案。取消勾选后重新部署即可关闭人机精英兵。点「按原方式启动本次游戏」可临时跳过 `ModData`，保留已保存的方案。
 
 ---
 

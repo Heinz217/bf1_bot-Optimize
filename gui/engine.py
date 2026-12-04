@@ -275,8 +275,13 @@ def json_text(value, *, indent=2):
     return json.dumps(value, ensure_ascii=False, indent=indent, allow_nan=False) + "\n"
 
 
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def read_json(path, *, strict=False):
+    return json.loads(path.read_text(encoding="utf-8-sig"),
+                      parse_constant=_reject_json_constant if strict else None)
 
 
 @cache
@@ -1297,6 +1302,8 @@ FRONTLINE_PROFILE = "BF1Bot-Frontline"
 FRONTLINE_MOD = "BF1 Verdun Frontline Spawns"
 ELITE_AI_PROFILE = "BF1Bot-Elite-AI-PostSpawn"
 ELITE_AI_FRONTLINE_PROFILE = "BF1Bot-Elite-AI-PostSpawn-Frontline"
+CUSTOM_PROFILE_PREFIX = "custom:"
+_MANAGED_FROSTY_MODS = {ELITE_AI_MOD, ELITE_PLAYER_MOD, FRONTLINE_MOD}
 
 # The auto profile preserves the mainline's deployed AI/player configuration.
 # The four explicit choices are persisted by the 3.6.x console.
@@ -1316,18 +1323,59 @@ LAUNCH_PROFILE_LABELS = {
 }
 
 
-def _profile_mods(profile, *, include_frontline=False):
+def custom_profile_name(key):
+    if not isinstance(key, str) or not key.startswith(CUSTOM_PROFILE_PREFIX):
+        return None
+    name = key[len(CUSTOM_PROFILE_PREFIX):]
+    if (not name or len(name) > 128 or name != name.strip() or name.endswith(".")
+            or re.search(r'[/\\:"*?<>|\x00-\x1f\x7f\ud800-\udfff]', name)):
+        return None
+    return name
+
+
+def is_valid_launch_profile_key(key):
+    return isinstance(key, str) and (key in LAUNCH_PROFILES or custom_profile_name(key) is not None)
+
+
+def custom_profile_label(name):
+    return f"自定义 Frosty 方案：{name}"
+
+
+def discover_custom_profiles(game):
+    root = Path(game) / "ModData"
+    if not root.is_dir():
+        return []
+    built_in = {entry[0].casefold() for entry in LAUNCH_PROFILES.values() if entry}
+    profiles = []
+    for path in root.iterdir():
+        name = path.name
+        key = CUSTOM_PROFILE_PREFIX + name
+        if not name.startswith(".") and name.casefold() not in built_in and custom_profile_name(key) and path.is_dir():
+            profiles.append((key, name))
+    return sorted(profiles, key=lambda entry: entry[1].casefold())
+
+
+def _read_profile_mods(profile, *, strict=False):
     try:
-        mods = read_json(profile / "Patch" / "mods.json")
+        mods = read_json(profile / "Patch" / "mods.json", strict=strict)
         if not isinstance(mods, list) or not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in mods):
             raise ValueError("invalid Frosty mod list")
-        managed = (ELITE_AI_MOD, ELITE_PLAYER_MOD, FRONTLINE_MOD) if include_frontline else (ELITE_AI_MOD, ELITE_PLAYER_MOD)
-        return [m for m in mods if m["name"] in managed]
+        return mods
     except (OSError, UnicodeError, ValueError) as exc:
-        raise ConfigError(f"{profile.name} 的 Patch/mods.json 缺失或无法读取。请在 Frosty Mod Manager 中重新应用方案。") from exc
+        problem = "无法读取或格式无效" if strict else "缺失或无法读取"
+        raise ConfigError(f"{profile.name} 的 Patch/mods.json {problem}。请在 Frosty Mod Manager 中重新应用方案。") from exc
 
 
-def _check_profile(game, profile, expected, selected, *, postspawn=False):
+def _managed_profile_mods(mods, *, include_frontline):
+    managed = _MANAGED_FROSTY_MODS if include_frontline else (ELITE_AI_MOD, ELITE_PLAYER_MOD)
+    return [m for m in mods if m["name"] in managed]
+
+
+def _profile_mods(profile, *, include_frontline=False):
+    return _managed_profile_mods(_read_profile_mods(profile), include_frontline=include_frontline)
+
+
+def _check_profile_mods(profile, expected, selected, *, postspawn):
     patch = profile / "Patch"
     if sorted(m["name"] for m in selected) != sorted(expected):
         if postspawn and any(m["name"] == ELITE_PLAYER_MOD for m in selected):
@@ -1360,6 +1408,9 @@ def _check_profile(game, profile, expected, selected, *, postspawn=False):
             raise ConfigError(f"{profile.name} 的 {mod['name']} 需要{required}。请用随包工具重新生成资源，并在 Frosty 中重新应用。") from exc
     if len(versions) > 1:
         raise ConfigError(f"{profile.name} 的人机包和玩家包版本不一致。请在 Frosty 中重新应用同一版插件导出的两个包。")
+
+
+def _check_frosty_layout(game, profile):
     if not (profile / "Data").is_dir() or ((game / "Update").is_dir() and not (profile / "Update").is_dir()):
         raise ConfigError(f"{profile.name} 的 Data 或 Update 目录未连接到游戏资源。请从当前游戏目录重新应用此方案。")
     # Frosty links the base Data folder and copies Patch/initfs_win32 when present.
@@ -1379,9 +1430,28 @@ def _check_profile(game, profile, expected, selected, *, postspawn=False):
         raise ConfigError(f"{profile.name} 的 {relative.as_posix()} 缺失、为空或无法读取。请在 Frosty 中重新应用此方案。")
     source_head = patch_head(game / "Patch" / "layout.toc")
     if source_head is not None:
-        profile_head = patch_head(patch / "layout.toc")
+        profile_head = patch_head(profile / "Patch" / "layout.toc")
         if profile_head is not None and source_head != profile_head:
             raise ConfigError(f"{profile.name} 的游戏补丁版本与当前安装不同。请用当前游戏目录在 Frosty 中重新应用方案。")
+
+
+def _check_profile(game, profile, expected, selected, *, postspawn=False):
+    _check_profile_mods(profile, expected, selected, postspawn=postspawn)
+    _check_frosty_layout(game, profile)
+
+
+def _custom_elite_ai_ready(profile, mods):
+    ai = [m for m in mods if m["name"] == ELITE_AI_MOD]
+    if not ai:
+        return False
+    # Arbitrary profiles may use either the legacy AI export or the PostSpawn graph.
+    for postspawn in (False, True):
+        try:
+            _check_profile_mods(profile, (ELITE_AI_MOD,), ai, postspawn=postspawn)
+        except (ConfigError, OSError):
+            continue
+        return True
+    return False
 
 
 def _required_elite_mods(game):
@@ -1471,15 +1541,33 @@ def elite_launch_args(game):
 
 
 def launch_profile_status(game, key="auto"):
-    if key not in LAUNCH_PROFILES:
+    if not is_valid_launch_profile_key(key):
         raise ConfigError(f"未知的启动方案：{key}")
     game = Path(game)
     profile = None
+    mods = []
     elite_ai_ready = False
+    name = custom_profile_name(key)
+    status = dict(key=key, custom=name is not None)
     try:
-        if key == "auto":
+        if name is not None:
+            profile = game / "ModData" / name
+            status["elite_ai_ready"] = False
+            status["mods_json_present"] = (profile / "Patch" / "mods.json").exists()
+            if not profile.is_dir():
+                raise ConfigError(f"缺少 ModData/{name} 方案。请在 Frosty 中应用该方案，或选择其他启动方案。")
+            _check_frosty_layout(game, profile)
+            if status["mods_json_present"]:
+                mods = _read_profile_mods(profile, strict=True)
+                elite_ai_ready = _custom_elite_ai_ready(profile, mods)
+        elif key == "auto":
             expected = _required_elite_mods(game)
             profile = _find_elite_profile(game, expected)
+            if profile:
+                try:
+                    mods = _read_profile_mods(profile)
+                except ConfigError:
+                    pass
             elite_ai_ready = ELITE_AI_MOD in expected
             if not elite_ai_ready:
                 try:
@@ -1492,12 +1580,16 @@ def launch_profile_status(game, key="auto"):
             if not profile.is_dir():
                 hint = "请在 Frosty 中应用 BF1-Verdun-Frontline.fbmod。" if key == "frontline" else "请在 Frosty 中应用对应资源。"
                 raise ConfigError(f"缺少 ModData/{name} 方案。{hint}")
-            _check_profile(game, profile, expected, _profile_mods(profile, include_frontline=True), postspawn=ELITE_AI_MOD in expected)
+            mods = _read_profile_mods(profile)
+            _check_profile(game, profile, expected, _managed_profile_mods(mods, include_frontline=True),
+                           postspawn=ELITE_AI_MOD in expected)
     except (ValueError, OSError) as exc:
-        return dict(key=key, ready=False, profile=profile.name if profile else None,
-                    path=str(profile) if profile else "", reason=str(exc))
-    return dict(key=key, ready=True, profile=profile.name if profile else None,
-                path=str(profile.absolute()) if profile else "", reason="", elite_ai_ready=elite_ai_ready)
+        status.update(ready=False, path=str(profile) if profile else "", reason=str(exc))
+    else:
+        status.update(ready=True, path=str(profile.absolute()) if profile else "", reason="", elite_ai_ready=elite_ai_ready)
+    names = [mod["name"] for mod in mods]
+    return dict(status, profile=profile.name if profile else None, mods=names,
+                third_party_mods=[name for name in names if name not in _MANAGED_FROSTY_MODS])
 
 
 def frontline_profile(game):

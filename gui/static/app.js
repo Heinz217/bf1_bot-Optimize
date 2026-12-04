@@ -1319,9 +1319,12 @@ function refreshEliteAiHint() {
   const hint = document.getElementById("eliteAiCardHint");
   if (!hint) return;
   const profiles = app.launchOptions?.profiles;
-  const ready = profiles?.elite?.ready || profiles?.auto?.elite_ai_ready || profiles?.["elite-frontline"]?.ready;
+  const selected = app.launchOptions?.profile;
+  const ready = selected?.custom ? selected.ready && selected.elite_ai_ready
+    : profiles?.elite?.ready || profiles?.auto?.elite_ai_ready || profiles?.["elite-frontline"]?.ready;
   hint.textContent = ready && !app.eliteNotice
-    ? "PostSpawn 人机资源已就绪。部署后可在「启动选项」选择对应方案。"
+    ? (selected?.custom ? "所选自定义方案的人机精英兵资源已就绪。"
+      : "PostSpawn 人机资源已就绪。部署后可在「启动选项」选择对应方案。")
     : ELITE_RESOURCE_GUIDE;
   hint.className = app.eliteNotice || (app.inspectData && profiles && !ready)
     ? "module-callout callout-warn" : "muted";
@@ -2258,24 +2261,30 @@ async function refreshLaunchOptions() {
   try {
     const res = await api("GET", "/api/launch-options");
     if (request !== app.launchRequest || inspected !== app.inspectRequest) return;
+    if (app.launchOptions?.profile_key !== res.profile_key || (res.profile?.custom && res.profile.elite_ai_ready)) {
+      app.eliteNotice = "";
+    }
     app.launchOptions = res;
     refreshEliteAiHint();
     renderEliteProfile(app.inspectData?.elite_profile);
     const labels = res.labels || {};
     const profiles = res.profiles || {};
+    const current = res.profile_key || "auto";
     if (sel) {
-      const current = res.profile_key || "auto";
-      sel.replaceChildren(...LAUNCH_PROFILE_ORDER.map((key) => {
+      const custom = res.custom_profiles || Object.keys(labels).filter(key => key.startsWith("custom:"));
+      const keys = LAUNCH_PROFILE_ORDER.concat(custom);
+      if (current.startsWith("custom:") && !keys.includes(current)) keys.push(current);
+      sel.replaceChildren(...keys.map((key) => {
         const opt = document.createElement("option");
         opt.value = key;
-        opt.textContent = labels[key] || key;
+        opt.textContent = labels[key] || (key.startsWith("custom:") ? `自定义 Frosty 方案：${key.slice(7)}` : key);
         const st = profiles[key];
         if (st && !st.ready) opt.textContent += "（方案缺失）";
         if (key === current) opt.selected = true;
         return opt;
       }));
     }
-    const st = res.profile || profiles[res.profile_key || "auto"];
+    const st = res.profile || profiles[current];
     if (!app.gameDir) {
       pill.textContent = "方案：未扫描目录";
       hint.textContent = "扫描游戏目录后可检查所选方案。";
@@ -2287,12 +2296,21 @@ async function refreshLaunchOptions() {
       pill.className = "pill pill-mono " + (ready ? "pill-ok" : "pill-warn");
     }
     if (hint) {
-      if (st && st.profile) {
-        hint.textContent = ready
-          ? "启动时将带上 -dataPath \"ModData/" + st.profile + "\"。"
-          : ((st.reason || "方案缺失") + "。");
+      if (st && !ready) {
+        hint.textContent = st.reason;
+      } else if (st?.profile) {
+        const path = (current === "auto" && st.path) || `ModData/${st.profile}`;
+        hint.textContent = `启动命令：BF1OFFLINE.exe -dataPath "${path}"。`;
+        if (st.custom && st.mods_json_present === false) {
+          hint.textContent += "未检测到 Patch/mods.json，已按基础目录结构校验。";
+        } else if (st.mods) {
+          const thirdParty = st.third_party_mods || [];
+          const names = thirdParty.slice(0, 3).join("、");
+          const extra = thirdParty.length > 3 ? "等" : "";
+          hint.textContent += `检测到 ${st.mods.length} 个模组，其中第三方 ${thirdParty.length} 个${names ? `（${names}${extra}）` : ""}。`;
+        }
       } else {
-        hint.textContent = st && !ready ? st.reason : "使用原游戏资源。";
+        hint.textContent = "使用原游戏资源。";
       }
     }
   } catch (err) {
@@ -2321,24 +2339,27 @@ function setEliteEnabled(on) {
   if (!app.config || !app.config.elite_kits) return;
   const profiles = app.launchOptions?.profiles;
   const cur = sel?.value;
+  const custom = cur?.startsWith("custom:");
   const autoReady = profiles?.auto?.ready && profiles.auto.elite_ai_ready;
-  const ready = cur === "frontline" || cur === "elite-frontline"
-    ? profiles?.["elite-frontline"]?.ready : profiles?.elite?.ready || autoReady;
-  if (on && app.inspectData && !ready) {
+  const ready = custom ? profiles?.[cur]?.ready && profiles[cur].elite_ai_ready
+    : cur === "frontline" || cur === "elite-frontline"
+      ? profiles?.["elite-frontline"]?.ready : profiles?.elite?.ready || autoReady;
+  if (on && (custom || app.inspectData) && !ready) {
     const enabled = Boolean(app.config.elite_kits.enabled);
     if (main) main.checked = enabled;
     if (card) card.checked = enabled;
-    app.eliteNotice = ELITE_RESOURCE_GUIDE;
+    const missing = "所选方案的人机精英兵资源未就绪。请在 Frosty 中应用对应资源，或选择已就绪的方案。";
+    app.eliteNotice = custom ? missing : ELITE_RESOURCE_GUIDE;
     refreshEliteAiHint();
-    renderEliteProfile(app.inspectData.elite_profile);
-    toast("找不到人机精英兵启动方案。请先在 Frosty 中应用对应资源。", "warn");
+    renderEliteProfile(app.inspectData?.elite_profile);
+    toast(custom ? missing : "找不到人机精英兵启动方案。请先在 Frosty 中应用对应资源。", "warn");
     return;
   }
   app.eliteNotice = "";
   if (main) main.checked = on;
   if (card) card.checked = on;
   app.config.elite_kits.enabled = on;
-  if (cur) {
+  if (cur && !custom) {
     if (on && cur === "none") {
       sel.value = ((autoReady && !profiles?.elite?.ready) || app.config.elite_kits.player_enabled) ? "auto" : "elite";
     }

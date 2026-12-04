@@ -72,7 +72,7 @@ function page(serve = () => undefined, protocol = "http:") {
   });
   const run = code => vm.runInContext(code, context);
   run(source);
-  run("const readPanelLogs = refreshAppLogs, renderPermissionMatrix = renderWeaponMatrix");
+  run("const readPanelLogs = refreshAppLogs, readLaunchOptions = refreshLaunchOptions, renderPermissionMatrix = renderWeaponMatrix");
   run("renderPresets = renderAllControls = renderWeaponMatrix = renderNavBadges = () => {}");
   run("refreshAppLogs = refreshLaunchOptions = async () => {}; toast = msg => messages.push(msg)");
   return {
@@ -85,6 +85,65 @@ function page(serve = () => undefined, protocol = "http:") {
     },
   };
 }
+
+test("custom Frosty options display the launch command and keep their selection when toggling elite AI", async () => {
+  const key = "custom:真实 Default", missing = "custom:已移除";
+  const thirdParty = ["Realism", "Sound", "UI", "Extra"];
+  const active = {custom: true, ready: true, elite_ai_ready: true, profile: "真实 Default", mods_json_present: true,
+    mods: [...thirdParty, "BF1 Bot Elite Deployment"], third_party_mods: thirdParty};
+  const absent = {custom: true, ready: false, profile: "已移除", reason: "缺少 ModData/已移除 方案。请在 Frosty 中应用该方案。"};
+  const options = {profile_key: key, profile: active, custom_profiles: [key, missing], profiles: {[key]: active, [missing]: absent},
+    labels: {[key]: "自定义 Frosty 方案：真实 Default"}};
+  const ui = page(url => url === "/api/launch-options" ? response(options) : undefined);
+  const select = ui.element("selLaunchProfile"), hint = ui.element("frontlineHint");
+  select.replaceChildren = function (...children) {
+    this.options = children;
+    this.value = children.find(option => option.selected)?.value || children[0]?.value;
+  };
+  ui.run(`
+    document.createElement = () => ({});
+    app.gameDir = "game";
+    app.inspectData = {};
+    app.config = {elite_kits: {enabled: false}};
+    schedulePreview = () => {};
+  `);
+  await ui.run("readLaunchOptions()");
+  assert.deepEqual(select.options.map(option => option.value), ["auto", "none", "frontline", "elite", "elite-frontline", key, missing]);
+  assert.equal(select.value, key);
+  assert.equal(select.options[5].textContent, options.labels[key]);
+  assert.match(select.options[6].textContent, /已移除（方案缺失）$/);
+  assert.match(hint.textContent, /BF1OFFLINE\.exe -dataPath "ModData\/真实 Default"/);
+  assert.match(hint.textContent, /检测到 5 个模组，其中第三方 4 个（Realism、Sound、UI等）/);
+
+  ui.run("setEliteEnabled(true)");
+  assert.equal(select.value, key);
+  assert.equal(ui.run("app.config.elite_kits.enabled"), true);
+  ui.run("setEliteEnabled(false)");
+  assert.equal(select.value, key);
+  assert.equal(ui.run("app.config.elite_kits.enabled"), false);
+  assert.equal(ui.count("/api/launch-options"), 1);
+
+  Object.assign(active, {mods_json_present: false, elite_ai_ready: false, mods: [], third_party_mods: []});
+  options.profiles.elite = {ready: true};
+  await ui.run("readLaunchOptions()");
+  assert.match(hint.textContent, /未检测到 Patch\/mods\.json，已按基础目录结构校验/);
+  ui.run("setEliteEnabled(true)");
+  assert.equal(ui.run("app.config.elite_kits.enabled"), false);
+  assert.equal(select.value, key);
+
+  delete options.custom_profiles;
+  Object.assign(options, {profile_key: missing, profile: absent});
+  await ui.run("readLaunchOptions()");
+  assert.equal(select.value, missing);
+  assert.equal(hint.textContent, absent.reason);
+  ui.run("app.inspectData = null; setEliteEnabled(true)");
+  assert.equal(ui.run("app.config.elite_kits.enabled"), false);
+  assert.equal(select.value, missing);
+  active.elite_ai_ready = true;
+  Object.assign(options, {profile_key: key, profile: active});
+  await ui.run("readLaunchOptions()");
+  assert.match(ui.element("eliteAiCardHint").textContent, /所选自定义方案的人机精英兵资源已就绪/);
+});
 
 test("bootstrap recovers on the same page and binds each write button once", async () => {
   let offline = true;

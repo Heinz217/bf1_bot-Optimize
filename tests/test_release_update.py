@@ -118,11 +118,14 @@ class VersionSelectionTests(unittest.TestCase):
             users.mkdir(parents=True)
             (new / "gui").mkdir(parents=True)
             (users / "user-custom.json").write_bytes(b'{"name": "example"}')
-            (old / "gui/.gui_state.json").write_text(json.dumps({"launch_profile": "frontline", "frontline": True,
-                                                                "package_saved": True, "game_dir": "old"}))
-            updater.migrate_gui_settings(old, new)
+            target = new / "gui/.gui_state.json"
+            for selection in ({"launch_profile": "frontline", "frontline": True}, {"launch_profile": "custom:真实 战场"}):
+                with self.subTest(selection=selection):
+                    (old / "gui/.gui_state.json").write_text(json.dumps(selection | {"package_saved": True, "game_dir": "old"}))
+                    updater.migrate_gui_settings(old, new)
+                    self.assertEqual(json.loads(target.read_text(encoding="utf-8")), selection)
+                    target.unlink()
             self.assertEqual((new / "gui/presets/user/user-custom.json").read_bytes(), b'{"name": "example"}')
-            self.assertEqual(json.loads((new / "gui/.gui_state.json").read_text()), {"launch_profile": "frontline", "frontline": True})
 
 
 class PackageIntegrityTests(unittest.TestCase):
