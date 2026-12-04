@@ -322,9 +322,12 @@ score = 距离*1.35 - min(ordered,16)*4.0 - min(moving,16)*3.0 - min(enemies,12)
   - `[Bots]` 子开关由 5 项补齐为模组实际分发的 **20 项**（`Loadout`/`Spawn`/`Simulate`/`Navigate`/`Combat`/`Support`/`Grenades`/`Vehicles`/`VehicleDeploy`/`VehicleDrive`/`Aircraft`/`AircraftCombat`/`Cavalry`/`WaterTransport`/`Mortars`/`Behemoths`/`RandomClassRanks`/`GeometryProbe`/`VehicleProbe`/`BayonetCharge`）；
   - 对局模式改为写游戏目录的 `MapList.txt`（模组内不存在 `[Match]` 段；`MapList` 只出现在 `BF1OFFLINE.exe` 中），部署时逐行只替换模式字段并纳入备份/回滚。
 - **AI 道具禁用改为逐项勾选**　按需求把「禁止 AI 携带其它道具」的总开关改为**逐项名单** `[rules] banned_gadgets`（最多 64 项），匹配规则与 `banned_weapons` 相同（型号目录名或变体资源名），但只作用于槽位 ≥2 的候选，与主/副武器名单互不影响。
-  - 代理侧：两份名单共用 `path_in_list()`；`plan_is_bot` 仍由类选择钩子按 `local_identity` 判定，玩家配装不受影响。
+  - 代理侧：两份名单共用 `path_in_list()`；`plan_is_bot` 由类选择钩子按 AI 身份号（`player+0x38`，前缀 `0x42463144`）判定，只用受保护的 `ReadProcessMemory`，玩家配装不受影响。
   - 控制台清单只收录**已从模组二进制核实**的名字：`Syringe`/`MedicBag`/`Bandages`/`AmmoBag`/`AmmoPouch`/`AmmoCrate`/`Mortar`/`FlareGun`/`TripWire`（依据槽位 2 分类串 `Syringe,AmmoBag,AmmoPouch,AmmoCrate,FlareGun`、槽位 5 分类串 `Bandages,MedicBag,AmmoCrate,TripWire`，以及迫击炮完整路径 `Gameplay/Gadgets/Support/Mortar/U_Mortar_HE`）；其余道具用「自定义道具 ID」填写。
 - **兼容性**　`gui/logging_sys.py` 不再使用 3.11 才有的 `datetime.UTC`，改用 `datetime.timezone.utc`（输出格式不变），已在 **Python 3.10.11** 实测启动；`gui/server.py` 增加版本闸，低于 3.10 时打印一行中文提示后退出。
+- **修正：换边失败后的名册撤回**　`finish_team_request()` 原先把两次 `assign_team_bot()` 的返回值丢弃，随后立刻把请求清零：一旦 setter 拒绝（bot 状态已变、索引漂移、服务器正在 tick），目标队会**永久多出一个 AI**，模块的逐 bot 队伍表 `p1_mod+0xbb23f0` 与实际背离，而且没有任何日志。日志里的 `p1_team admission=released … physical_remove=0` 正是这条撤回路径；`runtime_44108` 在换边被拒 6 秒后无 EOR 直接卸图，`runtime_23672` 同样失败却继续打了 49 秒，符合「偶发、不必然」的表现。
+  现改为**逐项验收 + 独立重试单**：未被接受时不清零，由名册 tick 重试；原生命册路径停摆（`0x7ee01e`）时由每秒一次的诊断 tick 继续驱动；越过 4×`TEAM_TIMEOUT_MS` 后放弃，并用 `sync_bot_index()` 把逐 bot 队伍表同步成实际队伍；换图/离开时清空重试单。新增日志 `rollback_done`/`rollback_deferred`/`rollback_abandoned`/`rollback_busy`。
+  合成测试覆盖两种情形：setter 拒绝一次后由后续 tick 恢复；setter 持续拒绝时到期放弃并同步队伍表。**反向验证**：把撤回改回旧写法（丢弃返回值），第一个用例断言失败，确认测试有效。
 - **验证**　`python -m unittest discover -s tests` 53/53 通过；代理侧 12 个合成测试全通过。
 
 ## v3.5-r2 — 2026-12-01（113 条；新增「进点投掷节奏」4 条 +「弃车冷却」2 条）
