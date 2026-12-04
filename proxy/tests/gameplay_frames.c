@@ -146,6 +146,86 @@ static void test_supply(void) {
   puts("PASS stock eligibility, 15/30 m, ranking, ammo EAX and separate committed reservations");
 }
 
+/* Enter the native selector and charge comparison with real provider/recipient
+   frame layouts. Only the crate's actual inventory decrease ends its task. */
+static bool crate_candidate(unsigned bot,BYTE *player,unsigned reserve,SpotVec target) {
+  reset_frame();
+  frame_gpr[AX]=reserve; frame_gpr[SI]=(Addr)player; frame_gpr[DI]=(Addr)body;
+  frame_gpr[R13]=FIELD(unsigned,player,0x1d08);
+  FIELD(unsigned,bp,0x28)=bot; FIELD(unsigned,bp,-0x60)=5; FIELD(unsigned,bp,-0x5c)=3;
+  FIELD(SpotVec,bp,-0xc0)=target;
+  frame_xmm[6]=100; frame_xmm[7]=2; frame_xmm[11]=0; frame_xmm[14]=999;
+  return run(0x11efd4);
+}
+
+static void crate_charge(BYTE *task,unsigned bot,unsigned kind,int loaded,int reserve,const SpotVec *from) {
+  reset_frame();
+  frame_gpr[R14]=(Addr)task; frame_gpr[SI]=bot; frame_gpr[R13]=(Addr)from;
+  FIELD(unsigned,bp,-0x5c)=kind; FIELD(int,bp,-0x58)=loaded;
+  FIELD(int,bp,-0x54)=reserve; FIELD(unsigned,task,0x18)=kind;
+  assert(run(0x11f210));
+}
+
+static void drop_cleanup(unsigned bot,unsigned slot,Addr task) {
+  (void)bot;
+  assert(slot==0 && FIELD(unsigned,task,0x20)==4);
+}
+
+static void test_crate_delivery(void) {
+  BYTE crate[0x18]={0},pouch[0x18]={0},bag[0x18]={0},task[0x478]={0};
+  SpotVec position={12,3,18},other_position={21,3,18};
+  FIELD(Addr,crate,0x10)=(Addr)"Gameplay/Gadgets/Support/AmmoCrate/U_AmmoCrate";
+  FIELD(Addr,pouch,0x10)=(Addr)"Gameplay/Gadgets/Support/Ammo/U_AmmoPouch";
+  FIELD(Addr,bag,0x10)=(Addr)"Gameplay/Gadgets/Support/Ammo/U_AmmoBag";
+  Addr *gear=(Addr *)(p1_mod+0xeb5540);
+  gear[4*16+5]=gear[5*16+5]=(Addr)crate; gear[6*16+5]=(Addr)pouch; gear[7*16+5]=(Addr)bag;
+  FIELD(unsigned,human,0x1d08)=254; FIELD(unsigned,ally,0x1d08)=3;
+  FIELD(Addr,p1_mod,MOD_TICK)=10000; FIELD(unsigned,p1_mod,MOD_GENERATION)=9;
+  FIELD(Addr,task,8)=(Addr)human; FIELD(Addr,task,0x10)=(Addr)body;
+  FIELD(unsigned,task,0x18)=3; FIELD(unsigned,task,0x1c)=5;
+  FIELD(unsigned,task,0x20)=2; FIELD(Addr,task,0x30)=10000;
+  FIELD(SpotVec,task,0xac)=position; FIELD(int,task,0xbc)=25;
+  assert(crate_candidate(4,human,25,position) && crate_candidate(5,ally,18,position));
+  supply_begin((Addr)task,4);
+  assert(!crate_candidate(5,human,25,position) && crate_candidate(5,ally,18,position));
+  FIELD(unsigned,task,0x20)=4; /* failed approach: a different provider can take over */
+  assert(!crate_candidate(4,human,25,position) && crate_candidate(5,human,25,position));
+  FIELD(unsigned,task,0x20)=2;
+  STUB(p1_mod,0x11f240,frame_yes);
+  FIELD(int,task,0xc0)=1; FIELD(int,task,0xc4)=1;
+  crate_charge(task,4,3,1,1,&position);
+  assert(!task[0xc8] && FIELD(unsigned,task,0x20)==2);
+  crate_charge(task,4,3,2,0,&position); /* normal reload transfers one charge */
+  assert(task[0xc8] && FIELD(unsigned,task,0x20)==2);
+  crate_charge(task,4,3,1,-1,&position); /* transient unreadable reserve */
+  assert(FIELD(unsigned,task,0x20)==2);
+  crate_charge(task,4,3,1,0,&position);
+  assert(task[0xc8] && FIELD(unsigned,task,0x20)==3 && !task[0xc9]);
+  assert(!strcmp(FIELD(const char *,task,0x428),"crate_discharged"));
+  STUB(p1_mod,0xa8dc0,drop_cleanup);
+  reset_frame();
+  frame_gpr[R12]=(Addr)inputs; frame_gpr[R14]=(Addr)task; frame_gpr[R15]=3;
+  assert(run(0x11f5fa) && FIELD(unsigned,task,0x20)==4 && FIELD(Addr,task,0x80)==10360);
+  assert(!crate_candidate(4,ally,18,position) && crate_candidate(4,ally,18,other_position));
+  assert(!crate_candidate(5,human,25,position) && crate_candidate(5,human,25,other_position));
+  assert(crate_candidate(6,human,25,position) && crate_candidate(7,human,25,position));
+  FIELD(Addr,p1_mod,MOD_TICK)=10900;
+  assert(!crate_candidate(5,human,25,position) && crate_candidate(5,human,19,position));
+  FIELD(Addr,p1_mod,MOD_TICK)=13600;
+  assert(crate_candidate(5,human,25,position)); /* missed/destroyed crate gets a bounded retry */
+  FIELD(Addr,p1_mod,MOD_TICK)=10001; ++FIELD(unsigned,p1_mod,MOD_GENERATION);
+  assert(crate_candidate(5,human,25,position));
+  for (unsigned kind=1;kind<=6;kind++) {
+    FIELD(unsigned,task,0x20)=2; task[0xc8]=0;
+    crate_charge(task,6,kind,0,0,&position);
+    assert(task[0xc8] && FIELD(unsigned,task,0x20)==2);
+  }
+  crate_charge(task,7,3,0,0,&position);
+  assert(FIELD(unsigned,task,0x20)==2);
+  supply_assignment[1]=0;
+  puts("PASS crate demand, live assignments, single discharge, stock cleanup, other recipients and other gadgets");
+}
+
 static void test_movement(void) {
   STUB(p1_mod,0x413e0,read_ptr);
   STUB(p1_mod,0x40dd0,read_u32);
@@ -763,6 +843,7 @@ int main(int argc,char **argv) {
   FIELD(Addr,ally,0x38)=UINT64_C(0x4246314400000001);
   test_supply();
   test_movement();
+  test_crate_delivery();
   test_aa();
   test_native_shrink();
   test_team_dispatch();

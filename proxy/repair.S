@@ -56,10 +56,14 @@ begin supply_candidate
     movd xmm1,ecx
     jb 2f
     save
+    sub rsp,0x30
+    mov [rsp+0x20],r13d           /* current server roster slot */
     mov rcx,rsi
-    mov edx,[rbp-0x5c]
+    mov edx,eax
     mov r8,rdi
+    mov r9,rbp
     call [rip+r2_supply_candidate_slots]
+    add rsp,0x30
     mov [rsp+0xb0],eax
     restore
     test ecx,ecx
@@ -229,6 +233,20 @@ begin supply_begin
     call [rip+r2_supply_begin_slots+8]
     jmp [rip+r2_supply_begin_slots+16]
 slots supply_begin,3
+
+begin supply_discharge
+    mov [r14+0xc8],dil
+    cmp dword ptr [r14+0x18],3
+    jne 1f
+    save
+    mov rcx,r14
+    mov edx,esi
+    mov r8,r13
+    lea r9,[rbp-0x58]              /* live gadget magazine and reserve */
+    call [rip+r2_supply_discharge_slots]
+    restore
+1:  jmp [rip+r2_supply_discharge_slots+8]
+slots supply_discharge,2
 
 begin promote
     mov r8,r13
@@ -439,12 +457,74 @@ begin spawn
 1:  jmp [rip+r2_spawn_slots+16]
 slots spawn,3
 
+/* Team 2's eligible area. Stock already computed both crowding penalties.
+   A confirmed foot landing can be some distance from the area's center. */
+begin defender_distance
+    cmp dword ptr [r15+0x7edff8],2
+    jne 1f
+    cmp byte ptr [r15+rbp*8+0x85c311],0
+    je 1f
+    save
+    lea rcx,[r15+rbp*8+0x85c304]
+    mov rdx,[rsp+0x220]       /* native third argument: current front */
+    movaps xmm2,xmm7           /* eligible center distance */
+    call [rip+r2_defender_distance_slots]
+    movaps xmm7,xmm0
+    restore
+    addss xmm1,xmm7
+    addss xmm1,xmm0
+    comiss xmm10,xmm1
+    jbe 2f
+    mov rbx,r14
+    movaps xmm10,xmm1
+    mov [rsp+0x30],rbx
+    jmp [rip+r2_defender_distance_slots+16] /* publish the distance just ranked */
+1:  addss xmm1,xmm7
+    addss xmm1,xmm0
+    jmp [rip+r2_defender_distance_slots+8]
+2:  jmp [rip+r2_defender_distance_slots+24]
+slots defender_distance,4
+
 begin repush
     mov r8,rsi
     mov r9d,[rbp-0x50]
     call [rip+r2_repush_slots]
     jmp [rip+r2_repush_slots+8]
 slots repush,2
+
+/* The native recovery loop checks the ground, the segment and the team's
+   combat area after choosing a heading. ECX counts directions attempted at
+   this physical location. Each eight repeat the same angles. */
+begin foot_recovery_radius
+    movss xmm14,[r15+0x2290fc]       /* native 1.8 m step */
+    cmp byte ptr [rsp+0x60],0        /* confirmed terrain obstruction */
+    je 1f
+    test ecx,8
+    jz 1f
+    movss xmm14,[r15+0x229108]        /* 3 m, within the native 3.5 m sweep */
+1:  mulss xmm7,[rsp+rax*4+0x68]     /* original heading calculation */
+    jmp [rip+r2_foot_recovery_radius_slots+8]
+slots foot_recovery_radius,2
+
+/* Give a validated longer step the same movement time per metre. The native
+   absolute deadline and early completion on reaching the goal still apply. */
+begin foot_recovery_time
+    mov dword ptr [rbx+r15+0x3314e4],0x3f99999a   /* 1.2 s */
+    comiss xmm14,[r15+0x2290fc]
+    jbe 1f
+    mov dword ptr [rbx+r15+0x3314e4],0x40000000   /* 2 s for 3 m */
+1:  jmp [rip+r2_foot_recovery_time_slots+8]
+slots foot_recovery_time,2
+
+/* A cached return point has just failed the stock team-area test, or its
+   retry deadline already passed with repeated path failures. The stock code
+   now blacklists that point. Let this bot search under the normal budget. */
+begin foot_return_retry
+    mov rax,[rip+r2_foot_return_retry_slots+8]
+    mov rax,[rax]                     /* original simulation tick */
+    mov [rbx+0xb0],rax
+    jmp [rip+r2_foot_return_retry_slots+16]
+slots foot_return_retry,3
 
 /* Support's gadget slots: try a legal AmmoCrate, then run the native passes 0 and 1. */
 begin crate_pass

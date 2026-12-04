@@ -2307,6 +2307,16 @@ static float ops_point_score(const OpsPoint *p) {
          fminf(3.0f*(float)p->pending,30.0f);
 }
 
+/* The defender's native area cache records where a soldier last appeared from
+   this exact spawn entity. Use the same distance for area ranking and for the
+   subsequent friend-vs-area comparison. The native center already qualified. */
+static float defender_spawn_distance(const SpotVec *landing,const SpotVec *front,float center) {
+  float distance=hypotf(landing->x-front->x,landing->z-front->z);
+  if (!(distance<=160.0f && fabsf(landing->y-front->y)<=32.0f)) return center;
+  typedef BYTE (*InCombatArea)(const SpotVec *);
+  return ((InCombatArea)(repair_mod+0xa0770))(landing) ? distance : center;
+}
+
 static int repair_spawn_calc(const OpsPoint *points, const Addr *entities, unsigned n, int selected) {
   if (selected<0 || (unsigned)selected>=n || n>128 || points[selected].team!=1 ||
       !repair_breakthrough()) return selected;
@@ -2498,10 +2508,11 @@ static BotIdentity *bot_name_readback(BotIdentity *dest, const BotIdentity *play
 
 #define R2_DECL(s) extern const BYTE r2_##s[], r2_##s##_end[], r2_##s##_slots[]
 R2_DECL(promote); R2_DECL(wait_crew); R2_DECL(board_crew); R2_DECL(takeover);
-R2_DECL(unstick); R2_DECL(spawn); R2_DECL(repush);
+R2_DECL(unstick); R2_DECL(spawn); R2_DECL(defender_distance); R2_DECL(repush);
 R2_DECL(escape_angles); R2_DECL(escape_probe); R2_DECL(escape_last_turn);
 R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(path_step);
+R2_DECL(foot_recovery_radius); R2_DECL(foot_recovery_time); R2_DECL(foot_return_retry);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
 R2_DECL(claim_tank); R2_DECL(claim_horse); R2_DECL(claim_plane); R2_DECL(claim_marine);
@@ -2513,7 +2524,7 @@ R2_DECL(player_menu_count); R2_DECL(player_menu_equipped);
 R2_DECL(soldier_damage);
 R2_DECL(mortar_assets);
 R2_DECL(mortar_scatter); R2_DECL(fixed_interest); R2_DECL(fixed_weight);
-R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(aa_pause);
+R2_DECL(supply_candidate); R2_DECL(supply_begin); R2_DECL(supply_discharge); R2_DECL(aa_pause);
 R2_DECL(bl9_kind); R2_DECL(bl9_limits); R2_DECL(bl9_input);
 #define R2_VENEER(s) r2_##s,r2_##s##_end,r2_##s##_slots
 typedef struct {
@@ -2525,6 +2536,13 @@ typedef struct {
   BYTE applied[12];
 } GameplayHook;
 #include "bot_respawn.inc"
+static bool foot_recovery_active;
+static GameplayHook foot_recovery_hooks[] = {
+  {0x13ddc6,6,1,"\xf3\x0f\x59\x7c\x84\x68",R2_VENEER(foot_recovery_radius),0,{0x13ddcc},{0}},
+  {0x13e288,12,1,"\x42\xc7\x84\x3b\xe4\x14\x33\x00\x9a\x99\x99\x3f",R2_VENEER(foot_recovery_time),0,{0x13e294},{0}},
+  {0xd4cb2,7,1,"\x48\x8b\x05\x3f\xbc\xbd\x00",R2_VENEER(foot_return_retry),0,{MOD_TICK,0xd4cb9},{0}},
+};
+enum { FOOT_RECOVERY_NHOOK = sizeof(foot_recovery_hooks)/sizeof(foot_recovery_hooks[0]) };
 /* Only these BF1BOT planning/entry calls may reject a driver. The game's
    player controls, stock spawn menu and native SeatEnter itself stay shared. */
 static GameplayHook claim_hooks[] = {
@@ -2574,6 +2592,7 @@ static GameplayHook repair_hooks[] = {
  {0x85850,7,2,"\x48\x8b\x91\x80\x0d\x00\x00",R2_VENEER(crew_age),(Addr)route_exit_stamp,{0x85863,MOD_TICK},{0}},
  {0x9669f,7,2,"\x48\x8b\x96\x80\x0d\x00\x00",R2_VENEER(driver_age),(Addr)route_exit_stamp,{0x966b2,MOD_TICK},{0}},
  {0x128c52,8,4,"\x85\xf6\x0f\x88\x84\x01\x00\x00",R2_VENEER(spawn),(Addr)repair_spawn,{0x128c5a,0x128dde},{0}},
+ {0x1292ee,8,4,"\xf3\x0f\x58\xcf\xf3\x0f\x58\xc8",R2_VENEER(defender_distance),(Addr)defender_spawn_distance,{0x1292f6,0x129338,0x12934d},{0}},
  {0xe939a,5,4,"\xe8\x81\x78\x02\x00",R2_VENEER(repush),(Addr)repair_repush,{0xe939f},{0}},
 };
 #define R2_NHOOK (sizeof(repair_hooks)/sizeof(*repair_hooks))
@@ -2583,6 +2602,7 @@ static unsigned repair_mask;
    Remember only tasks that made it through the stock equipment/recipient scan. */
 static Addr supply_assignment[2];
 static bool supply_active;
+#include "ammo_supply.inc"
 
 static int supply_candidate(Addr player, unsigned kind, Addr soldier) {
   if ((kind!=2 && kind!=3) || !local_identity(player)) return 0;
@@ -2598,8 +2618,28 @@ static int supply_candidate(Addr player, unsigned kind, Addr soldier) {
   return 1;
 }
 
+static int supply_candidate_frame(Addr player,unsigned reserve,Addr soldier,const BYTE *frame,unsigned recipient) {
+  unsigned kind=*(const unsigned *)(frame-0x5c);
+  if (kind==3) {
+    unsigned bot=*(const unsigned *)(frame+0x28),slot=*(const unsigned *)(frame-0x60);
+    unsigned generation=__atomic_load_n((unsigned *)(p1_mod+MOD_GENERATION),__ATOMIC_RELAXED);
+    if (supply_crate_equipped(bot,slot,generation)) {
+      SpotVec position;
+      /* The stock position reader wrote three floats at rsp+0x40 (rbp-0xc0). */
+      memcpy(&position,frame-0xc0,sizeof(position));
+      uint64_t now=__atomic_load_n((uint64_t *)(p1_mod+MOD_TICK),__ATOMIC_RELAXED);
+      AcquireSRWLockShared(&crate_supply_lock);
+      bool served=crate_already_served(bot,recipient,player,soldier,(int)reserve,position,now,generation);
+      ReleaseSRWLockShared(&crate_supply_lock);
+      if (served) return -1;
+    }
+  }
+  return supply_candidate(player,kind,soldier);
+}
+
 static void supply_begin(Addr task, unsigned bot) {
   unsigned kind=spot_int(task+0x18);
+  if (kind==3 && !reserve_supply_crate(task,bot)) return;
   if ((kind==2 || kind==3) && local_identity(spot_ptr(task+8))) {
     __atomic_store_n(&supply_assignment[kind-2],task,__ATOMIC_RELEASE);
     plog("player_supply_begin bot=%u kind=%s",bot,kind==2 ? "heal" : "ammo");
@@ -2607,8 +2647,9 @@ static void supply_begin(Addr task, unsigned bot) {
 }
 
 static GameplayHook supply_hooks[] = {
- {0x11f026,5,1,"\x0f\x2f\xcf\x72\x6b",R2_VENEER(supply_candidate),(Addr)supply_candidate,{0x11f02b,0x11f096},{0}},
+ {0x11f026,5,1,"\x0f\x2f\xcf\x72\x6b",R2_VENEER(supply_candidate),(Addr)supply_candidate_frame,{0x11f02b,0x11f096},{0}},
  {0x11f1ba,5,1,"\xe8\x21\xa1\xf8\xff",R2_VENEER(supply_begin),(Addr)supply_begin,{0xa92e0,0x11f1bf},{0}},
+ {0x11f234,7,1,"\x41\x88\xbe\xc8\x00\x00\x00",R2_VENEER(supply_discharge),(Addr)supply_crate_discharged,{0x11f23b},{0}},
 };
 #define SUPPLY_NHOOK (sizeof(supply_hooks)/sizeof(*supply_hooks))
 
@@ -2989,6 +3030,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
   if (bot_respawn_mask) gameplay_watchdog(bot_respawn_hooks,BOT_RESPAWN_NHOOK,bot_respawn_mask,"bot_respawn");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
+  if (foot_recovery_active) gameplay_watchdog(foot_recovery_hooks,FOOT_RECOVERY_NHOOK,1,"infantry_recovery");
   if (defender_relief_active) gameplay_watchdog(&defender_relief_hook,1,1,"defender_relief");
   if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
@@ -3412,6 +3454,10 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   if (!patch_commit(m)) return false;
   plog("patch summary: ok=%d fail=0 skipped=0", g_npatch);
   configure_motion_log_sampling(m, image_size);
+  if (spot_bytes((Addr)m+0x13dd65,"\xf3\x44\x0f\x10\x35\x8e\xb3\x0e\x00",9) &&
+      spot_bytes((Addr)m+0xd4c6a,"\xe8\xb1\xda\x00\x00\x84\xc0\x74\x17",9))
+    foot_recovery_active=gameplay_install((Addr)m,1,foot_recovery_hooks,FOOT_RECOVERY_NHOOK,"infantry_recovery");
+  if (!foot_recovery_active) plog("infantry_recovery unavailable");
   if (GetPrivateProfileIntW(L"performance",L"spread_infantry_path_work",1,g_tweakpath)==1) {
     if (spot_bytes((Addr)m+0xe6e07,"\xba\x00\x08\x00\x00\x48\x8b\x0f",8) &&
         spot_bytes((Addr)m+0xe6e80,"\x48\x2b\x87\x70\x15\x00\x00\x48\x3d\x2c\x01\x00\x00",13))
