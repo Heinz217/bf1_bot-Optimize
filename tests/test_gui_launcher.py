@@ -27,6 +27,16 @@ raise SystemExit(int(os.environ.get('BF1_TEST_EXIT', 0)))
 
 
 class BrowserFailureTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Frontend regression tests use Node.js")
+    def test_frontend_connection_recovery(self):
+        node = shutil.which("node")
+        version = subprocess.check_output([node, "--version"], text=True).strip()
+        if int(version.lstrip("v").split(".")[0]) < 18:
+            self.skipTest("Frontend regression tests use node:test from Node.js 18+")
+        result = subprocess.run([node, "-"], cwd=ROOT, input=(ROOT / "tests/gui_connection.cjs").read_text("utf-8"),
+                                capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_startup_auto_detects_with_remembered_game_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state.json"

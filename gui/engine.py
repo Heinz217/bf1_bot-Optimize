@@ -154,7 +154,7 @@ PARAMETERS = {
         "crowding_cap": decimal(40.0, 10.0, 100.0, "部署点拥挤惩罚上限"),
     },
     "fixed_weapons": {
-        "allow_heavy_mg": boolean(True, "启用重机枪准入、瞄准和待机分支"),
+        "allow_heavy_mg": boolean(True, "允许人机登上定点重机枪。关闭后仍可使用防空炮、野战炮和攻城炮。"),
         "no_target_approach_m": decimal(15.0, 5.0, 30.0, "无目标时允许接近的水平距离（米）"),
         "standby_hold_m": decimal(18.0, 8.0, 35.0, "待机接近允许的水平距离（米）"),
         "max_height_diff_m": decimal(6.0, 2.0, 12.0, "定点武器允许的高度差（米）"),

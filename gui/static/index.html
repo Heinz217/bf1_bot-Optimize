@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>BF1BOT AI 配置台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpolygon points='14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5' stroke='%23ebb656' stroke-width='2' fill='%2311161c'/%3E%3Ccircle cx='14' cy='14' r='4.5' stroke='%23ebb656' stroke-width='1.8' fill='none'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div class="app-shell">
@@ -41,14 +41,17 @@
           <span class="pill pill-mono" id="pillPatchCount" title="当前生成的补丁条数">-- 条</span>
           <span class="pill pill-mono" id="pillCaveUsage" title=".text 尾部代码洞穴占用">-- / 3492 B</span>
         </div>
-        <button id="btnSaveRepo" class="btn btn-secondary" type="button">保存到补丁包</button>
+        <button disabled id="btnSaveRepo" class="btn btn-secondary" type="button">保存到补丁包</button>
         <button disabled id="btnQuickDeploy" class="btn btn-primary" type="button">一键部署</button>
         <button id="btnLaunchGame" class="btn btn-secondary" type="button">启动游戏</button>
       </div>
     </header>
 
     <!-- Validation Error Banner -->
-    <div id="globalBanner" class="global-banner hidden" role="alert"></div>
+    <div id="globalBanner" class="global-banner hidden" role="alert">
+      <div id="bannerMessages"></div>
+      <button id="btnRetryConnection" class="btn btn-secondary btn-sm hidden" type="button">重试连接</button>
+    </div>
 
     <!-- Main Layout -->
     <div class="workspace">
@@ -368,7 +371,7 @@
                 <button class="code-tab" data-file="config.txt" type="button">config.txt</button>
                 <button class="code-tab" data-file="all.json" type="button">all.json</button>
               </div>
-              <button id="btnCopyPreview" class="btn btn-ghost btn-sm" type="button">复制当前文件</button>
+              <button disabled id="btnCopyPreview" class="btn btn-ghost btn-sm" type="button">复制当前文件</button>
             </div>
             <pre class="code-preview" id="codePreview">加载中…</pre>
           </div>
@@ -414,9 +417,9 @@
             </div>
 </details>
             <div class="deploy-actions">
-              <button id="btnDeployGame" class="btn btn-primary" type="button">一键部署</button>
+              <button disabled id="btnDeployGame" class="btn btn-primary" type="button">一键部署</button>
               <button id="btnLaunchOriginal" class="btn btn-secondary" type="button" title="本次直接启动 BF1OFFLINE.exe，保留已部署的精英兵设置">按原方式启动本次游戏</button>
-              <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
+              <button disabled id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
             <div id="eliteProfileStatus" class="module-callout hidden" role="status" tabindex="-1"></div>
           </div>
@@ -582,6 +585,6 @@
   <!-- Toast Notification Container -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/app.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>

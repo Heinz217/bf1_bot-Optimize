@@ -18,7 +18,7 @@ const MODULE_META = {
     badge: "投掷武器",
   },
   fixed_weapons: {
-    subtitle: "控制人机对防空炮（AA）、野战炮与重机枪（MG）的接近、上座与待机范围。",
+    subtitle: "关闭后，人机不会接近或登上防空炮、野战炮、要塞炮塔、BL 9.2 攻城炮和定点重机枪。开启时可单独禁用重机枪。",
     badge: "定点武器",
   },
   aircraft_anti_aa: {
@@ -185,13 +185,20 @@ const app = {
   savedSignature: "",
   presets: [],
   preview: null,
+  previewRequest: 0,
+  initialized: false,
+  disconnected: false,
+  latestRequest: 0,
+  pendingWrites: new Set(),
   proxyStatus: null,
   gameDir: "",
   inspectData: null,
   inspectRequest: 0,
+  launchRequest: 0,
   launchOptions: null,
   eliteNotice: "",
   appLogs: null,
+  logRequest: 0,
   activeTab: "weapons",
   activePreviewFile: "bf1bot_patches.txt",
   previewTimer: null,
@@ -265,24 +272,77 @@ function floatStep(spec) {
   return 25;
 }
 
+const LAUNCHER_HELP = "请保持配置台启动窗口打开。窗口已关闭时，请双击补丁包内的「参数控制台.bat」，源码目录可运行 gui\\launch_gui.bat。";
+const CONFIG_READS = new Set(["/api/preview", "/api/schema", "/api/state", "/api/presets", "/api/proxy/status", "/api/equipment"]);
+
+class LocalConnectionError extends Error {}
+
+async function fetchResponse(url, opts, readOnly) {
+  // Bound startup and preview waits. Log analysis, exports and writes can take longer.
+  const attempts = readOnly ? 2 : 1;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const controller = readOnly && CONFIG_READS.has(url) ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(url, { ...opts, signal: controller?.signal });
+      return { response, text: await response.text() };
+    } catch {
+      if (controller?.signal.aborted) throw new Error("读取本机配置服务超时，请重试。");
+      if (attempt === attempts) {
+        throw new LocalConnectionError(readOnly ? "无法读取本机配置服务的数据。"
+          : "未收到本次操作的结果，请恢复连接并核对结果后再操作。");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+}
+
 async function api(method, url, body = undefined) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const resp = await fetch(url, opts);
-  const reqId = resp.headers.get("X-Request-Id") || "";
-  const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
-  if (!resp.ok) {
-    const trace = data.request_id || reqId;
-    const baseMsg = data.error || (data.errors && data.errors.join("; ")) || `请求失败 (${resp.status})`;
-    const err = new Error(trace ? `${baseMsg} [追踪号 ${trace}]` : baseMsg);
-    err.requestId = trace;
-    err.errorCategory = data.error_category || "";
-    throw err;
+  // Directory inspection and loading also persist the selected directory on the server.
+  const readOnly = method === "GET" || (method === "POST" && ["/api/preview", "/api/proxy/status", "/api/logs/verify"].includes(url));
+  const writesConfig = url === "/api/save-repo" || url === "/api/game-dir/deploy";
+  let writeKey;
+  if (!readOnly) {
+    writeKey = writesConfig ? "config" : JSON.stringify([method, url, opts.body]);
+    if (app.disconnected) throw new Error("请先重试连接，再执行此操作。");
+    if (writesConfig && !app.preview?.valid) throw new Error("请等待当前配置通过校验后再保存或部署。");
+    if (app.pendingWrites.has(writeKey)) throw new Error("此操作正在处理，请稍候。");
+    app.pendingWrites.add(writeKey);
+    if (writesConfig) updateWriteButtons();
   }
-  return data;
+  const request = ++app.latestRequest;
+  try {
+    const { response, text } = await fetchResponse(url, opts, readOnly);
+    let data;
+    try { data = JSON.parse(text); } catch { data = null; }
+    const trace = data?.request_id || response.headers.get("X-Request-Id") || "";
+    if (!response.ok || !data || typeof data !== "object") {
+      const message = data?.error || data?.errors?.join("; ") || (response.ok
+        ? `本机配置服务返回了无法读取的数据（HTTP ${response.status}）。${readOnly ? "" : "请核对结果后再操作。"}`
+        : `请求失败（HTTP ${response.status}）`);
+      const err = new Error(trace ? `${message} [追踪号 ${trace}]` : message);
+      err.requestId = trace;
+      err.errorCategory = data?.error_category || "";
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    // Let newer requests report connectivity. An older background read may still
+    // be retrying after the user has successfully revalidated the configuration.
+    if (err instanceof LocalConnectionError && url !== "/api/preview" && app.initialized &&
+        request === app.latestRequest) showConnectionError();
+    throw err;
+  } finally {
+    if (writeKey) app.pendingWrites.delete(writeKey);
+    if (writesConfig) updateWriteButtons();
+  }
 }
 
 async function reportClientError(payload) {
@@ -317,15 +377,18 @@ function toast(message, kind = "ok") {
   }, 3400);
 }
 
-function showGlobalBanner(messages) {
+function showGlobalBanner(messages, retry = false) {
   const banner = document.getElementById("globalBanner");
-  if (!messages || !messages.length) {
-    banner.classList.add("hidden");
-    banner.textContent = "";
-    return;
-  }
-  banner.classList.remove("hidden");
-  banner.innerHTML = messages.map((m) => `<div>• ${escapeHtml(m)}</div>`).join("");
+  banner.classList.toggle("hidden", !messages.length);
+  document.getElementById("bannerMessages").innerHTML = messages.map(m => `<div>${escapeHtml(m)}</div>`).join("");
+  document.getElementById("btnRetryConnection").classList.toggle("hidden", !retry);
+}
+
+function showConnectionError() {
+  app.disconnected = true;
+  invalidatePreview(true);
+  showGlobalBanner([`无法连接本机配置服务（${window.location.origin}）。${LAUNCHER_HELP}`,
+    "请核对启动窗口显示的地址。在此页重试可保留已编辑的设置。"], true);
 }
 
 function updateDirtyIndicator() {
@@ -473,58 +536,81 @@ function applySearch(rawQuery) {
 }
 
 function schedulePreview() {
+  const request = invalidatePreview(app.disconnected);
   updateDirtyIndicator();
   renderWeaponMatrix();
   renderNavBadges();
-  clearTimeout(app.previewTimer);
-  app.previewTimer = setTimeout(runPreview, 120);
+  app.previewTimer = setTimeout(() => runPreview(request), 120);
 }
 
-async function runPreview() {
+function invalidatePreview(unavailable) {
+  clearTimeout(app.previewTimer);
+  app.preview = null;
+  if (!unavailable) showGlobalBanner([]);
+  renderTopStatus(unavailable);
+  renderCaveAndDiff();
+  renderCodePreview();
+  return ++app.previewRequest;
+}
+
+async function runPreview(request = invalidatePreview(app.disconnected)) {
   try {
     const data = await api("POST", "/api/preview", { config: app.config });
+    if (request !== app.previewRequest) return;
+    if (typeof data.valid !== "boolean" || (!data.valid && !Array.isArray(data.errors))) {
+      throw new Error("本机配置服务返回了无效的预览结果，请核对启动窗口的地址后重试。");
+    }
+    app.disconnected = false;
     app.preview = data;
     renderTopStatus();
     renderCaveAndDiff();
     renderCodePreview();
-    if (!data.valid) {
-      showGlobalBanner(data.errors);
-    } else {
-      showGlobalBanner([]);
-    }
+    showGlobalBanner(data.valid ? [] : data.errors);
   } catch (err) {
-    setValidationUnavailable();
-    showGlobalBanner([err.message]);
+    if (request !== app.previewRequest) return;
+    if (err instanceof LocalConnectionError) {
+      showConnectionError();
+    } else {
+      invalidatePreview(true);
+      showGlobalBanner([err.message], true);
+    }
   }
 }
 
 /* ---------- Rendering: Top Status & Nav Badges ---------- */
-function setValidationUnavailable() {
-  const pill = document.getElementById("pillValidation");
-  pill.textContent = "无法校验";
-  pill.className = "pill pill-danger";
+function updateWriteButtons() {
+  const disabled = !app.preview?.valid || app.pendingWrites.has("config");
+  for (const id of ["btnSaveRepo", "btnSaveRepoSecondary", "btnDeployGame", "btnQuickDeploy"]) {
+    document.getElementById(id).disabled = disabled;
+  }
 }
 
-function renderTopStatus() {
+function renderTopStatus(unavailable = false) {
   const p = app.preview;
   const pillVal = document.getElementById("pillValidation");
   const pillCount = document.getElementById("pillPatchCount");
   const pillCave = document.getElementById("pillCaveUsage");
-  const saveBtn = document.getElementById("btnSaveRepo");
-  const deployBtn = document.getElementById("btnDeployGame");
-
-  if (!p) return;
-  document.getElementById("btnQuickDeploy").disabled = !p.valid;
+  updateWriteButtons();
+  document.getElementById("btnCopyPreview").disabled = !p?.files;
+  if (!p?.cave_map) {
+    pillCave.textContent = "— B";
+    document.getElementById("sidebarCaveText").textContent = "—";
+    document.getElementById("sidebarCaveFill").style.width = "0";
+  }
+  if (!p?.diff) document.getElementById("navBadgeDiff").textContent = "—";
+  if (!p) {
+    pillVal.textContent = unavailable ? "无法校验" : "校验中…";
+    pillVal.className = unavailable ? "pill pill-danger" : "pill pill-neutral";
+    pillCount.textContent = "— 条";
+    document.getElementById("previewPatchCounts").textContent = "";
+    return;
+  }
   if (p.valid) {
     pillVal.textContent = "校验通过";
     pillVal.className = "pill pill-ok";
-    saveBtn.disabled = false;
-    deployBtn.disabled = false;
   } else {
     pillVal.textContent = `校验失败 (${p.errors.length})`;
     pillVal.className = "pill pill-danger";
-    saveBtn.disabled = true;
-    deployBtn.disabled = true;
   }
 
   pillCount.textContent = `当前 ${p.row_count} 条`;
@@ -812,7 +898,7 @@ function renderWeaponMatrix() {
     {
       name: "定点重机枪 MG",
       stateClass: mgAllowed ? "state-active" : "state-banned",
-      stateText: mgAllowed ? "允许上座" : "禁用/原版",
+      stateText: mgAllowed ? "允许上座" : "禁止上座",
       detail: m.fixed_weapons.enabled
         ? `接近 ${m.fixed_weapons.no_target_approach_m}m · 维持 ${m.fixed_weapons.standby_hold_m}m`
         : "定点武器模块已关闭",
@@ -820,13 +906,11 @@ function renderWeaponMatrix() {
       tab: "weapons",
     },
     {
-      name: "防空炮 / 野战炮",
-      stateClass: m.fixed_weapons.enabled ? "state-active" : "state-stock",
-      stateText: m.fixed_weapons.enabled ? "主动上座" : "原版",
-      detail: m.aircraft_anti_aa.enabled
-        ? `飞机反AA ${m.aircraft_anti_aa.aa_acquisition_range_m}m`
-        : "飞机反AA已关闭",
-      targetCard: "card-mod-aircraft_anti_aa",
+      name: "固定炮位",
+      stateClass: m.fixed_weapons.enabled ? "state-active" : "state-banned",
+      stateText: m.fixed_weapons.enabled ? "允许上座" : "禁止上座",
+      detail: "防空炮、野战炮、要塞炮塔与 BL 9.2",
+      targetCard: "card-mod-fixed_weapons",
       tab: "weapons",
     },
     {
@@ -889,7 +973,8 @@ function renderWeaponMatrix() {
   banBtn.textContent = "AI 迫击炮部署开关：" + (mortarBanned ? "关" : "开");
   banBtn.setAttribute("aria-pressed", String(!mortarBanned));
   const mgBtn = document.getElementById("btnToggleHeavyMg");
-  mgBtn.textContent = mgAllowed ? "禁用定点重机枪" : "允许定点重机枪";
+  mgBtn.disabled = !m.fixed_weapons.enabled;
+  mgBtn.textContent = mgBtn.disabled ? "定点武器已关闭" : mgAllowed ? "禁用定点重机枪" : "允许定点重机枪";
 }
 
 /* ---------- Rendering: Module Cards ---------- */
@@ -1970,6 +2055,7 @@ function renderAllControls() {
 
 /* ---------- App Diagnostics Log Viewer ---------- */
 async function refreshAppLogs() {
+  const request = ++app.logRequest;
   const params = new URLSearchParams();
   const level = document.getElementById("logFilterLevel")?.value || "ALL";
   const category = document.getElementById("logFilterCategory")?.value || "";
@@ -1983,10 +2069,11 @@ async function refreshAppLogs() {
 
   try {
     const data = await api("GET", `/api/app-logs?${params.toString()}`);
+    if (request !== app.logRequest) return;
     app.appLogs = data;
     renderAppLogs();
   } catch (err) {
-    toast(err.message, "danger");
+    if (request === app.logRequest) document.getElementById("appLogSessionMeta").textContent = `日志读取失败。${err.message}`;
   }
 }
 
@@ -2136,7 +2223,7 @@ async function inspectGameDir(dir, { readExisting = false, notify = true } = {})
       toast("游戏目录扫描完成");
     }
   } catch (err) {
-    if (request !== app.inspectRequest) return;
+    if (request !== app.inspectRequest || err instanceof LocalConnectionError) return;
     showReadWarning(err.message);
     toast(err.message, "danger");
   }
@@ -2167,9 +2254,10 @@ async function refreshLaunchOptions() {
     eliteChk.checked = Boolean(app.config.elite_kits.enabled);
   }
   const inspected = app.inspectRequest;
+  const request = ++app.launchRequest;
   try {
     const res = await api("GET", "/api/launch-options");
-    if (inspected !== app.inspectRequest) return;
+    if (request !== app.launchRequest || inspected !== app.inspectRequest) return;
     app.launchOptions = res;
     refreshEliteAiHint();
     renderEliteProfile(app.inspectData?.elite_profile);
@@ -2208,13 +2296,14 @@ async function refreshLaunchOptions() {
       }
     }
   } catch (err) {
-    if (pill) pill.textContent = "方案：未知";
+    if (pill && request === app.launchRequest && inspected === app.inspectRequest) pill.textContent = "方案：未知";
   }
 }
 
 async function saveLaunchOptions() {
   const sel = document.getElementById("selLaunchProfile");
   if (!sel) return;
+  app.launchRequest++;
   try {
     await api("POST", "/api/launch-options", { profile: sel.value });
     const opt = sel.options[sel.selectedIndex];
@@ -2272,16 +2361,17 @@ function syncEliteToggle() {
 
 async function refreshVanillaStatus() {
   const pill = document.getElementById("vanillaPill");
+  const inspected = app.inspectRequest;
   const dir = document.getElementById("gameDirInput").value.trim();
   if (!dir) { if (pill) pill.textContent = "纯净备份：未扫描目录"; return; }
   try {
     const res = await api("GET", "/api/game-dir/vanilla?game_dir=" + encodeURIComponent(dir));
-    if (pill) {
+    if (pill && inspected === app.inspectRequest) {
       const count = Object.keys(res.files || {}).length;
       pill.textContent = res.present ? "纯净备份：已保存 " + count + " 个文件" : "纯净备份：首次部署时创建";
     }
   } catch (err) {
-    if (pill) pill.textContent = "纯净备份：未知";
+    if (pill && inspected === app.inspectRequest) pill.textContent = "纯净备份：未知";
   }
 }
 
@@ -2343,6 +2433,12 @@ async function deployToGame() {
 }
 
 function bindEvents() {
+  const searchInput = document.getElementById("settingsSearch");
+  searchInput.addEventListener("input", ev => applySearch(ev.target.value));
+  searchInput.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
+  });
+  document.getElementById("btnClearSearch").addEventListener("click", clearSearch);
   const conquestInput = document.getElementById("conquestTarget");
   const conquestStatus = document.getElementById("conquestStatus");
   const conquestForm = document.getElementById("conquestForm");
@@ -2431,7 +2527,6 @@ function bindEvents() {
 
   document.getElementById("btnToggleHeavyMg").addEventListener("click", () => {
     const fw = app.config.modules.fixed_weapons;
-    fw.enabled = true;
     fw.allow_heavy_mg = !fw.allow_heavy_mg;
     renderAllModuleGrids();
     schedulePreview();
@@ -2607,17 +2702,15 @@ function bindEvents() {
 }
 
 async function init() {
+  const retry = document.getElementById("btnRetryConnection");
+  if (retry.disabled) return;
+  retry.disabled = true;
+  retry.textContent = "正在连接…";
   try {
-    bindEvents();
-    const searchInput = document.getElementById("settingsSearch");
-    if (searchInput) {
-      searchInput.addEventListener("input", (ev) => applySearch(ev.target.value));
-      searchInput.addEventListener("keydown", (ev) => {
-        if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
-      });
+    if (app.initialized) {
+      await runPreview();
+      return;
     }
-    const clearSearchBtn = document.getElementById("btnClearSearch");
-    if (clearSearchBtn) clearSearchBtn.addEventListener("click", () => clearSearch());
     const [schema, state, presetsData, proxyStatus, equipment] = await Promise.all([
       api("GET", "/api/schema"),
       api("GET", "/api/state"),
@@ -2658,20 +2751,39 @@ async function init() {
     showTarget(state.game_dir);
     renderPresets();
     renderAllControls();
-    await runPreview();
+    app.disconnected = false;
+    app.initialized = true;
+    bindEvents();
     refreshAppLogs().catch(() => {});
-
     if (state.game_dir) {
       inspectGameDir(state.game_dir, { notify: false });
     } else {
       refreshLaunchOptions();
     }
+    await runPreview();
   } catch (err) {
     const hint = document.getElementById("targetHint");
-    hint.title = hint.textContent = "初始化失败（请检查控制台窗口）";
-    setValidationUnavailable();
-    showGlobalBanner([`初始化失败：${err.message}`]);
+    hint.title = hint.textContent = "配置台初始化失败";
+    if (err instanceof LocalConnectionError) {
+      showConnectionError();
+    } else {
+      invalidatePreview(true);
+      showGlobalBanner([`初始化失败：${err.message}`], true);
+    }
+  } finally {
+    retry.disabled = false;
+    retry.textContent = "重试连接";
   }
 }
 
-document.addEventListener("DOMContentLoaded", init);
+document.addEventListener("DOMContentLoaded", () => {
+  if (window.location.protocol === "file:") {
+    document.getElementById("targetHint").textContent = "本地文件";
+    document.getElementById("brandSub").textContent = "需要启动本机配置服务";
+    invalidatePreview(true);
+    showGlobalBanner([`配置台需要通过本机服务打开。${LAUNCHER_HELP}`]);
+    return;
+  }
+  document.getElementById("btnRetryConnection").addEventListener("click", init);
+  return init();
+});
