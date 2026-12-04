@@ -203,6 +203,35 @@ ELITE_PARAMETERS = {
 TWEAK_OPERATIONS_PARAMETERS = {
     "defender_reinforcements": boolean(True, "行动模式：在保留驻守的前提下，增援受压的友方据点。"),
 }
+RESPAWN_PARAMETERS = {
+    "enabled": boolean(False, "部署配置后，从配置台或「启动离线游戏.bat」重新启动游戏。") | {"label": "自定义整局重生时间"},
+    "seconds": decimal(15, 0, 86400, "按 15 秒基础时间换算，可填小数。模式自身的基础时间会影响实际等待，选点和部署也需要时间。") | {"label": "重生等待（秒，按 15 秒基准）"},
+    "apply_to_bots": boolean(True, "关闭后保留填写的秒数，玩家与人机均沿用模式原有的基础等待。人机额外等待可单独设置。") | {"label": "允许同时修改人机重生时间"},
+    "bot_extra_seconds": integer(0, 0, 86400, "已阵亡的人机获准部署后，再等待这些秒数。0 表示立即交还原生部署流程。此项可单独启用。") | {"label": "仅人机额外等待（秒）"},
+}
+VEHICLE_CLAIM_GROUPS = {
+    "地面载具与战马": (
+        ("heavy_tank", "重型坦克（A7V）", 50), ("landship", "陆行舰（Mark V）", 50),
+        ("light_tank", "轻型坦克（FT-17）", 50), ("assault_tank", "突击坦克（圣沙蒙）", 50),
+        ("artillery_truck", "火炮卡车", 100), ("assault_truck", "突击卡车", 100),
+        ("armored_car", "装甲车", 100), ("motorcycle", "摩托车", 100),
+        ("ground_transport", "其他地面运输载具", 100), ("horse", "战马", 100)),
+    "飞机与飞艇": (
+        ("fighter", "战斗机", 100), ("attack_plane", "攻击机", 100), ("bomber", "轰炸机", 100),
+        ("heavy_bomber", "重型轰炸机", 100), ("coastal_airship", "沿岸飞艇", 100)),
+    "舰艇与战争巨兽": (
+        ("torpedo_boat", "鱼雷艇", 100), ("landing_craft", "登陆艇", 100),
+        ("destroyer", "驱逐舰", 100), ("behemoth", "战争巨兽", 100)),
+    "固定武器": (
+        ("stationary_mg", "固定机枪", 100), ("stationary_aa", "固定防空炮", 100),
+        ("stationary_gun", "野战炮与攻城炮", 100)),
+}
+VEHICLE_CLAIM_PARAMETERS = {
+    key: integer(default, 0, 100,
+                 "原版人机的常规部署不选择重型轰炸机。此比例只在已有驾驶请求经过本补丁时生效。"
+                 if key == "heavy_bomber" else "") | {"label": label, "group": group}
+    for group, items in VEHICLE_CLAIM_GROUPS.items() for key, label, default in items
+}
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
         "CPU 调度方式。自动：把整个 CPU 掩码交给 Windows 调度器（推荐，核心多、占用高）。"
@@ -557,6 +586,8 @@ def default_config(extensions=None):
         "tweak_operations": defaults(TWEAK_OPERATIONS_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
         "aircraft": defaults(AIRCRAFT_PARAMETERS),
+        "respawn": defaults(RESPAWN_PARAMETERS),
+        "vehicle_claims": defaults(VEHICLE_CLAIM_PARAMETERS),
         "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "map_list": {"mode": None},
         "operations": defaults(OPERATIONS_PARAMETERS),
@@ -676,6 +707,8 @@ def normalize_config(config, extensions=None):
                 tweak_operations=_normalize_fields(config.get("tweak_operations", {}), TWEAK_OPERATIONS_PARAMETERS, "tweak_operations"),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
                 aircraft=_normalize_fields(config.get("aircraft", {}), AIRCRAFT_PARAMETERS, "aircraft"),
+                respawn=_normalize_fields(config.get("respawn", {}), RESPAWN_PARAMETERS, "respawn"),
+                vehicle_claims=_normalize_fields(config.get("vehicle_claims", {}), VEHICLE_CLAIM_PARAMETERS, "vehicle_claims"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
                 mod_config=_normalize_mod(config.get("mod_config", {})),
                 map_list=_normalize_map_list(config.get("map_list", {})), weapon_extensions=chosen)
@@ -1080,8 +1113,8 @@ def _update_ini_section(text, root, target_section, bots, header=None):
     lines = text.splitlines(keepends=True)
     seen_root, seen_bots = set(), set()
     first_section, bots_end, in_bots = len(lines), None, False
-    for index, (section, match, header) in enumerate(_ini_lines(text)):
-        if header:
+    for index, (section, match, is_header) in enumerate(_ini_lines(text)):
+        if is_header:
             first_section = min(first_section, index)
             if in_bots and bots_end is None:
                 bots_end = index
@@ -1120,6 +1153,13 @@ def _update_ini_section(text, root, target_section, bots, header=None):
 
 
 def update_tweaks(text, config):
+    new_file = not text
+    existing_keys = {(section, match[2].casefold()) for section, match, _ in _ini_lines(text) if match}
+    for section, specs in (("respawn", RESPAWN_PARAMETERS), ("vehicle_claims", VEHICLE_CLAIM_PARAMETERS)):
+        fields = {key: (key, str(int(value) if isinstance(value, bool) else value))
+                  for key, value in config[section].items()
+                  if new_file or (section, key) in existing_keys or value != specs[key]["default"]}
+        text = _update_ini_section(text, {}, section, fields)
     values = {"enabled": int(config["mortar_enabled"]),
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
     text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
@@ -1146,6 +1186,32 @@ def update_tweaks(text, config):
 def _read_ini(path):
     data = path.read_bytes()
     return data.decode("utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else data.decode("utf-8-sig", errors="surrogateescape")
+
+
+def _read_numeric_section(text, section_name, specs):
+    values = {}
+    for section, match, _ in _ini_lines(text):
+        if section != section_name or not match:
+            continue
+        key, raw = match[2].casefold(), _unquote(match[3]).strip()
+        if key not in specs or key in values:
+            continue
+        spec = specs[key]
+        try:
+            if spec["type"] == "bool":
+                value = {"0": False, "1": True}[raw]
+            elif spec["type"] == "int":
+                if not INTEGER_TEXT.fullmatch(raw):
+                    raise ValueError
+                value = int(raw, 10)
+            else:
+                if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", raw):
+                    raise ValueError
+                value = float(raw)
+            values[key] = _check_field(value, spec, f"{section_name}.{key}")
+        except (KeyError, ValueError, OverflowError):
+            values[key] = spec["default"]
+    return defaults(specs) | values
 
 
 def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None, map_list_path=None):
@@ -1181,8 +1247,9 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     performance = {}
     aircraft = {}
     seen_rules = set()
-    if tweaks.is_file():
-        for section, match, _ in _ini_lines(_read_ini(tweaks)):
+    tweak_text = _read_ini(tweaks) if tweaks.is_file() else ""
+    if tweak_text:
+        for section, match, _ in _ini_lines(tweak_text):
             if section == "aircraft" and match:
                 key, value = match[2].lower(), _unquote(match[3])
                 if key in AIRCRAFT_PARAMETERS and INTEGER_TEXT.fullmatch(value):
@@ -1245,6 +1312,8 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
     config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, tweak_operations=tweak_operations, performance=performance, aircraft=aircraft,
+                                   respawn=_read_numeric_section(tweak_text, "respawn", RESPAWN_PARAMETERS),
+                                   vehicle_claims=_read_numeric_section(tweak_text, "vehicle_claims", VEHICLE_CLAIM_PARAMETERS),
                                    operations=operations, modules=modules, spot=spot, mod_config=mod,
                                    map_list=map_list, weapon_extensions=selected), extensions)
     return config, len(rows)
@@ -1596,14 +1665,26 @@ def frontline_profile(game):
     return launch_profile_status(game, "frontline")
 
 
+def respawn_launch_args(game):
+    """Both native settings affect every participant. A bot opt-out must keep the stock rules."""
+    path = Path(game) / TWEAK_FILE
+    settings = _read_numeric_section(_read_ini(path) if path.is_file() else "", "respawn", RESPAWN_PARAMETERS)
+    if not settings["enabled"] or not settings["apply_to_bots"]:
+        return ""
+    seconds = settings["seconds"]
+    return (f"-Server.SoldierRespawnTimeScale {seconds / 15:.12g} "
+            f"-SyncedGame.ManDownTimeModifier {min(1, seconds / 29):.12g}")
+
+
 def launch_selection(game, key):
     status = launch_profile_status(game, key)
     if not status["ready"]:
         raise ConfigError(f"启动方案不可用：{status['reason']}")
-    if not status["profile"]:
-        return None, ""
-    path = status["path"] if key == "auto" else "ModData/" + status["profile"]
-    return status["profile"], f'-dataPath "{path}"'
+    args = respawn_launch_args(game)
+    if status["profile"]:
+        path = status["path"] if key == "auto" else "ModData/" + status["profile"]
+        args = f'-dataPath "{path}"' + (" " + args if args else "")
+    return status["profile"], args
 
 
 def launch_args(game, frontline=False, profile=None):
@@ -1643,6 +1724,8 @@ def get_schema():
         "elite_kits": ELITE_PARAMETERS,
         "performance": PERFORMANCE_PARAMETERS,
         "aircraft": AIRCRAFT_PARAMETERS,
+        "respawn": RESPAWN_PARAMETERS,
+        "vehicle_claims": VEHICLE_CLAIM_PARAMETERS,
         "operations": OPERATIONS_PARAMETERS,
         "tweak_operations": TWEAK_OPERATIONS_PARAMETERS,
         "mod_config": {

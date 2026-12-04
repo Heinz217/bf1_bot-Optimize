@@ -54,6 +54,10 @@ OPTIONS = {
     "vehicles": ("enable_player_seat_priority enable_passenger_approach enable_driver_takeover enable_vehicle_unstuck "
                  "enable_bl9_howitzer driver_takeover_delay_ms driver_retry_ticks unstuck_trigger_ms unstuck_speed_max "
                  "unstuck_min_move_m unstuck_reverse_ms unstuck_forward_ms unstuck_max_attempts"),
+    "vehicle_claims": ("heavy_tank landship light_tank assault_tank artillery_truck assault_truck armored_car "
+                       "motorcycle ground_transport horse fighter attack_plane bomber heavy_bomber coastal_airship "
+                       "torpedo_boat landing_craft destroyer behemoth stationary_mg stationary_aa stationary_gun"),
+    "respawn": "enabled seconds apply_to_bots bot_extra_seconds",
     "grenades": "base_cooldown_pct dense_contact_ms",
 }
 OPTIONS = {section: keys.split() for section, keys in OPTIONS.items()}

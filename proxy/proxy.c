@@ -1449,6 +1449,7 @@ static BYTE repair_wait_crew_calc(const CrewSnapshot *v, unsigned team) {
 }
 
 typedef BYTE (*NativeSeatEnter)(Addr,Addr,unsigned);
+static bool claim_driver_allowed(Addr player,Addr entity);
 
 /* The foot approach has already checked distance, height, combat area and the
    engine's offered seat. Some hull entrances offer only a side seat. */
@@ -1486,6 +1487,7 @@ static BYTE promote_to_driver(const CrewSnapshot *v, Addr player, ULONGLONG now,
   if (!s->vacant_at) s->vacant_at=now;
   if (now-s->vacant_at < repair_delay_ms || now < s->retry_at || !enter) return 0;
   s->retry_at=now+600;
+  if (!claim_driver_allowed(player,v->entity)) return 0;
   BYTE ok=enter(player,v->entity,0);
   if (!ok || spot_int(player+0x1d30)!=0 || spot_ptr(player+0x1d38)!=v->entity ||
       seat_occupant(v,0)!=player) return 0;
@@ -2284,7 +2286,34 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
   perf_exit(t, &v35_calls, &v35_qpc_sum);
 }
 
+static void observe_vehicle_claims(ULONGLONG now);
 #include "player_priority.inc"
+static bool is_bl9(const char *model);
+/* Read strict decimal integers with the same optional quotes and trailing
+   ;/# comments accepted by the configuration console. Win32 handles key case. */
+static unsigned profile_uint_setting(const WCHAR *ini,const WCHAR *section,const WCHAR *key,
+                                     unsigned fallback,unsigned maximum) {
+  WCHAR text[256];
+  DWORD n=GetPrivateProfileStringW(section,key,L"",text,256,ini);
+  WCHAR *comment=wcspbrk(text,L";#");
+  if (comment) *comment=0;
+  else if (n==255) return fallback;
+  WCHAR *start=text+wcsspn(text,L" \t");
+  WCHAR *end=start+wcslen(start);
+  while (end>start && (end[-1]==L' ' || end[-1]==L'\t')) --end;
+  if (end-start>=2 && (*start==L'"' || *start==L'\'') && end[-1]==*start) { ++start; --end; }
+  *end=0;
+  start+=wcsspn(start,L" \t");
+  WCHAR *digit=start+(*start==L'+' || *start==L'-');
+  if (*digit<L'0' || *digit>L'9') return fallback;
+  WCHAR *tail;
+  errno=0;
+  long value=wcstol(start,&tail,10);
+  if (errno==ERANGE || value<0 || (unsigned long)value>maximum) return fallback;
+  return tail[wcsspn(tail,L" \t")] ? fallback : (unsigned)value;
+}
+
+#include "vehicle_claims.inc"
 #include "defender_relief.inc"
 #include "elite_kits.inc"
 #include "loadout_rules.inc"
@@ -2364,6 +2393,8 @@ R2_DECL(route_reply); R2_DECL(crew_age); R2_DECL(driver_age);
 R2_DECL(path_step);
 R2_DECL(p1_call); R2_DECL(p1_tank); R2_DECL(p1_plane); R2_DECL(p1_room);
 R2_DECL(p1_reserved);
+R2_DECL(claim_tank); R2_DECL(claim_horse); R2_DECL(claim_plane); R2_DECL(claim_marine);
+R2_DECL(claim_crew); R2_DECL(claim_boat); R2_DECL(claim_seat_correction); R2_DECL(claim_coastal_entry);
 R2_DECL(p1_dispatch);
 R2_DECL(crate_pass); R2_DECL(crate_filter);
 R2_DECL(weapon_filter); R2_DECL(weapon_verify);
@@ -2381,6 +2412,23 @@ typedef struct {
   unsigned continuation[3];
   BYTE applied[12];
 } GameplayHook;
+#include "bot_respawn.inc"
+/* Only these BF1BOT planning/entry calls may reject a driver. The game's
+   player controls, stock spawn menu and native SeatEnter itself stay shared. */
+static GameplayHook claim_hooks[] = {
+  {0x7cf9c,5,1,"\xe8\xdf\xeb\xff\xff",R2_VENEER(claim_tank),(Addr)claim_tank_choice,{0x7cfa1},{0}},
+  {0x7cca5,5,1,"\x4c\x8b\x4c\x24\x48",R2_VENEER(claim_horse),(Addr)claim_point,{0x7ccaa,0x7cd15},{0}},
+  {0x7d1d3,5,1,"\x4c\x8b\x4c\x24\x48",R2_VENEER(claim_plane),(Addr)claim_point,{0x7d1d8,0x7d268},{0}},
+  {0xf2d4f,11,1,"\x8b\x6c\x24\x30\x48\x8d\x05\x26\x9e\x91\x00",R2_VENEER(claim_marine),(Addr)claim_point,{0xf2d5a,0xf2ced,0xa0cb80},{0}},
+  {0x114977,5,1,"\xe8\x64\xca\xf2\xff",R2_VENEER(claim_crew),(Addr)claim_planned_occupant,{0x11497c},{0}},
+  {0x114fbc,5,1,"\xe8\x1f\xc4\xf2\xff",R2_VENEER(claim_crew),(Addr)claim_planned_occupant,{0x114fc1},{0}},
+  {0xf2947,5,1,"\xe8\x94\xea\xf4\xff",R2_VENEER(claim_boat),(Addr)claim_planned_occupant,{0xf294c},{0}},
+  {0x6d175,8,1,"\x48\x05\xd0\x61\xd4\x00\xff\xd0",R2_VENEER(p1_call),(Addr)claim_enter,{0x6d17d},{0}},
+  {0x8598d,8,1,"\x48\x05\xd0\x61\xd4\x00\xff\xd0",R2_VENEER(p1_call),(Addr)claim_enter,{0x85995},{0}},
+  {0xeb6ca,11,1,"\x48\x05\xd0\x61\xd4\x00\x49\x8b\xcf\xff\xd0",R2_VENEER(claim_seat_correction),(Addr)claim_enter,{0xeb6d5},{0}},
+  {0x1224b6,11,1,"\x48\x05\xd0\x61\xd4\x00\x45\x8b\xc6\xff\xd0",R2_VENEER(claim_coastal_entry),(Addr)claim_enter,{0x1224c1},{0}}
+};
+#define CLAIM_NHOOK (sizeof(claim_hooks)/sizeof(*claim_hooks))
 static unsigned sight_mask;
 static GameplayHook sight_hooks[] = {
  {0xba6d5,5,SIGHT_REACTION|SIGHT_SMOKE,"\xe8\x06\x0a\x08\x00",R2_VENEER(p1_call),(Addr)sight_aim,{0xba6da},{0}},
@@ -2644,7 +2692,7 @@ static GameplayHook name_hooks[] = {
 };
 
 static GameplayHook player_hooks[] = {
- {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
+ {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM|P1_CLAIMS,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
  {0x7cdcc,5,P1_DEPLOY,"\xe8\x7f\x3e\xfc\xff",R2_VENEER(p1_tank),(Addr)player_deploy_enabled,{0x7cdd1},{0}},
  {0x7d107,5,P1_DEPLOY,"\xe8\x44\x3b\xfc\xff",R2_VENEER(p1_plane),(Addr)player_deploy_enabled,{0x7d10c},{0}},
  {0xf0087,5,P1_DEPLOY,"\x41\xff\xd0\x84\xc0",R2_VENEER(p1_reserved),(Addr)player_reserved,{0xf008c},{0}},
@@ -2753,7 +2801,9 @@ static DWORD WINAPI watchdog(LPVOID param) {
   spot_watchdog();
   vehicle_watchdog();
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
+  if (claim_active) gameplay_watchdog(claim_hooks,CLAIM_NHOOK,1,"vehicle_claims");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
+  if (bot_respawn_active) gameplay_watchdog(bot_respawn_hooks,BOT_RESPAWN_NHOOK,1,"bot_respawn");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
   if (defender_relief_active) gameplay_watchdog(&defender_relief_hook,1,1,"defender_relief");
   if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
@@ -3226,6 +3276,10 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
     if (!bl9_active) plog("bl9_howitzer unavailable");
   }
   fixed_seat_policy=fixed_seat_settings((Addr)m);
+  if (claim_config()) {
+    claim_active=gameplay_install((Addr)m,1,claim_hooks,CLAIM_NHOOK,"vehicle_claims");
+    if (!claim_active) plog("vehicle_claims unavailable; native claims retained");
+  }
   if (fixed_seat_policy!=FIXED_ALLOW) {
     fixed_seat_active=gameplay_install((Addr)m,1,fixed_seat_hooks,FIXED_SEAT_NHOOK,"fixed_weapon_seats");
     plog("fixed_weapon_seats policy=%s installed=%d",
@@ -3233,6 +3287,11 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   }
 
   p1_mod=(Addr)m;
+  bot_extra_ms=respawn_extra_millis(g_tweakpath);
+  if (bot_extra_ms) {
+    bot_respawn_active=gameplay_install(p1_mod,1,bot_respawn_hooks,BOT_RESPAWN_NHOOK,"bot_respawn");
+    plog("bot_respawn extra_ms=%u installed=%u",bot_extra_ms,(unsigned)bot_respawn_active);
+  }
   sight_reaction_ms=GetPrivateProfileIntW(L"rules",L"shotgun_reaction_ms",0,g_tweakpath);
   if (sight_reaction_ms>800) sight_reaction_ms=0;
   sight_smoke=GetPrivateProfileIntW(L"rules",L"smoke_sight",0,g_tweakpath)==1;
@@ -3255,6 +3314,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   if (team_match_limit<4 || team_match_limit>255) team_match_limit=0;
   if (GetPrivateProfileIntW(L"teams",L"enable_player_team_priority",1,g_tweakpath)==1) p1_features|=P1_TEAM;
   if (GetPrivateProfileIntW(L"vehicles",L"enable_player_seat_priority",1,g_tweakpath)==1) p1_features|=P1_SEAT;
+  if (claim_active && !p1_features) p1_features=P1_CLAIMS;
   if (p1_features && !gameplay_install((Addr)m,p1_features,player_hooks,P1_NHOOK,"p1_hooks")) {
     p1_features=0;
     plog("p1_hooks disabled: EXPECT or relay failed");

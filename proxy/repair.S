@@ -514,6 +514,22 @@ begin p1_call
     jmp [rip+r2_p1_call_slots+8]
 slots p1_call,2
 
+/* Both sites replace an original call in the offline bot's own update. */
+begin respawn_health
+    mov edx,esi
+    mov r8,r12
+    mov r9,r15
+    call [rip+r2_respawn_health_slots]
+    jmp [rip+r2_respawn_health_slots+8]
+slots respawn_health,2
+
+begin respawn_permission
+    mov r9d,edi
+    call [rip+r2_respawn_permission_slots]
+    test al,al
+    jmp [rip+r2_respawn_permission_slots+8]
+slots respawn_permission,2
+
 begin path_step
     mov r9,[rdi+0x1570]
     call [rip+r2_path_step_slots]
@@ -529,6 +545,73 @@ slots \name,2
 .endm
 deployment p1_tank,rbx
 deployment p1_plane,r14
+
+/* These are BF1BOT's own candidate loops. A skipped point/option continues
+   the stock search; the bot can still choose an infantry class or passenger. */
+begin claim_tank
+    mov r9,rbx
+    call [rip+r2_claim_tank_slots]
+    jmp [rip+r2_claim_tank_slots+8]
+slots claim_tank,2
+
+.macro claim_option name,row,key,bot
+begin \name
+    save
+    mov rcx,\row
+    mov rdx,\key
+    .ifc \bot,stack
+      mov r8d,[rsp+0xc0+0x34] /* unshifted bot index in the aircraft loop */
+    .else
+      mov r8d,\bot
+    .endif
+    call [rip+r2_\name\()_slots]
+    test al,al
+    jz 1f
+    restore
+    .ifc \name,claim_marine
+      mov ebp,[rsp+0x30]
+      mov rax,[rip+r2_\name\()_slots+24] /* stock bot deployment plans */
+    .else
+      mov r9,[rsp+0x48]
+    .endif
+    jmp [rip+r2_\name\()_slots+8]
+1:  restore
+    jmp [rip+r2_\name\()_slots+16]
+    .ifc \name,claim_marine
+      slots \name,4
+    .else
+      slots \name,3
+    .endif
+.endm
+claim_option claim_horse,rbx,r15,r12d
+claim_option claim_plane,r14,rbx,stack
+claim_option claim_marine,r14,rsi,r13d
+
+/* The behemoth and large naval planners have the same snapshot, seat and
+   roster-index locations. Island transport stores them in a smaller frame. */
+.macro claim_occupant name,snapshot,seat,bot
+begin \name
+    lea rdx,[rsp+\snapshot]
+    mov r8d,\seat
+    mov r9d,\bot
+    call [rip+r2_\name\()_slots]
+    jmp [rip+r2_\name\()_slots+8]
+slots \name,2
+.endm
+claim_occupant claim_crew,0x50,edi,r12d
+claim_occupant claim_boat,0x30,ebx,edi
+
+begin claim_seat_correction
+    mov rcx,r15
+    call [rip+r2_claim_seat_correction_slots]
+    jmp [rip+r2_claim_seat_correction_slots+8]
+slots claim_seat_correction,2
+
+begin claim_coastal_entry
+    mov r8d,r14d
+    call [rip+r2_claim_coastal_entry_slots]
+    jmp [rip+r2_claim_coastal_entry_slots+8]
+slots claim_coastal_entry,2
 
 begin p1_reserved
     lea r9,[rdi+0x38]

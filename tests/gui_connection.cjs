@@ -110,6 +110,7 @@ test("custom Frosty options display the launch command and keep their selection 
     mods: [...thirdParty, "BF1 Bot Elite Deployment"], third_party_mods: thirdParty};
   const absent = {custom: true, ready: false, profile: "已移除", reason: "缺少 ModData/已移除 方案。请在 Frosty 中应用该方案。"};
   const options = {profile_key: key, profile: active, custom_profiles: [key, missing], profiles: {[key]: active, [missing]: absent},
+    respawn_args: "-Server.SoldierRespawnTimeScale 2 -SyncedGame.ManDownTimeModifier 1",
     labels: {[key]: "自定义 Frosty 方案：真实 Default"}};
   const ui = page(url => url === "/api/launch-options" ? response(options) : undefined);
   const select = ui.element("selLaunchProfile"), hint = ui.element("frontlineHint");
@@ -129,7 +130,7 @@ test("custom Frosty options display the launch command and keep their selection 
   assert.equal(select.value, key);
   assert.equal(select.options[5].textContent, options.labels[key]);
   assert.match(select.options[6].textContent, /已移除（方案缺失）$/);
-  assert.match(hint.textContent, /BF1OFFLINE\.exe -dataPath "ModData\/真实 Default"/);
+  assert.ok(hint.textContent.includes('BF1OFFLINE.exe -dataPath "ModData/真实 Default" ' + options.respawn_args));
   assert.match(hint.textContent, /检测到 5 个模组，其中第三方 4 个（Realism、Sound、UI等）/);
 
   ui.run("setEliteEnabled(true)");

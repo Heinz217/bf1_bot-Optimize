@@ -99,6 +99,81 @@ ms=61000 thread=1 sparta_level_unload_cleanup
 
 
 class CompilerTests(unittest.TestCase):
+    def test_individual_vehicle_claims_deploy_reload_and_reset(self):
+        defaults = engine.default_config()["vehicle_claims"]
+        self.assertEqual({key for key, value in defaults.items() if value != 100},
+                         {"heavy_tank", "landship", "light_tank", "assault_tank"})
+        self.assertEqual({defaults[key] for key in defaults if defaults[key] != 100}, {50})
+        self.assertEqual(engine.normalize_config({})["vehicle_claims"], defaults)
+        self.assertEqual(engine.load_repo_config()["vehicle_claims"], defaults)
+        changes = {"heavy_tank": 0, "landship": 80, "fighter": 23, "stationary_aa": 2}
+        config = {"vehicle_claims": changes}
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            tweaks = game / engine.TWEAK_FILE
+            old = "[vehicle_claims]\r\nHEAVY_TANK = 65 ; keep\r\nunknown=7\r\n[foreign]"
+            tweaks.write_bytes(old.encode("utf-16"))
+            result = engine.deploy_to_game_dir(config, game)
+            self.assertEqual(engine.load_game_config(game)["config"]["vehicle_claims"], defaults | changes)
+            text = tweaks.read_bytes().decode("utf-16")
+            self.assertIn("HEAVY_TANK = 0 ; keep\r\nunknown=7\r\n", text)
+            self.assertIn("[foreign]", text)
+            engine.rollback_backup(game, result["backup_id"])
+            self.assertEqual(tweaks.read_bytes(), old.encode("utf-16"))
+        for bad in (-1, 101, 1.5, True, "20"):
+            with self.subTest(value=bad), self.assertRaises(engine.ConfigError):
+                engine.normalize_config({"vehicle_claims": {"fighter": bad}})
+
+    def test_ini_input_and_bot_only_extra_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            engine.deploy_to_game_dir({}, game)
+            tweaks = game / engine.TWEAK_FILE
+            write_text(tweaks, '[VeHiCle_Claims]\nheavy_tank="0" ; reserved\nlight_tank=-1\n'
+                       'fighter=5_0\nlandship=101\n[respawn]\nenabled=0\nseconds=nan\nbot_extra_seconds=7\n')
+            config = engine.load_game_config(game)["config"]
+            self.assertEqual(config["vehicle_claims"], engine.default_config()["vehicle_claims"] | {"heavy_tank": 0})
+            self.assertEqual(config["respawn"]["seconds"], 15)
+            self.assertEqual(config["respawn"]["bot_extra_seconds"], 7)
+            self.assertEqual(engine.launch_args(game, profile="none"), "")
+            config["respawn"]["bot_extra_seconds"] = 9
+            engine.deploy_to_game_dir(config, game)
+            self.assertEqual(engine.load_game_config(game)["config"]["respawn"]["bot_extra_seconds"], 9)
+            self.assertEqual(engine.launch_args(game, profile="none"), "")
+            for invalid in (-1, 86401, 1.5):
+                with self.subTest(invalid=invalid), self.assertRaises(engine.ConfigError):
+                    engine.normalize_config({"respawn": {"bot_extra_seconds": invalid}})
+
+    def test_respawn_options_reach_both_launchers_with_the_selected_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            exe = game / "BF1OFFLINE.exe"
+            exe.touch()
+            frosty_profile(game, "自选 方案")
+            state = game / "state.json"
+            write_text(state, json.dumps({"game_dir": str(game), "launch_profile": "custom:自选 方案"}))
+            prefix = '-dataPath "ModData/自选 方案"'
+            self.assertEqual(engine.respawn_launch_args(game), "")
+            for seconds, scale, down in ((0, "0", "0"), (7.5, "0.5", "0.258620689655"),
+                                          (30, "2", "1"), (86400, "5760", "1")):
+                with self.subTest(seconds=seconds):
+                    cfg = {"respawn": {"enabled": True, "seconds": seconds, "apply_to_bots": True}}
+                    engine.deploy_to_game_dir(cfg, game)
+                    self.assertEqual(engine.load_game_config(game)["config"]["respawn"], engine.normalize_config(cfg)["respawn"])
+                    args = f"-Server.SoldierRespawnTimeScale {scale} -SyncedGame.ManDownTimeModifier {down}"
+                    with patch.object(server.os, "startfile", create=True) as start, patch.object(server, "STATE_PATH", state):
+                        server.launch_offline_game(game, original_resources=True)
+                        start.assert_called_once_with(str(exe), arguments=args, cwd=str(game))
+                        start.reset_mock()
+                        server.launch_from_package(None)
+                        start.assert_called_once_with(str(exe), arguments=f"{prefix} {args}", cwd=str(game))
+            for cfg in ({"enabled": False, "seconds": 0}, {"enabled": True, "seconds": 30, "apply_to_bots": False}):
+                engine.deploy_to_game_dir({"respawn": cfg}, game)
+                self.assertEqual(engine.launch_args(game, profile="custom:自选 方案"), prefix)
+            for value in (-1, 86401, float("nan"), float("inf"), True):
+                with self.subTest(value=value), self.assertRaises(engine.ConfigError):
+                    engine.normalize_config({"respawn": {"seconds": value}})
+
     def test_elite_config_round_trip_and_legacy_ini(self):
         elite = dict(enabled=True, max_per_team=2, respawn_cooldown_s=0, classes="runner, SENTRY")
         built = self.round_trip({"elite_kits": elite})

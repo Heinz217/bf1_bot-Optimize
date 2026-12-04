@@ -226,6 +226,7 @@ function fmtBytes(n) {
 
 function fmtValueHint(key, val, spec) {
   if (val == null) return "保留原值";
+  if (spec.group && key in (app.schema?.vehicle_claims || {})) return `${val}%`;
   if (key === "shotgun_reaction_ms") return val === 0 ? "原版" : `${val} ms`;
   if (key === "post_shot_ticks") return `${val} tick`;
   if (key === "fixed_aa_pause_ticks") return `${val} / 32 tick`;
@@ -238,7 +239,7 @@ function fmtValueHint(key, val, spec) {
   if (key.endsWith("_m") || key === "search_radius_m") {
     return `${val} m`;
   }
-  if (key.endsWith("_seconds")) {
+  if (key === "seconds" || key.endsWith("_seconds")) {
     return `${val} s`;
   }
   if (key === "heal_health_threshold") {
@@ -629,8 +630,8 @@ function renderTopStatus(unavailable = false) {
     const base = app.schema.default_config;
     const config = p.config;
     const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
-      || ["elite_kits", "tweak_operations", "aircraft", "operations", "performance"].some(group =>
-        Object.keys(base[group]).some(key => config[group][key] !== base[group][key]))
+      || ["elite_kits", "tweak_operations", "aircraft", "operations", "performance", "respawn", "vehicle_claims"].some(group =>
+        Object.keys(base[group] || {}).some(key => config[group]?.[key] !== base[group][key]))
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || (config.map_list || {}).mode !== (base.map_list || {}).mode
       || config.mod_config.bots !== base.mod_config.bots
@@ -1156,6 +1157,8 @@ function createParamControl(targetObj, key, spec, disabled) {
   } else {
     // int or float slider + number input
     const isInt = spec.type === "int";
+    const respawnInput = targetObj === app.config?.respawn;
+    const secondsInput = respawnInput && key === "seconds";
     const step = isInt ? (spec.max - spec.min >= 1000 ? 10 : 1) : floatStep(spec);
     const wrap = document.createElement("div");
     wrap.className = "slider-control";
@@ -1174,7 +1177,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     num.className = "num-input";
     num.min = String(spec.min);
     num.max = String(spec.max);
-    num.step = String(isInt ? 1 : step);
+    num.step = secondsInput ? "any" : String(isInt ? 1 : step);
     num.value = String(targetObj[key]);
     num.disabled = disabled;
     num.setAttribute("aria-label", label);
@@ -1183,7 +1186,7 @@ function createParamControl(targetObj, key, spec, disabled) {
       const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
       if (Number.isNaN(parsed)) return;
       const clamped = Math.min(spec.max, Math.max(spec.min, parsed));
-      const finalVal = isInt ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
+      const finalVal = secondsInput ? clamped : isInt ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
       targetObj[key] = finalVal;
       slider.value = String(finalVal);
       num.value = String(finalVal);
@@ -1196,7 +1199,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     };
 
     slider.addEventListener("input", () => applyNum(slider.value));
-    if (key === "respawn_cooldown_s" || key === "shotgun_reaction_ms") num.addEventListener("input", () => {
+    if (respawnInput || key === "respawn_cooldown_s" || key === "shotgun_reaction_ms") num.addEventListener("input", () => {
       if (num.value !== "" && num.validity.valid) {
         targetObj[key] = num.valueAsNumber;
         slider.value = num.value;
@@ -1205,7 +1208,7 @@ function createParamControl(targetObj, key, spec, disabled) {
       }
     });
     num.addEventListener("change", () => applyNum(num.value));
-    if (key !== "respawn_cooldown_s") wrap.appendChild(slider);
+    if (!respawnInput && key !== "respawn_cooldown_s") wrap.appendChild(slider);
     wrap.appendChild(num);
     row.appendChild(wrap);
   }
@@ -1236,7 +1239,46 @@ function renderAllModuleGrids() {
   renderGroup("supportVehiclesGrid", MODULE_GROUPS.support_vehicles);
   document.getElementById("aircraftSettings").replaceChildren(...Object.entries(app.schema.aircraft).map(([key, spec]) =>
     createParamControl(app.config.aircraft, key, spec, false)));
+  renderVehicleClaims();
   renderGroup("tacticsGrid", MODULE_GROUPS.tactics);
+}
+
+function renderVehicleClaims() {
+  const container = document.getElementById("vehicleClaimSettings");
+  if (!container || !app.schema.vehicle_claims) return;
+  const open = new Set(Array.from(container.querySelectorAll("details[open]"), el => el.dataset.group));
+  const groups = new Map();
+  for (const [key, spec] of Object.entries(app.schema.vehicle_claims)) {
+    if (!groups.has(spec.group)) {
+      const fold = document.createElement("details");
+      fold.className = "fold";
+      fold.dataset.group = spec.group;
+      fold.open = open.has(spec.group);
+      const heading = document.createElement("summary");
+      heading.textContent = spec.group;
+      fold.append(heading);
+      groups.set(spec.group, fold);
+    }
+    groups.get(spec.group).append(createParamControl(app.config.vehicle_claims, key, spec, false));
+  }
+  container.replaceChildren(...groups.values());
+}
+
+function renderRespawnSettings() {
+  const container = document.getElementById("respawnSettings");
+  if (!container || !app.schema.respawn) return;
+  const settings = app.config.respawn;
+  const master = createParamControl(settings, "enabled", app.schema.respawn.enabled, false);
+  const controls = ["seconds", "apply_to_bots"].map(key =>
+    createParamControl(settings, key, app.schema.respawn[key], !settings.enabled));
+  const toggle = master.querySelector("input");
+  toggle.addEventListener("change", () => {
+    for (const row of controls) {
+      for (const input of row.querySelectorAll("input")) input.disabled = !toggle.checked;
+    }
+  });
+  const extra = createParamControl(settings, "bot_extra_seconds", app.schema.respawn.bot_extra_seconds, false);
+  container.replaceChildren(master, ...controls, extra);
 }
 
 /* ---------- Rendering: Weapon Extensions ---------- */
@@ -1331,6 +1373,7 @@ function refreshEliteAiHint() {
 }
 
 function renderSpotAndModTab() {
+  renderRespawnSettings();
   renderCombatSight();
   renderExperiment();
   // 1. AutoSpot card
@@ -2301,7 +2344,7 @@ async function refreshLaunchOptions() {
         hint.textContent = st.reason;
       } else if (st?.profile) {
         const path = (current === "auto" && st.path) || `ModData/${st.profile}`;
-        hint.textContent = `启动命令：BF1OFFLINE.exe -dataPath "${path}"。`;
+        hint.textContent = `启动命令：BF1OFFLINE.exe -dataPath "${path}"${res.respawn_args ? " " + res.respawn_args : ""}。`;
         if (st.custom && st.mods_json_present === false) {
           hint.textContent += "未检测到 Patch/mods.json，已按基础目录结构校验。";
         } else if (st.mods) {
@@ -2311,7 +2354,7 @@ async function refreshLaunchOptions() {
           hint.textContent += `检测到 ${st.mods.length} 个模组，其中第三方 ${thirdParty.length} 个${names ? `（${names}${extra}）` : ""}。`;
         }
       } else {
-        hint.textContent = "使用原游戏资源。";
+        hint.textContent = res.respawn_args ? `启动命令：BF1OFFLINE.exe ${res.respawn_args}。` : "使用原游戏资源。";
       }
     }
   } catch (err) {

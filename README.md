@@ -237,6 +237,8 @@ bf1_bot-Optimize/
 
 - **Misaka_Mikoto_01** — 原版 **`BF1BOT_3779779 Pre-Alpha v0.3`** 离线人机模组作者，为本项目提供了全部离线人机运行基础（本仓库与发行包不含其闭源二进制）。
 
+- **[Faolanation](https://github.com/Faolanation)** — 提供了离线重生时间参数换算与实测记录。
+
 - **[siilm/battlefield-director](https://github.com/siilm/battlefield-director)**（`MIT`）— 提供了人机近距开火反应窗与手雷烟雾视线遮挡的原生观测思路，以及部分装备数据参考。
 
 - **[bili-22/BF1.ServerAdminTools](https://github.com/bili-22/BF1.ServerAdminTools)** — 提供了《战地 1》完整中文武器与装备目录的数据来源参考（`Features/Data/WeaponData.cs`）。

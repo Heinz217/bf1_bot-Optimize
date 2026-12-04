@@ -1,5 +1,5 @@
 /* Called on the offline server's roster tick and the stock deployment / team paths. */
-enum { P1_SEAT=1, P1_DEPLOY=2, P1_TEAM=4 };
+enum { P1_SEAT=1, P1_DEPLOY=2, P1_TEAM=4, P1_CLAIMS=8 };
 static unsigned p1_features, deploy_grace_ms, team_match_limit;
 static Addr p1_mod;
 
@@ -934,6 +934,8 @@ static void player_roster_tick(Addr manager, Addr roster, unsigned count) {
   ((void (*)(Addr,Addr,unsigned))(p1_mod+0x12e5f0))(manager,roster,count);
   if (!spot_game || __atomic_load_n((Addr *)(p1_mod+0xeca360),__ATOMIC_RELAXED)!=spot_game) return;
   ULONGLONG now=GetTickCount64();
+  observe_vehicle_claims(now);
+  if (p1_features==P1_CLAIMS) return;
   Addr world=p1_read_ptr(spot_game+SERVER_WORLD), identity=0;
   Addr player=world ? roster_local(roster,count,now,&identity) : 0;
   unsigned mode=__atomic_load_n((unsigned *)(p1_mod+0x7edff8),__ATOMIC_RELAXED);

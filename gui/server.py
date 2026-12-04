@@ -113,7 +113,8 @@ class LocalServer(ThreadingHTTPServer):
             labels = engine.LAUNCH_PROFILE_LABELS | {key: engine.custom_profile_label(name) for key, name in custom.items()}
             profiles = {key: engine.launch_profile_status(self.game_dir, key) for key in labels} if self.game_dir else {}
             return dict(profile_key=self.launch_profile, frontline=self.launch_profile == "frontline",
-                        profile=profiles.get(self.launch_profile), profiles=profiles, labels=labels, custom_profiles=list(custom))
+                        profile=profiles.get(self.launch_profile), profiles=profiles, labels=labels, custom_profiles=list(custom),
+                        respawn_args=engine.respawn_launch_args(self.game_dir) if self.game_dir else "")
 
     def state(self):
         with engine.WRITE_LOCK:
