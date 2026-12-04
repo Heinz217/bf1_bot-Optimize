@@ -12,6 +12,10 @@ if ([Console]::IsOutputRedirected) {
 }
 
 $PackageRoot = Split-Path -Parent $PSScriptRoot
+$operationLog = try { & (Join-Path $PSScriptRoot "operation_log.ps1") $PackageRoot "uninstall" } catch {}
+if ($operationLog -isnot [scriptblock]) { $operationLog = {} }
+& $operationLog "started"
+trap { & $operationLog "unhandled_error" 1; break }
 
 function Write-Info([string]$Msg) { Write-Host $Msg -ForegroundColor Cyan }
 function Write-Ok([string]$Msg)   { Write-Host $Msg -ForegroundColor Green }
@@ -173,40 +177,49 @@ Write-Host ""
 $targetDir = $null
 if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
     $targetDir = $GameDir.Trim().Trim('"').TrimEnd('\')
+    & $operationLog "target_explicit" -Target $targetDir
 } else {
     $detected = Find-BF1GameDir -RootHint $PackageRoot
     if ($NonInteractive) {
         $targetDir = $detected
+        & $operationLog "target_automatic" -Target $targetDir
     } elseif ($detected) {
         Write-Info "检测到战地1离线目录：$detected"
         $ans = Read-Host "按回车确认还原此目录，或输入 N 手动选择目录"
         if ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim().Equals("Y", [System.StringComparison]::OrdinalIgnoreCase)) {
             $targetDir = $detected
+            & $operationLog "target_automatic" -Target $targetDir
         } else {
             $targetDir = Select-GameDirManually
+            & $operationLog "target_manual" -Target $targetDir
         }
     } else {
         Write-Warn "未自动检测到战地1游戏目录，请在弹出窗口中选择 BF1OFFLINE.exe..."
         $targetDir = Select-GameDirManually
+        & $operationLog "target_manual" -Target $targetDir
     }
 }
 
 if ([string]::IsNullOrWhiteSpace($targetDir) -or -not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+    & $operationLog "target_missing" 1
     Write-Err "[取消] 未指定有效的战地1游戏目录。"
     exit 1
 }
 
 if (-not (Test-Path -LiteralPath (Join-Path $targetDir "BF1OFFLINE.exe") -PathType Leaf)) {
+    & $operationLog "executable_missing" 1
     Write-Err "[错误] 所选目录中未找到 BF1OFFLINE.exe：$targetDir"
     exit 1
 }
 
 if (Get-Process -Name "BF1OFFLINE" -ErrorAction SilentlyContinue) {
+    & $operationLog "game_running" 1
     Write-Err "[错误] 检测到 BF1OFFLINE.exe 正在运行，请先完全退出游戏后再执行还原。"
     exit 1
 }
 
 if (-not (Test-DirWritable $targetDir)) {
+    & $operationLog "target_not_writable" 1
     Write-Err "[错误] 当前没有权限写入游戏目录：$targetDir"
     Write-Err "请右键点击「一键卸载还原.bat」-> 选择「以管理员身份运行」后重试。"
     exit 1
@@ -219,6 +232,7 @@ try {
         [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 } catch {
     Write-Err "[错误] 无法锁定游戏目录，请先关闭其他安装或还原程序。"
+    & $operationLog "target_lock_failed" 1
     exit 1
 }
 try {
@@ -230,7 +244,9 @@ try {
             if ($line -match '^\s*version\s*=\s*(\S+)') { Write-Info "[卸载] 当前安装版本：$($Matches[1])" }
         }
     }
+    & $operationLog "checking_upstream"
     if (Test-OriginalBf1BotDll -Path $dstBot) {
+        & $operationLog "restoring_upstream"
         if ([IO.File]::Exists($dstProxy)) {
             # Replace atomically so a locked destination cannot lose the current DLL.
             if (Test-OriginalBf1BotDll -Path $dstProxy) {
@@ -244,17 +260,22 @@ try {
             [IO.File]::Move($dstBot, $dstProxy)
         }
     } elseif ([IO.File]::Exists($dstBot) -or -not (Test-OriginalBf1BotDll -Path $dstProxy)) {
+        & $operationLog "upstream_missing"
         throw "无法识别原版模组的位置，请核对 bf1bot.dll 和 dinput8.dll：$targetDir"
     }
+    & $operationLog "verifying_restoration"
     if (-not (Test-OriginalBf1BotDll -Path $dstProxy)) { throw "还原后 dinput8.dll 校验失败。" }
+    & $operationLog "removing_patch_files"
     foreach ($name in @("bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", "bf1bot_patch.log", "bf1bot_patch_version.txt")) {
         [IO.File]::Delete((Join-Path $targetDir $name))
     }
     Write-Ok "[还原成功] 游戏目录已恢复原版 BF1BOT v0.3 模组：$targetDir"
 } catch {
     Write-Err "[错误] $($_.Exception.Message)"
+    & $operationLog "uninstall_failed" 1
     exit 1
 } finally {
     $lock.Dispose()
 }
+& $operationLog "completed" 0
 exit 0

@@ -11,8 +11,19 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
-$python = Join-Path (Split-Path -Parent $PSScriptRoot) "gui\runtime\python.exe"
+$packageRoot = Split-Path -Parent $PSScriptRoot
+$operationLog = try { & (Join-Path $PSScriptRoot "operation_log.ps1") $packageRoot "update_online" } catch {}
+if ($operationLog -isnot [scriptblock]) { $operationLog = {} }
+& $operationLog "started" -Target $GameDir
+trap { & $operationLog "unhandled_error" 1; break }
+& $operationLog ("channel_" + $Channel.ToLowerInvariant())
+if ($CheckOnly) { & $operationLog "check_only" }
+if ($DryRun) { & $operationLog "dry_run" }
+if ($NoMirror) { & $operationLog "no_mirror" }
+if ($ForceMirror) { & $operationLog "force_mirror" }
+$python = Join-Path $packageRoot "gui\runtime\python.exe"
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    & $operationLog "runtime_missing" 1
     Write-Host "[错误] 缺少随包 Python。请完整解压发行包。" -ForegroundColor Red
     exit 1
 }
@@ -24,5 +35,9 @@ if ($ForceMirror) { $arguments += "--force-mirror" }
 if ($DryRun) { $arguments += "--dry-run" }
 if ($Tag) { $arguments += @("--tag", $Tag) }
 if ($GameDir) { $arguments += @("--game-dir", [IO.Path]::GetFullPath($GameDir)) }
+& $operationLog "updater_dispatched"
 & $python @arguments
-exit $LASTEXITCODE
+$resultCode = $LASTEXITCODE
+if ($resultCode -eq 0) { & $operationLog "completed" $resultCode }
+else { & $operationLog "updater_failed" $resultCode }
+exit $resultCode

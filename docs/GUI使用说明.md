@@ -91,6 +91,8 @@ powershell -ExecutionPolicy Bypass -File .\gui\launch_gui.ps1
 - **对局遥测验收**：调用 `tools/verify_runtime_log.py` 解析 `reports\runtime_<pid>.log`，以 KPI 卡片与完整报告展示行为频次、前线切换、卡死/翻越、攻城炮、空中突击部署与 `spot_stats`。
 
 ### 2.6 运行诊断与全链路追溯日志（`bf1bot_logs/`）
+
+- 双击 `一键打包日志.bat` 打开小窗口后，默认即选中完整日志，可按上下键切换完整/精简并回车开始（也可用鼠标选择和点击），还可直接核对或浏览游戏目录、调整保存目录。默认将 ZIP 保存在与 `启动离线游戏.bat` 同级的补丁包根目录，仅在该目录不可写时回退系统临时目录，并在结果中显示实际位置。
 - 自动在程序根目录创建 `bf1bot_logs/`（已加入 `.gitignore`），维护两份 5 MiB × 5 份 UTF-8 轮转日志：`bf1bot_gui.log`（单行结构化文本）与 `bf1bot_gui_events.jsonl`（JSONL 事件流）。
 - 每次启动分配唯一 `session_id`，每次请求分配 `request_id`（贯穿 `X-Request-Id` 与错误提示），记录 `stage`、根因分类、`duration_ms`、`root_cause` 与脱敏堆栈，并自动接收浏览器前端异常上报；界面支持按级别、分类、追踪号筛选并一键导出脱敏报告 `bf1bot_gui_diagnostics.txt`。
 - 所有日志与导出均经集中脱敏：仓库/游戏/用户路径分别替换为 `<REPO_DIR>` / `<GAME_DIR>` / `C:\Users\<USER>`，自动擦除用户名、主机名、非回环 IP、SID、邮箱与凭据字段。

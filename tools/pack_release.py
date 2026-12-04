@@ -44,13 +44,17 @@ GAME_LAUNCHER = "启动离线游戏.bat"
 GUI_LAUNCHER = "参数控制台.bat"
 LOCAL_UPDATE = "一键更新-本地包.bat"
 ONLINE_UPDATE = "一键检查更新.bat"
+LOG_COLLECTOR_FILES = (
+    "一键打包日志.bat", "scripts/collect_logs.py", "scripts/collect_logs_ui.ps1",
+    "scripts/diagnostics_context.py", "scripts/operation_log.ps1",
+)
 RELEASE_FILES = (
     "一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, LOCAL_UPDATE, ONLINE_UPDATE,
     "安装与回退说明.txt", "新手请先看.txt", "scripts/install.ps1", "scripts/uninstall.ps1",
     "scripts/check_update.ps1", "scripts/update_local.ps1", "scripts/update_release.py", "scripts/update_mirrors.txt",
 )
 WINDOWS_TEXT_FILES = tuple(
-    name for name in (*GUI_FILES, *RELEASE_FILES, *ELITE_PREPARE_SCRIPTS)
+    name for name in (*GUI_FILES, *RELEASE_FILES, *ELITE_PREPARE_SCRIPTS, *LOG_COLLECTOR_FILES)
     if name.endswith((".bat", ".ps1")) or name in ("安装与回退说明.txt", "新手请先看.txt")
 )
 EXTENSION_FILES = ("extensions/corridor_roof_guard.json", "extensions/vehicle_goal_hysteresis.json")
@@ -290,7 +294,7 @@ def package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elit
         entries[VERDUN_MOD] = dest
 
     release = REPO / "release"
-    entries.update({name: release / name for name in RELEASE_FILES})
+    entries.update({name: release / name for name in (*RELEASE_FILES, *LOG_COLLECTOR_FILES)})
     if elite_plugin is not None:
         entries.update({name: release / name for name in ELITE_PREPARE_SCRIPTS})
     entries.update({name: REPO / name for name in ("VERSION", *GUI_FILES)})
@@ -331,6 +335,9 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
     if not isinstance(hashes, dict) or hashes.keys() != contents:
         raise ValueError("Manifest file list must contain exactly every payload file")
     required = {"VERSION", *GUI_FILES, *RELEASE_FILES, *(f"files/{name}" for name in PATCH_FILES), PROXY}
+    # Older releases predate the collector. New bundles must ship its entry point and both helpers together.
+    if contents.intersection(LOG_COLLECTOR_FILES):
+        required.update(LOG_COLLECTOR_FILES)
     if not manifest["development"]:
         required.update((CONQUEST_PLUGIN, ELITE_PLUGIN))
     if ELITE_PLUGIN in contents:

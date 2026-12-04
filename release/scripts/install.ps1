@@ -13,6 +13,10 @@ if ([Console]::IsOutputRedirected) {
 }
 
 $PackageRoot = Split-Path -Parent $PSScriptRoot
+$operationLog = try { & (Join-Path $PSScriptRoot "operation_log.ps1") $PackageRoot "install" } catch {}
+if ($operationLog -isnot [scriptblock]) { $operationLog = {} }
+& $operationLog "started"
+trap { & $operationLog "unhandled_error" 1; break }
 $FilesDir    = Join-Path $PackageRoot "files"
 $SrcProxy    = Join-Path $FilesDir "dinput8.dll"
 $SrcPatches  = Join-Path $FilesDir "bf1bot_patches.txt"
@@ -243,7 +247,10 @@ function Find-BF1GameDir {
 }
 
 if ($DetectOnly) {
-    Find-BF1GameDir -RootHint $PackageRoot
+    $detected = Find-BF1GameDir -RootHint $PackageRoot
+    if ($detected) { & $operationLog "detect_found" 0 -Target $detected }
+    else { & $operationLog "detect_missing" 0 }
+    $detected
     return
 }
 
@@ -335,6 +342,7 @@ function Get-VerifiedPackageInfo {
         }
     }
     if ($problems.Count -gt 0) {
+        & $operationLog "package_integrity_failed" 1
         Write-Err "[错误] 安装包不完整，以下文件缺失或损坏："
         foreach ($problem in $problems) { Write-Err "  - $problem" }
         Write-Err "请从官方发布页取得 ZIP 和 SHA256SUMS.txt，核对完整 ZIP 的 SHA-256，再重新完整解压到一个新文件夹。"
@@ -354,6 +362,7 @@ $python = Join-Path $PackageRoot "gui\runtime\python.exe"
 $versionCheck = Join-Path $PSScriptRoot "update_release.py"
 $packageInfo = Get-VerifiedPackageInfo
 $proxyHash = $packageInfo.ProxyHash
+& $operationLog "package_verified"
 
 $version = [IO.File]::ReadAllText((Join-Path $PackageRoot "VERSION")).Trim()
 $patchCount = $packageInfo.BaselineCount
@@ -366,26 +375,32 @@ Write-Host ""
 $targetDir = $null
 if (-not [string]::IsNullOrWhiteSpace($GameDir)) {
     $targetDir = $GameDir.Trim().Trim('"').TrimEnd('\')
+    & $operationLog "target_explicit" -Target $targetDir
 } else {
     $detected = Find-BF1GameDir -RootHint $PackageRoot
     if ($NonInteractive) {
         $targetDir = $detected
+        & $operationLog "target_automatic" -Target $targetDir
     } elseif ($detected) {
         Write-Info "检测到战地1离线目录：$detected"
         $ans = Read-Host "按回车确认安装到此目录，或输入 N 手动选择目录"
         if ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim().Equals("Y", [System.StringComparison]::OrdinalIgnoreCase)) {
             $targetDir = $detected
+            & $operationLog "target_automatic" -Target $targetDir
         } else {
             $targetDir = Select-GameDirManually
+            & $operationLog "target_manual" -Target $targetDir
         }
     } else {
         Write-Warn "未自动检测到战地1游戏目录（已扫描注册表、Steam 库和所有磁盘的常见位置）。"
         Write-Warn "请在接下来的弹窗里选择游戏根目录下的 BF1OFFLINE.exe；取消则退出。"
         $targetDir = Select-GameDirManually
+        & $operationLog "target_manual" -Target $targetDir
     }
 }
 
 if ([string]::IsNullOrWhiteSpace($targetDir) -or -not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+    & $operationLog "target_missing" 1
     Write-Err "[取消] 未指定有效的战地1游戏目录。"
     Write-Err ""
     Write-Err "常见原因与处理办法："
@@ -400,6 +415,7 @@ if ([string]::IsNullOrWhiteSpace($targetDir) -or -not (Test-Path -LiteralPath $t
 
 $exePath = Join-Path $targetDir "BF1OFFLINE.exe"
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    & $operationLog "executable_missing" 1
     Write-Err "[错误] 所选目录中未找到 BF1OFFLINE.exe：$targetDir"
     Write-Err "请确认你选择的是已安装原版 BF1BOT v0.3 的战地1根目录。"
     exit 1
@@ -407,6 +423,7 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
 
 $running = Get-Process -Name "BF1OFFLINE" -ErrorAction SilentlyContinue
 if ($running) {
+    & $operationLog "game_running" 1
     Write-Err "[错误] 检测到 BF1OFFLINE.exe 正在运行！"
     Write-Err "请先完全退出游戏及其控制台窗口后，再重新运行安装程序。"
     exit 1
@@ -415,10 +432,12 @@ if ($running) {
 # An interactive selection can leave the package open for a while. Recheck before writing.
 $packageInfo = Get-VerifiedPackageInfo
 if ($proxyHash -ne $packageInfo.ProxyHash) {
+    & $operationLog "package_changed" 1
     Write-Err "[错误] 选择目录期间包内代理发生变化，请重新核验官方 ZIP 并完整解压。"
     exit 1
 }
 if (-not (Test-DirWritable $targetDir)) {
+    & $operationLog "target_not_writable" 1
     Write-Err "[错误] 当前没有权限写入游戏目录：$targetDir"
     Write-Err "请右键点击「一键安装.bat」-> 选择「以管理员身份运行」后重试。"
     exit 1
@@ -432,11 +451,12 @@ try {
         [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 } catch {
     Write-Err "[错误] 无法锁定游戏目录，请先关闭其他安装或还原程序。"
+    & $operationLog "target_lock_failed" 1
     exit 1
 }
 try {
     & $python -I -B -X utf8 $versionCheck install-check --game-dir $targetDir
-    if ($LASTEXITCODE -ne 0) { exit 1 }
+    if ($LASTEXITCODE -ne 0) { & $operationLog "version_guard_failed" 1; exit 1 }
 
     $dstBot = Join-Path $targetDir "bf1bot.dll"
     $dstProxy = Join-Path $targetDir "dinput8.dll"
@@ -448,8 +468,10 @@ try {
     $dinValid = Test-OriginalBf1BotDll -Path $dstProxy -ProxySha256 $proxyHash
     $originalBackup = $null
     if (-not $botValid -and -not $dinValid) {
+        & $operationLog "searching_upstream_backups"
         $originalBackup = Find-OriginalBf1BotBackup $targetDir
         if (-not $originalBackup) {
+            & $operationLog "upstream_missing" 1
             Write-Err "[错误] 未在目录中检测到原版模组，本目录的备份中也没有通过校验的原版 DLL：$targetDir"
             Write-Err "请在本包的「参数控制台 → 部署与备份 → 原版离线模组导入」为该游戏目录导入原版模组 ZIP，再运行「一键安装.bat」。"
             exit 1
@@ -470,6 +492,7 @@ try {
     }
 
     # Snapshot the files this operation may change before the first write to the game.
+    & $operationLog "backing_up_files"
     $targets = @($dstProxy, $dstPatches, $dstSpotIni, $dstTweaks, $versionMarker)
     if (-not $botValid) { $targets += $dstBot }
     $backup = Join-Path $targetDir ("bf1bot_patch_backup_" + (Get-Date -Format "yyyyMMdd-HHmmss") + "_" + [Guid]::NewGuid().ToString("N"))
@@ -492,18 +515,22 @@ try {
     }
     try {
         if ($originalBackup) {
+            & $operationLog "restoring_upstream_backup"
             Write-Info "[自修复] 正在从已核验的本地备份恢复 bf1bot.dll：$($originalBackup.Path)"
             [IO.File]::WriteAllBytes($dstBot, $originalBackup.Bytes)
         } elseif (-not $botValid) {
+            & $operationLog "preserving_upstream"
             if ($botExists) { Write-Warn "[自修复] 已备份误放的 bf1bot.dll，正在重新部署原版模组。" }
             else { Write-Info "[首次安装] 正在保存原版 bf1bot.dll。" }
             [IO.File]::Copy($dstProxy, $dstBot, $true)
         }
+        & $operationLog "writing_proxy"
         [IO.File]::Copy($SrcProxy, $dstProxy, $true)
         if (-not [IO.File]::Exists($dstProxy) -or (Get-FileHash -LiteralPath $dstProxy).Hash -ne $proxyHash) {
             throw "dinput8.dll 写入游戏目录后 SHA-256 与 manifest 不符，请检查安全软件的隔离历史。"
         }
 
+        & $operationLog "applying_configuration"
         if ($saved.ContainsKey($dstPatches)) {
             $expectedPatchHash = (Get-FileHash -LiteralPath $saved[$dstPatches]).Hash
             Write-Info "保留现有补丁表及规则选择。"
@@ -545,6 +572,7 @@ try {
             Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
         }
         $rowCount = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9a-f]+\s*\|' }).Count
+        & $operationLog "verifying_deployment"
         $patchOk = (Get-FileHash -LiteralPath $dstPatches).Hash -eq $expectedPatchHash
         if ($originalBackup) {
             $botOk = (Get-FileHash -LiteralPath $dstBot).Hash -eq $BackupOriginalSha256
@@ -559,8 +587,10 @@ try {
         }
         $marker = @("version=$version", "version_scheme=semver", "patches=$rowCount", "installed=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
         [IO.File]::WriteAllLines($versionMarker, [string[]]$marker, [Text.UTF8Encoding]::new($false))
+        & $operationLog "version_marker_written"
     } catch {
         $failure = $_
+        & $operationLog "rolling_back"
         foreach ($path in $targets) {
             try {
                 if ($saved.ContainsKey($path)) {
@@ -571,6 +601,7 @@ try {
                     [IO.File]::Delete($path)
                 }
             } catch {
+                & $operationLog "rollback_file_failed"
                 Write-Err "[还原失败] $path，请使用备份恢复：$backup"
             }
         }
@@ -583,6 +614,7 @@ try {
     }
 } catch {
     Write-Err "[错误] $($_.Exception.Message)"
+    & $operationLog "install_failed" 1
     exit 1
 } finally {
     $lock.Dispose()
@@ -608,6 +640,7 @@ try {
         [IO.File]::Move($tempState, $stateFile)
     }
 } catch {
+    & $operationLog "gui_state_save_failed"
     Write-Warn "无法在发布包中记住游戏目录。请在配置台的部署页扫描该目录后启动。"
 } finally {
     if ([IO.File]::Exists($tempState)) { [IO.File]::Delete($tempState) }
@@ -619,4 +652,5 @@ Write-Host "          patch summary: ok=$rowCount fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"
 Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=17"
 Write-Host "          spot_engine ready native_active=0x153DC00"
+& $operationLog "completed" 0
 exit 0

@@ -32,7 +32,7 @@ class PackageVersionTests(unittest.TestCase):
         self.repo.mkdir()
         files = ["VERSION", ".gitignore", ".gitattributes", *pack.GUI_FILES,
                  *("patches/" + name for name in pack.PATCH_FILES),
-                 *("release/" + name for name in (*pack.RELEASE_FILES, *pack.ELITE_PREPARE_SCRIPTS))]
+                 *("release/" + name for name in (*pack.RELEASE_FILES, *pack.ELITE_PREPARE_SCRIPTS, *pack.LOG_COLLECTOR_FILES))]
         for name in files:
             dest = self.repo / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +179,7 @@ class PackageVersionTests(unittest.TestCase):
             expected = {p.removeprefix(self.folder + "/"): sha256(archive.read(p)) for p in archive.namelist()
                         if p != self.folder + "/manifest.json"}
             self.assertEqual(manifest["files"], expected)
+            self.assertTrue(set(pack.LOG_COLLECTOR_FILES) <= expected.keys())
         self.assertEqual(pack.verify_archive(out), manifest)
 
     def test_legacy_layout_and_renamed_archives_fail_even_with_matching_checksum(self):
@@ -208,7 +209,7 @@ class PackageVersionTests(unittest.TestCase):
         required = ("gui/data/class_equipment.json", "files/extensions/corridor_roof_guard.json",
                     "files/extensions/vehicle_goal_hysteresis.json", "scripts/check_update.ps1", "scripts/update_local.ps1",
                     "scripts/update_release.py", "scripts/update_mirrors.txt", "一键检查更新.bat", "一键更新-本地包.bat",
-                    "新手请先看.txt")
+                    "新手请先看.txt", *pack.LOG_COLLECTOR_FILES)
         for path in required:
             with self.subTest(path=path):
                 entries = original.copy()
@@ -220,6 +221,16 @@ class PackageVersionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Missing archive members"):
                     pack.verify_archive(self.out)
 
+        # Complete archives published before the collector was introduced remain verifiable.
+        historical = original.copy()
+        manifest = json.loads(historical[manifest_name])
+        for path in pack.LOG_COLLECTOR_FILES:
+            del historical[self.folder + "/" + path]
+            del manifest["files"][path]
+        historical[manifest_name] = json.dumps(manifest).encode()
+        self.rewrite_archive(self.out, historical)
+        self.assertEqual(pack.verify_archive(self.out), manifest)
+
     def test_windows_launchers_reject_encoding_damage_in_source_and_rehashed_zip(self):
         self.git("tag", self.tag)
         self.build()
@@ -227,7 +238,7 @@ class PackageVersionTests(unittest.TestCase):
             original = {name: archive.read(name) for name in archive.namelist()}
         manifest_name = f"{self.folder}/manifest.json"
         for name, error in (("scripts/install.ps1", "BOM"), ("gui/launch_gui.ps1", "BOM"),
-                            ("一键安装.bat", "CRLF"), ("gui/launch_gui.bat", "CRLF")):
+                             ("一键安装.bat", "CRLF"), ("一键打包日志.bat", "CRLF"), ("gui/launch_gui.bat", "CRLF")):
             with self.subTest(path=name):
                 member = f"{self.folder}/{name}"
                 good = original[member]

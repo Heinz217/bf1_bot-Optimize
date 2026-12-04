@@ -186,8 +186,8 @@ class Sanitizer:
         return [(pattern, label) for _, pattern, label in
                 sorted(game + self.repo_paths, key=lambda item: item[0], reverse=True) if pattern]
 
-    def _text(self, value, paths, limit):
-        if len(value) > MAX_RECORD:
+    def _text(self, value, paths, limit, *, max_input=MAX_RECORD):
+        if max_input is not None and len(value) > max_input:
             return _OMITTED
         if _URL_ESCAPE.search(value):
             value = unquote(value, errors="replace")
@@ -214,7 +214,7 @@ class Sanitizer:
         if self.hosts:
             value = self.hosts.sub("<HOST>", value)
         value = _CONTROL.sub(" ", value)
-        return value if len(value) <= limit else value[:limit] + "…"
+        return value if limit is None or len(value) <= limit else value[:limit] + "…"
 
     def text(self, value, *, limit=MAX_TEXT):
         return self._text(value, self._paths(), limit)

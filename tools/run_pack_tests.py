@@ -44,6 +44,35 @@ def bat(package, name, code, message, *args, temp=None):
         package, code, message, temp=temp)
 
 
+def check_log_collector(package, game, scratch):
+    reports = game / "reports"
+    reports.mkdir()
+    (reports / "startup_91234.log").write_text("bootstrap.child_pid=91235\n", encoding="utf-8")
+    (reports / "runtime_91235.log").write_text("session loaded map\n", encoding="utf-8")
+    (game / "bf1bot_patch.log").write_text("patch summary: ok=116\n", encoding="utf-8")
+    (game / "config.txt").write_text("private config fixture", encoding="utf-8")
+    temp = scratch / "isolated temp"
+    temp.mkdir()
+    (temp / "BF1BOT-91235-patch.log").write_text("fallback patch report\n", encoding="utf-8")
+    output = scratch / "用户反馈 ZIP"
+    # The installer's saved game directory and bundled Python are the double-click defaults.
+    run([os.environ["COMSPEC"], "/d", "/c", "一键打包日志.bat", "--output-dir", str(output)],
+        package, 0, ".zip", temp=temp)
+    bundle, = output.glob("BF1BOT-logs-*.zip")
+    with ZipFile(bundle) as archive:
+        assert archive.testzip() is None
+        names = {Path(name).name.lower() for name in archive.namelist()}
+        assert {"startup_91234.log", "runtime_91235.log", "bf1bot_patch.log", "bf1bot-91235-patch.log"} <= names, names
+        assert "config.txt" not in names
+        assert any(name.startswith("operation-install-") for name in names), names
+        assert json.loads(archive.read("index.json"))["mode"] == "full"
+    run([os.environ["COMSPEC"], "/d", "/c", "一键打包日志.bat", "--compact"], package, 0, ".zip", temp=temp)
+    sibling, = (package / GAME_LAUNCHER).parent.glob("BF1BOT-logs-*.zip")
+    with ZipFile(sibling) as archive:
+        assert json.loads(archive.read("index.json"))["mode"] == "compact"
+    print("PASS 一键打包日志使用内置运行时和安装目录，收录启动与安装记录，默认 ZIP 与启动入口同目录")
+
+
 def check_portable_gui(package, manifest, game_dir, extensions):
     system32 = Path(os.environ["SystemRoot"]) / "System32"
     env = os.environ | {"PATH": str(system32), "BF1BOT_LOG_DIR": str(package.parent / "gui-logs")}
@@ -196,6 +225,8 @@ def main():
         assert (first_backup / "dinput8.dll").read_bytes() == ORIGINAL
         state = json.loads((unpacked / "gui/.gui_state.json").read_text("utf-8-sig"))
         assert Path(state["game_dir"]) == fresh and state["config_source"] == "game"
+        if "一键打包日志.bat" in names:
+            check_log_collector(unpacked, fresh, root)
         check_portable_gui(unpacked, manifest, fresh, extensions)
         print("PASS 随包运行时读取游戏配置、装备目录及已安装的扩展规则")
         (fresh / "bf1bot_tweaks.ini").write_text("[elite_kits]\nplayer_enabled=1\n", encoding="utf-8")
