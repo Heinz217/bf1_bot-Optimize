@@ -8,7 +8,7 @@
 ![AI-Assisted](https://img.shields.io/badge/developed%20with-AI%20assistance-purple)
 
 > **重要说明**
-> - **Public Beta 状态**：本项目处于公开测试阶段，功能与配置兼容性仍可能调整，更新前建议备份现有配置。唯一项目发行号见根目录 [`VERSION`](VERSION)（[`v0.4.0-beta.1`](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.0-beta.1) 已公开，是目前推荐下载的 Public Beta）。
+> - **Public Beta 状态**：本项目处于公开测试阶段，功能与配置兼容性仍可能调整，更新前建议备份现有配置。
 > - **不含游戏本体与闭源模组**：本仓库与发行包**不包含**《战地 1》任何游戏文件、原版闭源模组（`BF1BOT_3779779 Pre-Alpha v0.3`，作者 `Misaka_Mikoto_01`）或预编译二进制。
 > - **AI 辅助编写声明**：本项目由维护者负责需求规划、架构决策与实机验证，代码实现、逆向整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
 
