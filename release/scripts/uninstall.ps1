@@ -212,56 +212,49 @@ if (-not (Test-DirWritable $targetDir)) {
     exit 1
 }
 
-$dstBot     = Join-Path $targetDir "bf1bot.dll"
-$dstProxy   = Join-Path $targetDir "dinput8.dll"
-$dstPatches = Join-Path $targetDir "bf1bot_patches.txt"
-$dstSpotIni = Join-Path $targetDir "bf1bot_spot.ini"
-$dstTweaks  = Join-Path $targetDir "bf1bot_tweaks.ini"
-$dstLog     = Join-Path $targetDir "bf1bot_patch.log"
-
-$botExists = Test-Path -LiteralPath $dstBot -PathType Leaf
-$botValid  = $botExists -and (Test-OriginalBf1BotDll -Path $dstBot)
-$dinExists = Test-Path -LiteralPath $dstProxy -PathType Leaf
-$dinValid  = $dinExists -and (Test-OriginalBf1BotDll -Path $dstProxy)
-
-if ($botValid) {
-    if ($dinExists) {
-        if ($dinValid) {
-            $dup = Join-Path $targetDir ("dinput8.dll.before_restore_" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-            Move-Item -LiteralPath $dstProxy -Destination $dup
-            Write-Warn "原 dinput8.dll 也是大体积模组，已先备份至：$dup"
-        } else {
-            Remove-Item -LiteralPath $dstProxy -Force
-        }
-    }
-    Move-Item -LiteralPath $dstBot -Destination $dstProxy
-    foreach ($extra in @($dstPatches, $dstSpotIni, $dstTweaks, $dstLog)) {
-        if (Test-Path -LiteralPath $extra -PathType Leaf) {
-            Remove-Item -LiteralPath $extra -Force
-        }
-    }
-    if (-not (Test-OriginalBf1BotDll -Path $dstProxy)) {
-        Write-Err "[错误] 还原后 dinput8.dll 校验失败，请检查目录状态：$targetDir"
-        exit 1
-    }
-    Write-Ok "======================================================"
-    Write-Ok "  [还原成功] 已恢复为原版 BF1BOT v0.3 模组！"
-    Write-Ok "======================================================"
-    Write-Host "游戏目录：$targetDir"
-    Write-Host "  - dinput8.dll 已恢复为原版约 7.5 MB 模组"
-    Write-Host "  - 已清理 bf1bot_patches.txt / bf1bot_spot.ini / bf1bot_tweaks.ini / bf1bot_patch.log"
-    exit 0
-} elseif (-not $botExists -and $dinValid) {
-    foreach ($extra in @($dstPatches, $dstSpotIni, $dstTweaks, $dstLog)) {
-        if (Test-Path -LiteralPath $extra -PathType Leaf) {
-            Remove-Item -LiteralPath $extra -Force
-        }
-    }
-    Write-Ok "[提示] 当前目录中的 dinput8.dll 已经是原版约 7.5 MB 模组，已清理残留配置。"
-    exit 0
-} else {
-    Write-Err "[错误] 目录状态异常，无法安全确认原版模组位置，为防止误删已中止操作："
-    Write-Err "       $targetDir"
-    Write-Err "请人工核对目录内的 bf1bot.dll 与 dinput8.dll 文件大小后处理。"
+$targetDir = (Get-Item -LiteralPath $targetDir).FullName
+$lockPath = Join-Path $targetDir ".bf1bot_install.lock"
+try {
+    $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+} catch {
+    Write-Err "[错误] 无法锁定游戏目录，请先关闭其他安装或还原程序。"
     exit 1
 }
+try {
+    $dstBot = Join-Path $targetDir "bf1bot.dll"
+    $dstProxy = Join-Path $targetDir "dinput8.dll"
+    $marker = Join-Path $targetDir "bf1bot_patch_version.txt"
+    if ([IO.File]::Exists($marker)) {
+        foreach ($line in Get-Content -LiteralPath $marker -Encoding UTF8) {
+            if ($line -match '^\s*version\s*=\s*(\S+)') { Write-Info "[卸载] 当前安装版本：$($Matches[1])" }
+        }
+    }
+    if (Test-OriginalBf1BotDll -Path $dstBot) {
+        if ([IO.File]::Exists($dstProxy)) {
+            # Replace atomically so a locked destination cannot lose the current DLL.
+            if (Test-OriginalBf1BotDll -Path $dstProxy) {
+                $duplicate = $dstProxy + ".before_restore_" + [Guid]::NewGuid().ToString("N")
+                [IO.File]::Replace($dstBot, $dstProxy, $duplicate)
+                Write-Warn "已保留原目录中的重复原版 DLL：$duplicate"
+            } else {
+                [IO.File]::Replace($dstBot, $dstProxy, [NullString]::Value)
+            }
+        } else {
+            [IO.File]::Move($dstBot, $dstProxy)
+        }
+    } elseif ([IO.File]::Exists($dstBot) -or -not (Test-OriginalBf1BotDll -Path $dstProxy)) {
+        throw "无法识别原版模组的位置，请核对 bf1bot.dll 和 dinput8.dll：$targetDir"
+    }
+    if (-not (Test-OriginalBf1BotDll -Path $dstProxy)) { throw "还原后 dinput8.dll 校验失败。" }
+    foreach ($name in @("bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", "bf1bot_patch.log", "bf1bot_patch_version.txt")) {
+        [IO.File]::Delete((Join-Path $targetDir $name))
+    }
+    Write-Ok "[还原成功] 游戏目录已恢复原版 BF1BOT v0.3 模组：$targetDir"
+} catch {
+    Write-Err "[错误] $($_.Exception.Message)"
+    exit 1
+} finally {
+    $lock.Dispose()
+}
+exit 0

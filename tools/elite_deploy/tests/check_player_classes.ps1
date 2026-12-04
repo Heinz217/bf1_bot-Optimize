@@ -30,7 +30,7 @@ try {
     $executable = Join-Path $fixture 'CheckPlayerClasses.exe'
     $assemblyInfo = New-AssemblyVersionSource
     try {
-        & "$framework\csc.exe" /nologo /target:exe /platform:x64 "/out:$executable" @references $assemblyInfo @sources (Join-Path $PSScriptRoot 'PlayerClassFixture.cs')
+        & "$framework\csc.exe" /nologo /target:exe /main:BF1EliteDeploy.Deploy /platform:x64 "/out:$executable" @references $assemblyInfo @sources (Join-Path $PSScriptRoot 'PlayerClassFixture.cs')
         if ($LASTEXITCODE -ne 0) { throw "Fixture compiler failed ($LASTEXITCODE)" }
     } finally {
         [IO.File]::Delete($assemblyInfo)

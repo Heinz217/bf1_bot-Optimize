@@ -1,5 +1,5 @@
 """Exercise release gates and integrity using disposable checkouts and offline fixtures."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -13,6 +13,12 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from tools import pack_release as pack
+from tools.elite_deploy.verify_package import VERDUN_EBX, VERDUN_TITLE
+
+if __package__:
+    from .test_elite_package import fbmod, record
+else:
+    from test_elite_package import fbmod, record
 
 
 def sha256(data):
@@ -71,14 +77,20 @@ class PackageVersionTests(unittest.TestCase):
                                 text=True, capture_output=True, check=True)
         return result.stdout.strip()
 
-    def build(self, out=None, *, development=False, mods=None):
+    def build(self, out=None, *, development=False, mods=None, verdun=None):
         out = out or self.out
         proxy, conquest, elite, helper = self.binaries
         with redirect_stdout(io.StringIO()):
             pack.build_zip(out, self.inputs / "objdump", proxy, conquest, elite, elite_mods=mods,
                            gui_runtime=self.runtime, elite_prepare=helper,
-                           tag=None if development else self.tag, development=development)
+                           tag=None if development else self.tag, development=development, verdun_mod=verdun)
         return out
+
+    def rewrite_archive(self, path, entries):
+        with ZipFile(path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        path.with_name(pack.CHECKSUM_NAME).write_text(pack.checksum_line(path), encoding="ascii", newline="\n")
 
     def test_requires_exact_tag_at_clean_head_and_real_checkout(self):
         with self.assertRaisesRegex(ValueError, "--tag"):
@@ -104,6 +116,45 @@ class PackageVersionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Git checkout"):
             pack.source_info(extracted, self.tag, require_tag=True)
 
+    def test_source_check_rejects_duplicate_version_files_and_accepts_future_majors(self):
+        for name in ("VERSION.txt", "gui/VERSION", "gui/VERSION.txt", "release/VERSION", "release/VERSION.txt"):
+            duplicate = self.repo / name
+            duplicate.write_text(self.info["version"], encoding="ascii")
+            error = io.StringIO()
+            with self.subTest(name=name), redirect_stderr(error):
+                with self.assertRaises(SystemExit) as failure:
+                    pack.main(["--check"])
+                self.assertEqual(failure.exception.code, 1)
+                self.assertIn(f"duplicate version source {name}", error.getvalue())
+            duplicate.unlink()
+        (self.repo / "VERSION").write_text("12.4.0-rc.2\n", encoding="ascii")
+        self.git("add", "VERSION")
+        self.git("commit", "-qm", "future version")
+        self.git("tag", "v12.4.0-rc.2")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(pack.main(["--check", "--tag", "v12.4.0-rc.2"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["windows_version"], "12.4.0.0")
+
+    def test_source_counts_follow_shipped_extension_defaults(self):
+        patches = self.repo / "patches"
+        path = patches / "extensions/vehicle_goal_hysteresis.json"
+        spec = json.loads(path.read_bytes())
+        meta = pack.patch_metadata(self.repo)
+        self.assertFalse(spec["default"])
+        spec["default"] = True
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        enabled = pack.patch_metadata(self.repo)
+        self.assertEqual(enabled["patch_count"], meta["patch_count"])
+        self.assertEqual(enabled["default_patch_count"], meta["default_patch_count"] + len(spec["patches"]))
+        spec["default"] = "false"
+        path.write_text(json.dumps(spec), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid shipped patch extension"):
+            pack.patch_metadata(self.repo)
+        (path.parent / "unlisted.json").write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "release file list disagree"):
+            pack.patch_metadata(self.repo)
+
     def test_release_checks_all_components_and_publishes_both_digests(self):
         self.git("tag", self.tag)
         # An ignored in-checkout destination may be used without dirtying the build.
@@ -124,10 +175,50 @@ class PackageVersionTests(unittest.TestCase):
             self.assertEqual(manifest["upstream_compatibility"], pack.UPSTREAM_COMPATIBILITY)
             self.assertEqual(manifest["patch_baseline"], "v3.5")
             self.assertEqual(manifest["patch_count"], 113)
+            self.assertEqual(manifest["default_patch_count"], 116)
             expected = {p.removeprefix(self.folder + "/"): sha256(archive.read(p)) for p in archive.namelist()
                         if p != self.folder + "/manifest.json"}
             self.assertEqual(manifest["files"], expected)
         self.assertEqual(pack.verify_archive(out), manifest)
+
+    def test_legacy_layout_and_renamed_archives_fail_even_with_matching_checksum(self):
+        self.git("tag", self.tag)
+        self.build()
+        with ZipFile(self.out) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        for stem in ("BF1BOT-AI-3.6.14", "BF1BOT-AI-Patch-12.4", "latest", self.folder + "-development"):
+            path = self.out.with_name(stem + ".zip")
+            with self.subTest(stem=stem):
+                self.rewrite_archive(path, original)
+                with self.assertRaisesRegex(ValueError, "root different from its filename"):
+                    pack.verify_archive(path)
+        self.rewrite_archive(self.out, {
+            self.folder + "/VERSION.txt": b"version=3.6.14\n",
+            self.folder + "/一键安装.bat": b"@echo off\r\n",
+        })
+        with self.assertRaisesRegex(ValueError, "root VERSION and manifest"):
+            pack.verify_archive(self.out)
+
+    def test_missing_equipment_extensions_or_updater_rejected_even_with_rebuilt_manifest(self):
+        self.git("tag", self.tag)
+        self.build()
+        with ZipFile(self.out) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        manifest_name = self.folder + "/manifest.json"
+        required = ("gui/data/class_equipment.json", "files/extensions/corridor_roof_guard.json",
+                    "files/extensions/vehicle_goal_hysteresis.json", "scripts/check_update.ps1", "scripts/update_local.ps1",
+                    "scripts/update_release.py", "scripts/update_mirrors.txt", "一键检查更新.bat", "一键更新-本地包.bat",
+                    "新手请先看.txt")
+        for path in required:
+            with self.subTest(path=path):
+                entries = original.copy()
+                del entries[self.folder + "/" + path]
+                manifest = json.loads(entries[manifest_name])
+                del manifest["files"][path]
+                entries[manifest_name] = json.dumps(manifest).encode()
+                self.rewrite_archive(self.out, entries)
+                with self.assertRaisesRegex(ValueError, "Missing archive members"):
+                    pack.verify_archive(self.out)
 
     def test_names_worktree_output_and_existing_files_are_protected(self):
         self.git("tag", self.tag)
@@ -194,6 +285,45 @@ class PackageVersionTests(unittest.TestCase):
         self.assertEqual(verify.call_args.kwargs, {"expected_release": self.info["version"]})
         self.assertFalse(self.out.parent.exists())
 
+    def test_optional_verdun_is_independent_and_checks_title_resource_identity_and_data(self):
+        self.git("tag", self.tag)
+        path = self.inputs / pack.VERDUN_FILENAME
+        good = fbmod(VERDUN_TITLE, version=b"1.0", rows=[record(name=VERDUN_EBX)])
+        bad_map = fbmod(VERDUN_TITLE, version=b"1.0", rows=[record(name=b"Other/Map")])
+        for data, message in (
+            (fbmod(b"Another mod", version=b"1.0"), "title"),
+            (fbmod(VERDUN_TITLE, profile=b"bfv"), "profile"),
+            (fbmod(VERDUN_TITLE, version=b"1.1", rows=[record(name=VERDUN_EBX)]), "Gameplay/1.0"),
+            (bad_map, "one modified EBX"),
+            (fbmod(VERDUN_TITLE, version=b"1.0", rows=[record(name=VERDUN_EBX), record(name=VERDUN_EBX)]),
+             "one modified EBX"),
+            (good[:-1] + bytes([good[-1] ^ 1]), "corrupted EBX"),
+        ):
+            path.write_bytes(data)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                pack.verify_verdun(path)
+        wrong_name = path.with_name("renamed.fbmod")
+        wrong_name.write_bytes(good)
+        with self.assertRaisesRegex(ValueError, pack.VERDUN_FILENAME):
+            self.build(verdun=wrong_name)
+        path.write_bytes(good)
+        self.build(verdun=path)
+        self.assertIn(pack.VERDUN_MOD, pack.verify_archive(self.out)["files"])
+        with ZipFile(self.out) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        mods = [name for name in entries if name.endswith(".fbmod")]
+        self.assertEqual(mods, [self.folder + "/" + pack.VERDUN_MOD])
+        self.assertEqual(entries[mods[0]], good)
+
+        manifest_name = self.folder + "/manifest.json"
+        manifest = json.loads(entries[manifest_name])
+        entries[mods[0]] = bad_map
+        manifest["files"][pack.VERDUN_MOD] = sha256(bad_map)
+        entries[manifest_name] = json.dumps(manifest).encode()
+        self.rewrite_archive(self.out, entries)
+        with self.assertRaisesRegex(ValueError, "one modified EBX"):
+            pack.verify_archive(self.out)
+
     def test_verifier_detects_outer_tampering_and_inner_manifest_mismatches(self):
         self.git("tag", self.tag)
         self.build()
@@ -207,7 +337,9 @@ class PackageVersionTests(unittest.TestCase):
         manifest_name = self.folder + "/manifest.json"
         runtime_path = "gui/runtime/runtime.dat"
         for defect, error in (("payload", "Payload SHA-256"), ("self hash", "exactly every"),
-                              ("wrong revision", "revision"), ("changed runtime", "pinned Windows")):
+                              ("wrong revision", "revision"), ("changed runtime", "pinned Windows"),
+                              ("wrong total", "patch counts"), ("missing total", "patch counts"),
+                              ("changed default", "patch counts")):
             with self.subTest(defect=defect):
                 entries = dict(original)
                 manifest = json.loads(entries[manifest_name])
@@ -217,14 +349,22 @@ class PackageVersionTests(unittest.TestCase):
                     manifest["files"]["manifest.json"] = "0" * 64
                 elif defect == "wrong revision":
                     manifest["revision"] = "0" * 12
-                else:
+                elif defect == "changed runtime":
                     entries[self.folder + "/" + runtime_path] = b"different runtime"
                     manifest["files"][runtime_path] = sha256(b"different runtime")
+                elif defect == "wrong total":
+                    manifest["default_patch_count"] = manifest["patch_count"]
+                elif defect == "missing total":
+                    del manifest["default_patch_count"]
+                else:
+                    extension = "files/extensions/vehicle_goal_hysteresis.json"
+                    spec = json.loads(entries[self.folder + "/" + extension])
+                    spec["default"] = True
+                    data = json.dumps(spec).encode()
+                    entries[self.folder + "/" + extension] = data
+                    manifest["files"][extension] = sha256(data)
                 entries[manifest_name] = json.dumps(manifest).encode("utf-8")
-                with ZipFile(self.out, "w") as archive:
-                    for name, data in entries.items():
-                        archive.writestr(name, data)
-                sums.write_text(sha256(self.out.read_bytes()) + "  " + self.out.name + "\n", encoding="ascii")
+                self.rewrite_archive(self.out, entries)
                 with self.assertRaisesRegex(ValueError, error):
                     pack.verify_archive(self.out)
 

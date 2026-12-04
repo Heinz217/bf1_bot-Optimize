@@ -13,6 +13,7 @@ if ($PSBoundParameters.ContainsKey('GameDir')) { $serverArgs += @('--game-dir', 
 if ($PSBoundParameters.ContainsKey('ProxyDll')) { $serverArgs += @('--proxy-dll', $ProxyDll) }
 if ($NoBrowser) { $serverArgs += '--no-browser' }
 if ($LaunchGame) { $serverArgs += '--launch-game' }
+if (!$NoBrowser -and !$LaunchGame -and $args -notcontains '--app') { $serverArgs += '--app' }
 $serverArgs += $args
 
 $tested = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -47,7 +48,7 @@ function Try-Launch([string]$program, [string[]]$prefix = @()) {
         $start.FileName = $interpreter
         $start.UseShellExecute = $false
         $start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        $start.Arguments = (@('-I', '-X', 'utf8') + $serverArgs | ForEach-Object { Quote-WindowsArgument $_ }) -join ' '
+        $start.Arguments = (@('-I', '-B', '-X', 'utf8') + $serverArgs | ForEach-Object { Quote-WindowsArgument $_ }) -join ' '
         $process = [Diagnostics.Process]::Start($start)
         try { $process.WaitForExit(); $code = $process.ExitCode }
         finally { $process.Dispose() }

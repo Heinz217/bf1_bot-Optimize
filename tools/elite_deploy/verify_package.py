@@ -1,4 +1,4 @@
-"""Verify the two optional BF1 exports using Frosty Toolsuite v1.0.6.3's fbmod layout."""
+"""Verify optional BF1 exports using Frosty Toolsuite v1.0.6.3's fbmod layout."""
 
 import hashlib
 import mmap
@@ -12,6 +12,9 @@ MOD_TITLES = {
     "BF1-Bot-Elite-Deploy.fbmod": b"BF1 Bot Elite Deployment",
     "BF1-Player-Elite-Menu.fbmod": b"BF1 Player Elite Menu",
 }
+VERDUN_FILENAME = "BF1-Verdun-Frontline.fbmod"
+VERDUN_TITLE = b"BF1 Verdun Frontline Spawns"
+VERDUN_EBX = b"Xpack1/Levels/MP_Verdun/Breakthrough0/Layer3_Breakthrough0_Sector3"
 HEADER = struct.Struct("<8sIqiB")  # Magic, format version, manifest offset/count, profile length.
 SPAN = struct.Struct("<qq")        # Payload offset relative to the end of the manifest, stored size.
 
@@ -44,7 +47,7 @@ class _Records:
         return self.data[start:end]
 
 
-def _resource_digests(records, format_version, data_count):
+def _resource_digests(records, format_version, data_count, *, sole_ebx=None):
     # FrostyPlugin/Mod/BaseModResource.Read and the type-specific record suffixes.
     count = records.integer()
     if count <= 0 or count > (records.end - records.pos) // 5:
@@ -57,6 +60,9 @@ def _resource_digests(records, format_version, data_count):
             raise ValueError("invalid resource type or manifest index")
         if format_version >= 4 or index != -1:
             name = records.string()
+        if sole_ebx is not None and kind != 0:
+            if kind != 1 or index < 0 or ebx or name.lower() != sole_ebx.lower():
+                raise ValueError(f"expected one modified EBX for {sole_ebx.decode('ascii')}")
         if index != -1:
             digest = records.take(20)
             original_size = struct.unpack("<q", records.take(8))[0]
@@ -83,7 +89,7 @@ def _resource_digests(records, format_version, data_count):
     return ebx
 
 
-def _read(data, expected_title):
+def _read(data, expected_title, *, sole_ebx=None):
     magic, format_version, manifest, data_count, profile_length = HEADER.unpack_from(data)
     if magic != b"FROSTY\0\x01" or not 1 <= format_version <= 5:
         raise ValueError("unsupported Frosty mod format")
@@ -100,9 +106,12 @@ def _read(data, expected_title):
         records.string()  # Mod page link.
     if title != expected_title:
         raise ValueError(f"expected mod title {expected_title!r}, found {title!r}")
-    version = elite_resource_version(version.decode("ascii"), category.decode("utf-8", errors="replace"),
-                                     LEGACY_PLAYER_MINIMUM)
-    ebx = _resource_digests(records, format_version, data_count)
+    if sole_ebx is None:
+        version = elite_resource_version(version.decode("ascii"), category.decode("utf-8", errors="replace"),
+                                         LEGACY_PLAYER_MINIMUM)
+    elif (category, version) != (b"Gameplay", b"1.0"):
+        raise ValueError("expected the standalone Verdun exporter metadata Gameplay/1.0")
+    ebx = _resource_digests(records, format_version, data_count, sole_ebx=sole_ebx)
 
     for index in range(data_count):
         offset, size = SPAN.unpack_from(data, manifest + index * SPAN.size)
@@ -115,19 +124,26 @@ def _read(data, expected_title):
     return head, version
 
 
+def _verify_file(path: Path, title: bytes, *, sole_ebx=None):
+    with path.open("rb") as source:
+        try:
+            if source.seek(0, 2) < HEADER.size:
+                raise ValueError("truncated Frosty header")
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return _read(data, title, sole_ebx=sole_ebx)
+        except ValueError as error:
+            raise ValueError(f"{path.name}: {error}") from error
+
+
+def verify_verdun(path: Path) -> None:
+    if path.name != VERDUN_FILENAME:
+        raise ValueError(f"Expected {VERDUN_FILENAME}")
+    _verify_file(path, VERDUN_TITLE, sole_ebx=VERDUN_EBX)
+
+
 def verify_pair(directory: Path, *, expected_release=None) -> None:
     """Require matching BF1 game heads and exporter versions before publishing either mod."""
-    versions = []
-    for filename, title in MOD_TITLES.items():
-        path = directory / filename
-        with path.open("rb") as source:
-            try:
-                if source.seek(0, 2) < HEADER.size:
-                    raise ValueError("truncated Frosty header")
-                with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    versions.append(_read(data, title))
-            except ValueError as error:
-                raise ValueError(f"{filename}: {error}") from error
+    versions = [_verify_file(directory / name, title) for name, title in MOD_TITLES.items()]
     if versions[0][0] != versions[1][0]:
         raise ValueError("elite mods were exported from different BF1 game heads")
     if versions[0][1] != versions[1][1]:

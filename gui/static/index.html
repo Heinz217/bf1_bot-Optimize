@@ -54,6 +54,11 @@
     <div class="workspace">
       <!-- Left Navigation Rail -->
       <aside class="sidebar" aria-label="功能导航">
+                <div class="side-search">
+          <input id="settingsSearch" type="search" placeholder="搜索设置…（如：防空炮 / 兵力 / 部署）" autocomplete="off" spellcheck="false">
+          <button id="btnClearSearch" class="btn btn-ghost btn-sm" type="button" title="清除搜索">×</button>
+        </div>
+        <div id="searchSummary" class="search-summary hidden"></div>
         <nav class="nav-list">
           <button class="nav-item active" data-tab="weapons" type="button">
             <span class="nav-icon" aria-hidden="true">
@@ -107,7 +112,7 @@
             </span>
             <span class="nav-label">
               <strong>对局设置</strong>
-              <small>精英兵 · 处理器 · 对局规则</small>
+              <small>开火 · 烟雾 · 精英兵 · 实验</small>
             </span>
             <span class="nav-badge" id="navBadgeSpot">ON</span>
           </button>
@@ -175,6 +180,7 @@
 
       <!-- Main Content Stage -->
       <main class="content" id="mainContent">
+        <div id="sectionNav" class="section-nav hidden" aria-label="页内快捷跳转"></div>
         <!-- TAB 1: Weapons & Equipment -->
         <section class="tab-panel active" id="tab-weapons">
           <div class="panel-header"><div><h1>武器禁用</h1><p>选择兵种，再勾选不允许 AI 使用的武器。副武器按型号统一禁用。</p></div></div>
@@ -201,8 +207,8 @@
           <div class="section-block">
             <div class="section-title-row">
               <div>
-                <h2>单兵枪械与投掷物扩展槽位</h2>
-                <p>从 <code id="extensionsPath">extensions/</code> 读取附加规则包。</p>
+                <h2>附加规则包</h2>
+                <p>从 <code id="extensionsPath">extensions/</code> 读取规则。勾选的规则随补丁表部署，可在预览中查看新增条目。</p>
               </div>
             </div>
             <div class="ext-grid" id="weaponExtensionsGrid"></div>
@@ -219,6 +225,9 @@
             </div>
           </div>
           <div class="card-grid" id="supportVehiclesGrid"></div>
+          <details class="fold"><summary>定点防空炮射击节奏</summary>
+            <div class="card"><div class="param-list" id="aircraftSettings"></div></div>
+          </details>
         </section>
 
         <!-- TAB 3: Tactics & Movement -->
@@ -241,6 +250,38 @@
             </div>
           </div>
 
+<div class="card" id="combatSightCard">
+  <div class="card-head">
+    <div>
+      <h3>人机开火与烟雾</h3>
+      <p class="muted">改完点顶部「一键部署」，重启游戏生效。</p>
+    </div>
+    <button class="btn btn-secondary" type="button" id="combatSightRecommended">应用推荐</button>
+  </div>
+  <div class="param-list" id="combatSightControls"></div>
+</div>
+<div class="card" id="experimentalCard">
+  <div class="card-head">
+    <div>
+      <h3>实验功能</h3>
+      <p class="muted">实验开关默认关闭。更改后点「一键部署」，再启动游戏。</p>
+    </div>
+  </div>
+  <label class="check-label">
+    <input type="checkbox" id="chkEliteAiCard">
+    <span><strong>人机精英兵</strong>　按职业名单和每队名额发放装备</span>
+  </label>
+  <p class="muted" id="eliteAiCardHint">人机与玩家可分别启用。部署前请按下方说明准备相应的 Frosty 资源。</p>
+  <details class="fold"><summary>玩家精英兵、人机名额与资源设置</summary>
+    <div id="eliteCard"></div>
+  </details>
+  <hr class="soft-rule">
+  <label class="check-label">
+    <input type="checkbox" id="chkDefenderRelief">
+    <span><strong>防守方增援</strong>　把部分防守方借调去受威胁的友方据点</span>
+  </label>
+  <p class="muted">实验行为：防守方会离开原始防守点。若出现据点真空或集体移动异常，取消勾选并重新部署即可恢复。</p>
+</div>
 <details class="fold" name="matchSection" open><summary>常用规则</summary>
 <div class="card" id="rulesCard"></div>
 </details>
@@ -252,9 +293,6 @@
 </details>
 <details class="fold" name="matchSection"><summary>自动标记</summary>
 <div class="card" id="spotConfigCard"></div>
-</details>
-<details class="fold" name="matchSection"><summary>精英兵</summary>
-<div class="card" id="eliteCard"></div>
 </details>
 <details class="fold" name="matchSection"><summary>征服目标分数</summary>
 <form class="card" id="conquestForm">
@@ -309,6 +347,7 @@
             <div class="card-head">
               <div>
                 <h3>.text 尾部代码洞穴占用图（0x22725C – 0x227FFF）</h3>
+                <p class="muted" id="previewPatchCounts"></p>
                 <p class="muted" id="caveSummaryLine">加载中…</p>
               </div>
               <div class="diff-pills" id="diffSummaryPills"></div>
@@ -379,6 +418,48 @@
               <button id="btnSaveRepoSecondary" class="btn btn-secondary" type="button">仅保存到补丁包</button>
             </div>
             <div id="eliteProfileStatus" class="module-callout hidden" role="status"></div>
+          </div>
+
+          <details class="fold" id="packageUpdates" hidden><summary>更新补丁包</summary>
+            <p>在解压后的补丁包顶层运行「一键检查更新.bat」检查发行版。有本地 ZIP 时可运行「一键更新-本地包.bat」。</p>
+          </details>
+
+          <!-- Offline mod import -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>原版离线模组导入</h3>
+                <p class="muted">还没装原版模组时，选择 <code>BF1BOT_3779779_Pre-Alpha_v0.3.zip</code> 直接导入；包内 <code>dinput8.dll</code> 会自动改名为 <code>bf1bot.dll</code>。首次写入前会先保存一份纯净备份。</p>
+              </div>
+              <span class="pill pill-mono" id="vanillaPill">纯净备份：未知</span>
+            </div>
+            <div class="dir-bar">
+              <input id="modZipInput" type="text" placeholder="例如：D:\Downloads\BF1BOT_3779779_Pre-Alpha_v0.3.zip">
+              <button id="btnImportMod" class="btn btn-secondary" type="button">导入原版模组</button>
+            </div>
+            <p class="muted" id="importModStatus"></p>
+          </div>
+
+          <!-- Launch options -->
+          <div class="card mb-16">
+            <div class="card-head">
+              <div>
+                <h3>启动选项</h3>
+                <p class="muted">选择「按已部署的人机和玩家开关匹配」可沿用当前配置，也可指定 Frosty 已生成的凡尔登或 PostSpawn 方案。独立启动器沿用此选择。</p>
+              </div>
+              <span class="pill pill-mono" id="frontlinePill">方案：未检测</span>
+            </div>
+            <div class="dir-bar">
+              <select id="selLaunchProfile" class="select-compact" aria-label="启动方案"></select>
+              <button id="btnSaveLaunchOptions" class="btn btn-secondary" type="button">保存启动方案</button>
+            </div>
+            <p class="muted" id="frontlineHint"></p>
+            <hr class="soft-rule">
+            <label class="check-label">
+              <input type="checkbox" id="chkEliteAI">
+              <span><strong>人机精英兵（实验）</strong>　部署时保存到 <code>[elite_kits] enabled</code></span>
+            </label>
+            <p class="muted">PostSpawn 人机方案使用 <code>BF1Bot-Elite-AI-PostSpawn</code>。同时使用凡尔登修正时选 <code>BF1Bot-Elite-AI-PostSpawn-Frontline</code>。玩家菜单需要在「对局设置」单独启用并按已部署开关匹配。</p>
           </div>
 
 

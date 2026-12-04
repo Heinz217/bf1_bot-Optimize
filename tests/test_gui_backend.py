@@ -1,5 +1,6 @@
 import copy
 from contextlib import closing
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -86,8 +87,13 @@ class CompilerTests(unittest.TestCase):
     def test_elite_config_round_trip_and_legacy_ini(self):
         elite = dict(enabled=True, max_per_team=2, respawn_cooldown_s=0, classes="runner, SENTRY")
         built = self.round_trip({"elite_kits": elite})
-        self.assertEqual(built["row_count"], 113)
-        self.assertIn("classes=Sentry,Runner", built["files"][engine.TWEAK_FILE])
+        self.assertEqual(built["row_count"], 116)
+        written = built["files"][engine.TWEAK_FILE]
+        self.assertIn("classes=Sentry,Runner", written)
+        self.assertIn("[elite_kits]", written)
+        self.assertIn("enabled=1", written)
+        self.assertNotIn("player_enabled=1", written)
+        # 越界值仍然被拒绝
         for values in ({"max_per_team": 257}, {"respawn_cooldown_s": -1}, {"classes": "Unknown"}):
             self.assertFalse(engine.preview_config({"elite_kits": values})["valid"])
         with tempfile.TemporaryDirectory() as folder:
@@ -108,7 +114,7 @@ class CompilerTests(unittest.TestCase):
                                                        respawn_cooldown_s=120, classes="Sentry"))
             self.assertIsNone(engine.elite_launch_profile(root))
 
-    def test_elite_launch_profiles(self):
+    def test_launch_profiles_detect_and_select_frosty_schemes(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             self.assertEqual(engine.elite_launch_args(game), "")
@@ -263,6 +269,121 @@ class CompilerTests(unittest.TestCase):
                 self.assertEqual(server.main(["--launch-game", "--game-dir", str(game)]), 0)
                 start.assert_called_once_with(str(exe), arguments=f'-dataPath "{profile}"', cwd=str(game))
 
+
+    def test_explicit_launch_profiles_select_the_applied_frosty_scheme(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            self.assertEqual(engine.launch_args(game, profile="none"), "")
+            status = engine.launch_profile_status(game, "elite")
+            self.assertFalse(status["ready"])
+            self.assertEqual(status["profile"], engine.ELITE_AI_PROFILE)
+            with self.assertRaises(engine.ConfigError):
+                engine.launch_args(game, profile="elite")
+            for profile, mod in ((engine.ELITE_AI_PROFILE, engine.ELITE_MOD),
+                                 (engine.FRONTLINE_PROFILE, engine.FRONTLINE_MOD)):
+                directory = frosty_profile(game, profile, mod)
+                write_text(directory / "Patch/mods.json", json.dumps([{"name": mod, "category": RELEASE_CATEGORY,
+                                                                      "version": "0.4.0-beta.1"}]))
+            self.assertTrue(engine.launch_profile_status(game, "elite")["ready"])
+            self.assertEqual(engine.launch_args(game, profile="elite"),
+                             '-dataPath "ModData/BF1Bot-Elite-AI-PostSpawn"')
+            self.assertEqual(engine.launch_args(game, profile="frontline"),
+                             '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
+            self.assertEqual(engine.launch_args(game, frontline=True),
+                             '-dataPath "ModData/' + engine.FRONTLINE_PROFILE + '"')
+            self.assertEqual(engine.launch_args(game, frontline=False), "")
+
+    def test_elite_launch_rejects_old_or_player_profiles_and_requires_frontline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            def scheme(name, *mods):
+                directory = frosty_profile(game, name, *mods)
+                write_text(directory / "Patch/mods.json", json.dumps([{"name": mod, "category": RELEASE_CATEGORY,
+                                                                      "version": "0.4.0-beta.1"} for mod in mods]))
+
+            scheme("BF1Bot-Elite-AI", engine.ELITE_MOD)
+            self.assertFalse(engine.launch_profile_status(game, "elite")["ready"])
+            scheme(engine.ELITE_AI_PROFILE, engine.ELITE_MOD, "BF1 Player Elite Menu")
+            with self.assertRaisesRegex(engine.ConfigError, "玩家精英兵菜单"):
+                engine.launch_args(game, profile="elite")
+            combined = "BF1Bot-Elite-AI-PostSpawn-Frontline"
+            scheme(combined, engine.ELITE_MOD)
+            with self.assertRaisesRegex(engine.ConfigError, engine.FRONTLINE_MOD):
+                engine.launch_args(game, profile="elite-frontline")
+            scheme(combined, engine.ELITE_MOD, engine.FRONTLINE_MOD)
+            self.assertEqual(engine.launch_args(game, profile="elite-frontline"),
+                             '-dataPath "ModData/BF1Bot-Elite-AI-PostSpawn-Frontline"')
+            self.assertEqual(engine.elite_launch_args(game), "")
+
+    def test_legacy_player_setting_survives_preview_and_ini_round_trip(self):
+        cfg = engine.normalize_config({"elite_kits": {"enabled": True, "player_enabled": True}})
+        self.assertTrue(cfg["elite_kits"]["player_enabled"])
+        self.assertFalse(engine.get_schema()["default_config"]["elite_kits"]["player_enabled"])
+        written = engine.update_tweaks("[elite_kits]\nplayer_enabled=0\n", cfg)
+        self.assertIn("player_enabled=1", written)
+
+    def test_postspawn_scheme_distinguishes_the_reused_legacy_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            name = engine.ELITE_AI_PROFILE
+            profile = frosty_profile(game, name, engine.ELITE_AI_MOD)
+            manifest = profile / "Patch/mods.json"
+            ai = {"name": engine.ELITE_AI_MOD, "category": "Gameplay", "version": "1.0"}
+            write_text(manifest, json.dumps([ai]))
+            self.assertIn("重新应用", engine.launch_profile_status(game, "elite")["reason"])
+            graph = b"test post-spawn graph"
+            digest = hashlib.sha1(graph).digest()
+            catalog = profile / "Patch/Win32/installation/mp"
+            catalog.mkdir(parents=True)
+            header = bytes(0x22c) + b"NyanNyanNyanNyan" + struct.pack("<II", 1, 0)
+            (catalog / "cas.cat").write_bytes(header + digest + struct.pack("<4I", 7, len(graph), 0, 4))
+            cas = catalog / "cas_04.cas"
+            with patch("gui.elite_resources.POSTSPAWN_GRAPH", (digest, len(graph))):
+                self.assertFalse(engine.launch_profile_status(game, "elite")["ready"])
+                cas.write_bytes(bytes(7) + graph)
+                self.assertTrue(engine.launch_profile_status(game, "elite")["ready"])
+                write_text(game / engine.TWEAK_FILE, "[elite_kits]\nenabled=1\n")
+                self.assertEqual(engine.elite_launch_profile(game), profile)
+                cas.write_bytes(bytes(7 + len(graph)))
+                self.assertFalse(engine.launch_profile_status(game, "elite")["ready"])
+                cas.write_bytes(bytes(7) + graph)
+                legacy = profile.with_name("BF1Bot-Elite-AI")
+                profile.rename(legacy)
+                self.assertFalse(engine.elite_profile_status(game)["ready"])
+                legacy.rename(profile)
+            write_text(manifest, json.dumps([ai | dict(category=RELEASE_CATEGORY, version="0.3.0-beta.1")]))
+            self.assertFalse(engine.launch_profile_status(game, "elite")["ready"])
+            write_text(manifest, json.dumps([ai | dict(category=RELEASE_CATEGORY, version="0.4.0-beta.1")]))
+            self.assertTrue(engine.launch_profile_status(game, "elite")["ready"])
+
+    def test_default_extensions_and_user_preset_migration(self):
+        schema = engine.get_schema()
+        self.assertEqual((schema["baseline_rows"], schema["default_patch_count"]), (113, 116))
+        self.assertEqual(schema["default_config"]["weapon_extensions"], {"corridor_roof_guard": True})
+        for selected in ({}, {"vehicle_goal_hysteresis": True}, {"corridor_roof_guard": True, "vehicle_goal_hysteresis": True}):
+            self.assertEqual(self.round_trip({"weapon_extensions": selected})["config"]["weapon_extensions"], selected)
+        with tempfile.TemporaryDirectory() as tmp:
+            preset = Path(tmp) / "user-legacy.json"
+            write_text(preset, json.dumps({"name": "legacy", "description": "", "config": {"elite_kits": {"player_enabled": True}}}))
+            migrated = engine._preset(preset, preset.stem, False)["config"]
+            self.assertTrue(migrated["elite_kits"]["player_enabled"])
+            self.assertEqual(migrated["weapon_extensions"], {})
+
+    def test_defender_reinforcements_round_trip(self):
+        cfg = engine.normalize_config({"tweak_operations": {"defender_reinforcements": True}})
+        self.assertTrue(cfg["tweak_operations"]["defender_reinforcements"])
+        self.assertIn("defender_reinforcements", engine.get_schema()["tweak_operations"])
+        written = engine.update_tweaks("", cfg)
+        self.assertIn("[operations]\ndefender_reinforcements=1", written)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_text(root / engine.PATCH_FILE, engine.format_patch_text(engine.compile_patches(engine.default_config())))
+            write_text(root / engine.TWEAK_FILE, "[operations]\ndefender_reinforcements=1\n")
+            parsed = engine.parse_config_from_files(root / engine.PATCH_FILE, root / engine.SPOT_FILE)
+            self.assertTrue(parsed["tweak_operations"]["defender_reinforcements"])
+            off = engine.normalize_config({"tweak_operations": {"defender_reinforcements": False}})
+            self.assertIn("defender_reinforcements=0", engine.update_tweaks("", off))
+
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
         self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])
@@ -283,11 +404,22 @@ class CompilerTests(unittest.TestCase):
             self.assertEqual(engine.load_game_config(root)["config"]["performance"][key], "off")
             result = engine.deploy_to_game_dir(config, root)
             self.assertEqual(engine.load_game_config(root)["config"], config)
-            self.assertIn(initial.replace(b"FALSE", b"all"), path.read_bytes())
+            self.assertIn(initial.replace(b"FALSE", b"all").replace(b"boost_priority=1", b"boost_priority=0"),
+                          path.read_bytes())
             reset = engine.update_tweaks(path.read_text(), engine.default_config())
             self.assertIn("Prefer_VCache_Or_PCores = auto ; keep", reset)
             engine.rollback_backup(root, result["backup_id"])
             self.assertEqual(path.read_bytes(), initial)
+
+    def test_combat_sight_round_trip(self):
+        result = self.round_trip({"rules": {"shotgun_reaction_ms": 400, "smoke_sight": True}})
+        tweaks = result["files"][engine.TWEAK_FILE]
+        self.assertIn("shotgun_reaction_ms=400", tweaks)
+        self.assertIn("smoke_sight=1", tweaks)
+        reset = engine.update_tweaks(tweaks, engine.default_config())
+        self.assertIn("shotgun_reaction_ms=0", reset)
+        self.assertIn("smoke_sight=0", reset)
+        self.assertFalse(engine.preview_config({"rules": {"shotgun_reaction_ms": 801}})["valid"])
 
     def test_infantry_restrictions_round_trip(self):
         rules = {"ban_scout": True, "banned_weapons": "RemingtonM10, U_M1911", "soldier_damage_percent": 200}
@@ -317,14 +449,15 @@ class CompilerTests(unittest.TestCase):
         # Read the committed baseline representation separately from the compiler.
         spec = engine.read_json(engine.PATCHES / "all.json")
         text = (engine.PATCHES / engine.PATCH_FILE).read_text(encoding="utf-8")
-        rows = engine.compile_patches(engine.default_config())
+        baseline_config = {"weapon_extensions": {}}
+        rows = engine.compile_patches(baseline_config)
         self.assertEqual(len(rows), 113)
         self.assertEqual(spec["area"], "all_v3_5")
         self.assertEqual(spec["patches"], rows)
         self.assertEqual(text.splitlines()[0], "# Target BF1BOT v0.3 / patch baseline v3.5 / 113 entries: RVA | EXPECT | BYTES | WHY")
         self.assertIn("# [模块] 翻越阈值优化", text.splitlines())
         self.assertEqual(engine.parse_patch_text(text), rows)
-        preview = self.round_trip(engine.default_config())
+        preview = self.round_trip(baseline_config)
         self.assertEqual(json.loads(preview["files"]["all.json"]), spec)
         self.assertEqual(engine.parse_patch_text(preview["files"][engine.PATCH_FILE]), rows)
         for name in (engine.PATCH_FILE, "all.json"):
@@ -339,7 +472,7 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual({name: spec["patch_count"] for name, spec in engine.get_schema()["modules"].items()}, counts)
         for off, expected in [(set(), 113), (set(counts), 0), *(({key}, 113 - count) for key, count in counts.items())]:
             with self.subTest(off=off):
-                config = {"modules": {key: {"enabled": False} for key in off}}
+                config = {"modules": {key: {"enabled": False} for key in off}, "weapon_extensions": {}}
                 result = self.round_trip(config)
                 self.assertEqual(result["files"][engine.PATCH_FILE].splitlines()[0],
                                  f"# Target BF1BOT v0.3 / patch baseline v3.5 / {expected} entries: RVA | EXPECT | BYTES | WHY")
@@ -485,7 +618,7 @@ class CompilerTests(unittest.TestCase):
             "vault_optimization": {"enabled": False, "probe_retry_ticks": 27},
         }})
         self.assertIn("dormant parameters", result["files"][engine.PATCH_FILE])
-        self.assertEqual(result["row_count"], 93)
+        self.assertEqual(result["row_count"], 96)
 
     def test_random_bot_names_round_trip_and_old_presets(self):
         config = engine.default_config()
@@ -583,7 +716,7 @@ class CompilerTests(unittest.TestCase):
         expected = ("Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
                     "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
                     "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
-                    "GeometryProbe", "VehicleProbe", "BayonetCharge")
+                    "GeometryProbe", "VehicleProbe", "BayonetCharge", "DefenderCounterattack")
         self.assertEqual(engine.BOT_SWITCHES, expected)
         self.assertEqual(engine.BOT_COUNT_KEY, "Count")
         schema = engine.get_schema()["mod_config"]["bots_switches"]
@@ -655,11 +788,17 @@ class CompilerTests(unittest.TestCase):
             config["modules"]["mortar_nerf"]["team_limit"] = 4
             engine.save_repo(config)
             elite_default = "[elite_kits]\nenabled=0\nplayer_enabled=0\nmax_per_team=1\nrespawn_cooldown_s=120\nclasses=Sentry,Flamethrower\n"
-            expected = src.replace("= 1 ;", "= 0 ;").replace("=128", "=127") + elite_default.replace("\n", "\r\n")
+            aircraft_default = "[aircraft]\nfixed_aa_pause_ticks=24\n"
+            operations_default = "[operations]\ndefender_reinforcements=0\n"
+            expected = (src.replace("= 1 ;", "= 0 ;").replace("=128", "=127")
+                        + aircraft_default.replace("\n", "\r\n")
+                        + operations_default.replace("\n", "\r\n") + elite_default.replace("\n", "\r\n"))
             self.assertEqual(path.read_bytes(), expected.encode("utf-16"))
             self.assertEqual(engine.load_repo_config(), config)
             result = engine.deploy_to_game_dir(config, game)
-            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n" + elite_default.encode("ascii"))
+            self.assertEqual(game_path.read_bytes(), before + b"[mortar]\nenabled=0\npost_shot_ticks=127\n"
+                             + aircraft_default.encode("ascii") + operations_default.encode("ascii")
+                             + elite_default.encode("ascii"))
             self.assertEqual(engine.load_game_config(game)["config"], config)
             engine.rollback_backup(game, result["backup_id"])
             self.assertEqual(game_path.read_bytes(), before)
@@ -966,6 +1105,43 @@ class HTTPTests(unittest.TestCase):
             self.assertIsNone(self.request("POST", route, body)["profile"])
             start.assert_called_once_with(str(exe), arguments="", cwd=str(game))
 
+    def test_persisted_profile_and_one_time_original_match_the_standalone_launcher(self):
+        game = self.game_dir
+        (game / "BF1OFFLINE.exe").touch()
+        self.request("POST", "/api/game-dir/inspect", {"game_dir": str(game)})
+        self.assertEqual(self.request("GET", "/api/launch-options")["profile_key"], "auto")
+        frosty_profile(game, engine.FRONTLINE_PROFILE, engine.FRONTLINE_MOD)
+        status = self.request("POST", "/api/launch-options", {"frontline": True})
+        self.assertTrue(status["profile"]["ready"])
+        self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "frontline")
+        with patch.object(server.os, "startfile", create=True) as start, patch.object(server, "STATE_PATH", self.state_path):
+            self.assertEqual(self.request("POST", "/api/game/launch", {})["profile"], engine.FRONTLINE_PROFILE)
+            args = start.call_args
+            self.assertEqual(server.launch_from_package(None), engine.FRONTLINE_PROFILE)
+            self.assertEqual(start.call_args, args)
+            self.assertIsNone(self.request("POST", "/api/game/launch", {"original_resources": True})["profile"])
+            self.assertEqual(self.request("GET", "/api/launch-options")["profile_key"], "frontline")
+            self.request("POST", "/api/launch-options", {"profile": "none"})
+            self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "none")
+        write_text(self.state_path, json.dumps({"game_dir": str(game), "frontline": True}))
+        self.assertEqual(server._stored_state(self.state_path)["launch_profile"], "frontline")
+
+    def test_pristine_packaged_defaults_and_explicit_empty_selection(self):
+        root = self.state_path.parent / "package"
+        files = root / "files"
+        shutil.copytree(engine.PATCHES, files)
+        digest = hashlib.sha256((files / engine.PATCH_FILE).read_bytes()).hexdigest()
+        write_text(root / "manifest.json", json.dumps({"files": {"files/" + engine.PATCH_FILE: digest}}))
+        with patch.object(engine, "REPO", root), patch.object(engine, "PATCHES", files), patch.object(engine, "PACKAGED", True):
+            initial = self.request("GET", "/api/state")
+            self.assertEqual(initial["config_source"], "package_defaults")
+            self.assertEqual(initial["config"]["weapon_extensions"], {"corridor_roof_guard": True})
+            self.request("POST", "/api/save-repo", {"config": {"weapon_extensions": {}}})
+            saved = self.request("GET", "/api/state")
+            self.assertEqual(saved["config_source"], "repo")
+            self.assertEqual(saved["config"]["weapon_extensions"], {})
+            self.assertTrue(server._stored_state(self.state_path)["package_saved"])
+
     def test_conquest_export_preference(self):
         path = self.state_path.parent / "BF1BotPatch" / "conquest-target.txt"
         with patch.object(engine.os, "environ", engine.os.environ | {"LOCALAPPDATA": str(self.state_path.parent)}):
@@ -1006,7 +1182,7 @@ class HTTPTests(unittest.TestCase):
         self.request("DELETE", f"/api/presets/{item['id']}")
         self.request("DELETE", "/api/presets/v34_default", status=400)
         preview = self.request("POST", "/api/preview", {"config": {}})
-        self.assertEqual(preview["row_count"], 113)
+        self.assertEqual(preview["row_count"], 116)
         invalid = self.request("POST", "/api/preview", {"config": {"spot": {"spot_aa_range_m": 0}}})
         self.assertFalse(invalid["valid"])
         game = {"game_dir": str(self.game_dir)}
@@ -1015,7 +1191,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/state")["game_dir"], str(self.game_dir))
         self.assertEqual(engine.read_json(self.state_path), game)
         deploy = self.request("POST", "/api/game-dir/deploy", game | {"config": {}})
-        self.assertEqual(deploy["row_count"], 113)
+        self.assertEqual(deploy["row_count"], 116)
         self.assertEqual(self.request("POST", "/api/game-dir/load", game)["config"], engine.default_config())
         fixture_logs(self.game_dir)
         logs = self.request("POST", "/api/logs/verify", game)
@@ -1141,11 +1317,11 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(steps[1]["backup_id"], deploy["backup_id"])
         self.assertEqual(steps[2]["written"], deploy["written"])
         self.assertEqual(steps[2]["game_dir"], "<GAME_DIR>")
-        self.assertEqual(steps[2]["row_count"], 113)
+        self.assertEqual(steps[2]["row_count"], 116)
         self.assertTrue(steps[2]["write_mod_config"])
         self.assertFalse(steps[2]["copy_proxy_dll"])
         _, req = self.traced_request("POST", "/api/game-dir/load", game)
-        self.assertEqual(next(e for e in self.events_for(req) if e["event"] == "game_load")["row_count"], 113)
+        self.assertEqual(next(e for e in self.events_for(req) if e["event"] == "game_load")["row_count"], 116)
         rolled, req = self.traced_request("POST", "/api/game-dir/rollback", game | {"backup_id": deploy["backup_id"]})
         entry = next(e for e in self.events_for(req) if e["event"] == "game_rollback")
         self.assertEqual(entry["removed"], rolled["removed"])

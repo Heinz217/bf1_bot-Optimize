@@ -126,7 +126,7 @@ class WindowsLauncherTests(unittest.TestCase):
         result = self.run_launcher("bat", "--port", "8123")
         self.assertEqual(result.returncode, 29, result.stdout)
         self.assertIn(b"29", result.stdout)
-        self.assertEqual(json.loads(self.record.read_text("utf-8"))[1], ["--port", "8123"])
+        self.assertEqual(json.loads(self.record.read_text("utf-8"))[1], ["--port", "8123", "--app"])
         self.assertEqual(self.trace.read_text().splitlines(), ["py", "python", "python3"])
 
     def test_py_launcher_and_active_virtualenv(self):

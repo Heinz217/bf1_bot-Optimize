@@ -1,6 +1,9 @@
 """Version formats of the two BF1 elite resource exports and their applied Frosty profiles."""
 
+import hashlib
+import mmap
 import re
+import struct
 
 from gui.release_version import parse_version
 
@@ -32,3 +35,41 @@ def elite_resource_version(value, category, minimum):
     if normalized < minimum:
         raise ValueError(f"elite mod version {value!r} is older than {'.'.join(map(str, minimum))}")
     return normalized
+
+
+# BF1BOT-AI 3.6.14 reused the earlier Gameplay/1.0 mod metadata. Frosty compares
+# that metadata when deciding whether it may reuse ModData. The private
+# bf1bot/elitedeploy/sentry_onowner EBX in the public PostSpawn export identifies
+# the new graph in the *applied* catalog, even when the original fbmod moved.
+POSTSPAWN_GRAPH = bytes.fromhex("2807e7257648808e8111b81596929ecb0f3e6642"), 2632
+POSTSPAWN_FIRST_RELEASE = parse_version("0.4.0-beta.1").precedence_key()
+
+
+def has_legacy_postspawn_graph(patch):
+    digest, size = POSTSPAWN_GRAPH
+    for catalog in patch.rglob("cas.cat"):
+        try:
+            with catalog.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                # Frosty BF1 CatWriter preserves the 0x22C header, then writes
+                # magic, resource/patch counts, and 36-byte resource records.
+                header = 0 if data[:16] == b"NyanNyanNyanNyan" else 0x22C
+                if data[header:header + 16] != b"NyanNyanNyanNyan" or len(data) < header + 24:
+                    continue
+                start = header + 24
+                count = struct.unpack_from("<I", data, header + 16)[0]
+                end = start + count * 36
+                if end > len(data):
+                    continue
+                pos = data.rfind(digest, start, end)
+                if pos < start or (pos - start) % 36:
+                    continue
+                offset, length, _, archive = struct.unpack_from("<4I", data, pos + 20)
+                if length != size:
+                    continue
+                with (catalog.parent / f"cas_{archive & 255:02}.cas").open("rb") as cas:
+                    cas.seek(offset)
+                    if hashlib.sha1(cas.read(size)).digest() == digest:
+                        return True
+        except (OSError, ValueError):
+            continue
+    return False

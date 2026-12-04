@@ -4,10 +4,12 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
+import hashlib
 import json
 import math
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -18,11 +20,13 @@ import sys
 import tempfile
 import threading
 import uuid
+import zipfile
 
 from gui import logging_sys as diagnostics
-from gui.elite_resources import LEGACY_AI_MINIMUM, LEGACY_PLAYER_MINIMUM, RELEASE_CATEGORY, elite_resource_version
+from gui.elite_resources import (LEGACY_AI_MINIMUM, LEGACY_PLAYER_MINIMUM, POSTSPAWN_FIRST_RELEASE,
+                                 RELEASE_CATEGORY, elite_resource_version, has_legacy_postspawn_graph)
 from gui.frosty_layout import patch_head
-from gui.release_version import CONFIG_SCHEMA_VERSION, UPSTREAM_COMPATIBILITY, build_info
+from gui.release_version import CONFIG_SCHEMA_VERSION, UPSTREAM_COMPATIBILITY, build_info, parse_version
 from tools import verify_runtime_log as runtime
 
 GUI = Path(__file__).resolve().parent
@@ -39,6 +43,14 @@ MAP_FILE = "MapList.txt"
 PROXY_FILE, LOG_FILE = "dinput8.dll", "bf1bot_patch.log"
 TWEAK_FILE = "bf1bot_tweaks.ini"
 DEPLOY_FILES = (TWEAK_FILE, PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE, PROXY_FILE)
+# Pristine snapshot taken once, before this console first writes anything. The
+# 208 MB game executable and the credential-bearing config.txt stay out of it.
+VANILLA_DIR = "bf1bot_vanilla_backup"
+VANILLA_FILES = (PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, TWEAK_FILE, MAP_FILE)
+# Marker files a BF1BOT_3779779 offline mod archive must provide.
+OFFLINE_MOD_REQUIRED = ("BF1OFFLINE.exe", "2042LSX.dll", "dinput8.dll")
+OFFLINE_MOD_MIN_BYTES = 1_000_000
+OFFLINE_MOD_MAX_BYTES = 4 * 1024 ** 3
 GAME_FILES = ("BF1OFFLINE.exe", PROXY_FILE, "bf1bot.dll", PATCH_FILE, SPOT_FILE, MOD_FILE, MAP_FILE,
               TWEAK_FILE, LOG_FILE, "reports")
 BUILTINS = ("v34_default", "no_mortar_infantry", "vanilla_conservative", "intense_battlefield")
@@ -57,7 +69,7 @@ BOT_SWITCHES = (
     "Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
     "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
     "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
-    "GeometryProbe", "VehicleProbe", "BayonetCharge",
+    "GeometryProbe", "VehicleProbe", "BayonetCharge", "DefenderCounterattack",
 )
 # MapList.txt is the only place the offline server accepts a game mode from.
 MAP_LINE = re.compile(r"([^;\r\n]*);([^;\r\n]*);(.*)")
@@ -167,6 +179,8 @@ PARAMETERS = {
     },
 }
 RULE_PARAMETERS = {
+    "shotgun_reaction_ms": integer(0, 0, 800, "8 米内，手持霰弹枪的人机刚发现你时，至少等这段时间才开第一枪。0 恢复原版。"),
+    "smoke_sight": boolean(False, "视线穿过手雷烟雾时，人机近处会间歇盲射，超过 6 米会停火。"),
     "prefer_ammo_crate": boolean(False, "支援兵在可用装备中优先选弹药箱，并沿用原生缺弹检测及投放冷却。"),
     "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
     **{f"ban_{key}": boolean(False, f"普通 AI 步兵重新部署时禁用{label}，至少保留一个兵种。")
@@ -186,12 +200,23 @@ ELITE_PARAMETERS = {
     "respawn_cooldown_s": integer(120, 0, 2**32 - 1, "原持有人重新配装或离开名单后，名额冷却的秒数。0 表示不冷却。"),
     "classes": field("elite_classes", "Sentry,Flamethrower", "仅从勾选的职业中选择。全不选时不部署。") | {"choices": ELITE_CLASSES},
 }
+TWEAK_OPERATIONS_PARAMETERS = {
+    "defender_reinforcements": boolean(False, "实验：把部分防守方借调去受威胁的友方据点（写入 bf1bot_tweaks.ini 的 [operations]）。"),
+}
 PERFORMANCE_PARAMETERS = {
     "prefer_vcache_or_pcores": field("enum", "auto",
-        "自动让 Windows 在大小核上调度，双缓存区大小不同时优先大缓存。强制优选在现有限制内选择性能核或大缓存。"
-        "全部核心在单处理器组申请全部逻辑 CPU。关闭时沿用进程现有设置。",
+        "CPU 调度方式。自动：把整个 CPU 掩码交给 Windows 调度器（推荐，核心多、占用高）。"
+        "强制优选：把进程钉在最大缓存簇/性能核上（延迟更低但可用核心变少）。"
+        "全部核心：显式占用所有逻辑 CPU。关闭：完全不碰进程亲和性。",
         choices=("auto", "force", "all", "off")),
-    "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片。"),
+    "spread_infantry_path_work": boolean(True, "多名步兵同时寻路时，分几次更新完成较长路线。关闭后每次搜索使用原版时间片，CPU 瞬时占用更高。"),
+    "boost_priority": integer(0, 0, 2, "进程优先级：0 不提升（默认），1 高于正常，2 高。CPU 被其他程序抢占时可提升。"),
+    "disable_power_throttling": boolean(True, "关闭 Windows 的进程节能节流（EcoQoS），避免游戏被系统降频压速。"),
+}
+AIRCRAFT_PARAMETERS = {
+    "fixed_aa_pause_ticks": integer(24, 0, 31,
+        "定点防空炮对空射击时，每 32 个模拟 tick 里停火的 tick 数（各炮位按人机编号错开）。"
+        "0 为原版节奏，数值越大防空炮越弱；24 相当于削减约 75% 的持续火力。"),
 }
 INFANTRY_BANS = ("ban_assault", "ban_medic", "ban_support", "ban_scout")
 def operations_ticket(minimum, description):
@@ -503,7 +528,10 @@ def _load_extensions():
             title, description = spec.get("title", extension_id), spec.get("description", "")
             if not isinstance(title, str) or not isinstance(description, str):
                 raise ConfigError("title and description must be strings")
-            extensions[extension_id] = dict(id=extension_id, title=title, description=description,
+            enabled = spec.get("default", False)
+            if not isinstance(enabled, bool):
+                raise ConfigError("default must be a boolean")
+            extensions[extension_id] = dict(id=extension_id, title=title, description=description, default=enabled,
                                             status="available", requires_modules=requires,
                                             requires_rows=[rva_text(int(addr, 16)) for addr in required_rows],
                                             patches=[parsed[int(row["rva"], 16)] for row in rows])
@@ -513,17 +541,21 @@ def _load_extensions():
     return extensions
 
 
-def default_config():
+def default_config(extensions=None):
+    if extensions is None:
+        extensions = _load_extensions()
     return {
         "modules": {name: dict(enabled=True, **defaults(fields)) for name, fields in PARAMETERS.items()},
         "spot": defaults(SPOT_PARAMETERS),
         "rules": defaults(RULE_PARAMETERS),
         "elite_kits": defaults(ELITE_PARAMETERS),
+        "tweak_operations": defaults(TWEAK_OPERATIONS_PARAMETERS),
         "performance": defaults(PERFORMANCE_PARAMETERS),
+        "aircraft": defaults(AIRCRAFT_PARAMETERS),
         "mod_config": {"bots": None, "bots_switches": {key: None for key in BOT_SWITCHES}},
         "map_list": {"mode": None},
         "operations": defaults(OPERATIONS_PARAMETERS),
-        "weapon_extensions": {},
+        "weapon_extensions": {key: True for key, entry in extensions.items() if entry["default"]},
         "mortar_enabled": True,
     }
 
@@ -587,7 +619,7 @@ def _normalize_module(module, settings):
 
 
 def _normalize_mod(value):
-    base = default_config()["mod_config"]
+    base = {"bots": None, "bots_switches": dict.fromkeys(BOT_SWITCHES)}
     mod = _object(value, base.keys(), "mod_config")
     bots = mod.get("bots")
     if bots is not None:
@@ -600,8 +632,7 @@ def _normalize_mod(value):
 
 
 def _normalize_map_list(value):
-    base = default_config()["map_list"]
-    entry = _object(value, base.keys(), "map_list")
+    entry = _object(value, {"mode"}, "map_list")
     mode = entry.get("mode")
     if mode is not None and (not isinstance(mode, str) or not MODE.fullmatch(mode)):
         raise ConfigError("map_list.mode must be a game mode identifier")
@@ -611,7 +642,8 @@ def _normalize_map_list(value):
 def normalize_config(config, extensions=None):
     if extensions is None:
         extensions = _load_extensions()
-    _object(config, default_config().keys(), "config")
+    base = default_config(extensions)
+    _object(config, base.keys(), "config")
     modules = _object(config.get("modules", {}), PARAMETERS.keys(), "modules")
     normalized = {}
     for name in PARAMETERS:
@@ -623,7 +655,7 @@ def normalize_config(config, extensions=None):
                 data = bytes(operand.offset) + operand.encode(settings[key])
                 settings[key] = operand.decode(data)
         normalized[name] = settings
-    selected = _object(config.get("weapon_extensions", {}), extensions.keys(), "weapon_extensions")
+    selected = _object(config.get("weapon_extensions", base["weapon_extensions"]), extensions.keys(), "weapon_extensions")
     chosen = {}
     for key, value in selected.items():
         if _check_field(value, boolean(False, ""), f"weapon_extensions.{key}"):
@@ -636,7 +668,9 @@ def normalize_config(config, extensions=None):
         raise ConfigError("至少保留一个可部署的 AI 步兵兵种。")
     return dict(mortar_enabled=_check_field(config.get("mortar_enabled", True), boolean(True, ""), "mortar_enabled"), modules=normalized, spot=_normalize_fields(config.get("spot", {}), SPOT_PARAMETERS, "spot"),
                 rules=rules, elite_kits=_normalize_fields(config.get("elite_kits", {}), ELITE_PARAMETERS, "elite_kits"),
+                tweak_operations=_normalize_fields(config.get("tweak_operations", {}), TWEAK_OPERATIONS_PARAMETERS, "tweak_operations"),
                 performance=_normalize_fields(config.get("performance", {}), PERFORMANCE_PARAMETERS, "performance"),
+                aircraft=_normalize_fields(config.get("aircraft", {}), AIRCRAFT_PARAMETERS, "aircraft"),
                 operations=_normalize_fields(config.get("operations", {}), OPERATIONS_PARAMETERS, "operations"),
                 mod_config=_normalize_mod(config.get("mod_config", {})),
                 map_list=_normalize_map_list(config.get("map_list", {})), weapon_extensions=chosen)
@@ -1084,15 +1118,19 @@ def update_tweaks(text, config):
     values = {"enabled": int(config["mortar_enabled"]),
               "post_shot_ticks": config["modules"]["mortar_nerf"]["post_shot_ticks"]}
     text = _update_ini_section(text, {}, "mortar", {k: (k, str(v)) for k, v in values.items()})
+    aircraft = {key: (key, str(value)) for key, value in config["aircraft"].items()}
+    text = _update_ini_section(text, {}, "aircraft", aircraft)
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "rules" and match}
     rules = {key: (key, str(int(value)) if isinstance(value, bool) else str(value)) for key, value in config["rules"].items()
              if value != RULE_PARAMETERS[key]["default"] or key in existing}
     text = _update_ini_section(text, {}, "rules", rules)
     existing = {match[2].lower() for section, match, _ in _ini_lines(text) if section == "performance" and match}
-    performance = {key: (key, str(int(value)) if isinstance(value, bool) else value)
+    performance = {key: (key, str(int(value)) if isinstance(value, (bool, int)) else value)
                    for key, value in config["performance"].items()
                    if key in existing or value != PERFORMANCE_PARAMETERS[key]["default"]}
     text = _update_ini_section(text, {}, "performance", performance)
+    tweak_ops = {key: (key, str(int(value))) for key, value in config["tweak_operations"].items()}
+    text = _update_ini_section(text, {}, "operations", tweak_ops)
     elite = config["elite_kits"]
     return _update_ini_section(text, {}, "elite_kits", {
         key: (key, str(int(value)) if isinstance(value, bool) else str(value))
@@ -1134,14 +1172,28 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
     rules = defaults(RULE_PARAMETERS)
     elite = defaults(ELITE_PARAMETERS)
     seen_elite = set()
+    tweak_operations = defaults(TWEAK_OPERATIONS_PARAMETERS)
     performance = {}
+    aircraft = {}
     seen_rules = set()
     if tweaks.is_file():
         for section, match, _ in _ini_lines(_read_ini(tweaks)):
+            if section == "aircraft" and match:
+                key, value = match[2].lower(), _unquote(match[3])
+                if key in AIRCRAFT_PARAMETERS and INTEGER_TEXT.fullmatch(value):
+                    aircraft[key] = min(AIRCRAFT_PARAMETERS[key]["max"], max(AIRCRAFT_PARAMETERS[key]["min"], int(value)))
             if section == "performance" and match and match[2].lower() not in performance:
                 key = match[2].lower()
                 if key == "spread_infantry_path_work":
                     performance[key] = _win32_uint(match[3], 1) == 1
+                    continue
+                if key == "disable_power_throttling":
+                    performance[key] = _win32_uint(match[3], 1) == 1
+                    continue
+                if key == "boost_priority":
+                    raw = _unquote(match[3]).strip()
+                    if INTEGER_TEXT.fullmatch(raw):
+                        performance[key] = min(2, max(0, int(raw)))
                     continue
                 if key != "prefer_vcache_or_pcores":
                     continue
@@ -1165,6 +1217,8 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                         number = _win32_uint(value, ELITE_PARAMETERS[key]["default"])
                         elite[key] = min(number, ELITE_PARAMETERS[key]["max"])
                     seen_elite.add(key)
+            if section == "operations" and match and match[2].lower() in TWEAK_OPERATIONS_PARAMETERS:
+                tweak_operations[match[2].lower()] = _win32_uint(match[3], 1) == 1
             if section == "rules" and match and match[2].lower() in RULE_PARAMETERS:
                 key = match[2].lower()
                 if key not in seen_rules:
@@ -1185,7 +1239,7 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
                 mortar_enabled = value != "0"
             elif key == "post_shot_ticks" and INTEGER_TEXT.fullmatch(value):
                 modules["mortar_nerf"][key] = min(127, max(60, int(value)))
-    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, performance=performance,
+    config = normalize_config(dict(mortar_enabled=mortar_enabled, rules=rules, elite_kits=elite, tweak_operations=tweak_operations, performance=performance, aircraft=aircraft,
                                    operations=operations, modules=modules, spot=spot, mod_config=mod,
                                    map_list=map_list, weapon_extensions=selected), extensions)
     return config, len(rows)
@@ -1193,6 +1247,37 @@ def _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=No
 
 def parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path=None, map_list_path=None):
     return _parse_config_from_files(patches_txt_path, spot_ini_path, mod_config_path, map_list_path)[0]
+
+
+_EQUIPMENT_CATALOG = None
+
+
+def load_equipment_catalog():
+    """Chinese class/equipment catalog shipped as data next to the console.
+
+    Each entry is {"id": "U_Dynamite", "name_cn": "炸药", "short": "Dynamite"}.
+    The panel uses it to offer the full weapon/gadget list by Chinese name; the
+    configuration still stores the same comma-separated resource ids.
+    """
+    global _EQUIPMENT_CATALOG
+    if _EQUIPMENT_CATALOG is None:
+        path = GUI / "data" / "class_equipment.json"
+        try:
+            _EQUIPMENT_CATALOG = read_json(path) if path.is_file() else {}
+        except (OSError, ValueError):
+            _EQUIPMENT_CATALOG = {}
+    return _EQUIPMENT_CATALOG
+
+
+def pristine_package_table():
+    """Identify the untouched table shipped for the installer before applying factory defaults."""
+    if not PACKAGED:
+        return False
+    try:
+        expected = read_json(REPO / "manifest.json")["files"][f"files/{PATCH_FILE}"]
+        return hashlib.sha256((PATCHES / PATCH_FILE).read_bytes()).hexdigest() == expected
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def load_repo_config():
@@ -1205,27 +1290,66 @@ def load_repo_config():
 
 ELITE_AI_MOD = "BF1 Bot Elite Deployment"
 ELITE_PLAYER_MOD = "BF1 Player Elite Menu"
+ELITE_MOD = ELITE_AI_MOD  # Public name used by the 3.6.x launch helpers.
 
 
-def _elite_profile_mods(profile):
+FRONTLINE_PROFILE = "BF1Bot-Frontline"
+FRONTLINE_MOD = "BF1 Verdun Frontline Spawns"
+ELITE_AI_PROFILE = "BF1Bot-Elite-AI-PostSpawn"
+ELITE_AI_FRONTLINE_PROFILE = "BF1Bot-Elite-AI-PostSpawn-Frontline"
+
+# The auto profile preserves the mainline's deployed AI/player configuration.
+# The four explicit choices are persisted by the 3.6.x console.
+LAUNCH_PROFILES = {
+    "auto": None,
+    "none": None,
+    "frontline": (FRONTLINE_PROFILE, (FRONTLINE_MOD,)),
+    "elite": (ELITE_AI_PROFILE, (ELITE_AI_MOD,)),
+    "elite-frontline": (ELITE_AI_FRONTLINE_PROFILE, (ELITE_AI_MOD, FRONTLINE_MOD)),
+}
+LAUNCH_PROFILE_LABELS = {
+    "auto": "按已部署的人机和玩家开关匹配",
+    "none": "原游戏资源",
+    "frontline": "凡尔登末区出生点修正",
+    "elite": "PostSpawn 人机精英兵（实验）",
+    "elite-frontline": "PostSpawn 人机精英兵 + 凡尔登出生点修正",
+}
+
+
+def _profile_mods(profile, *, include_frontline=False):
     try:
         mods = read_json(profile / "Patch" / "mods.json")
         if not isinstance(mods, list) or not all(isinstance(m, dict) and isinstance(m.get("name"), str) for m in mods):
             raise ValueError("invalid Frosty mod list")
-        return [m for m in mods if m["name"] in (ELITE_AI_MOD, ELITE_PLAYER_MOD)]
+        managed = (ELITE_AI_MOD, ELITE_PLAYER_MOD, FRONTLINE_MOD) if include_frontline else (ELITE_AI_MOD, ELITE_PLAYER_MOD)
+        return [m for m in mods if m["name"] in managed]
     except (OSError, UnicodeError, ValueError) as exc:
         raise ConfigError(f"{profile.name} 的 Patch/mods.json 缺失或无法读取。请在 Frosty Mod Manager 中重新应用方案。") from exc
 
 
-def _check_elite_profile(game, profile, expected, selected):
+def _check_profile(game, profile, expected, selected, *, postspawn=False):
     patch = profile / "Patch"
     if sorted(m["name"] for m in selected) != sorted(expected):
-        raise ConfigError(f"{profile.name} 的资源组合与已部署的开关不符。此组合需要 {'、'.join(expected)}。")
+        if postspawn and any(m["name"] == ELITE_PLAYER_MOD for m in selected):
+            raise ConfigError(f"{profile.name} 含有玩家精英兵菜单。请单独应用人机方案，或改选按已部署开关匹配。")
+        raise ConfigError(f"{profile.name} 的资源组合不符。此组合需要 {'、'.join(expected)}。")
     versions = set()
     minimum = LEGACY_PLAYER_MINIMUM if ELITE_PLAYER_MOD in expected else LEGACY_AI_MINIMUM
     for mod in selected:
+        if mod["name"] == FRONTLINE_MOD:
+            continue
         category = mod.get("category")
         value = mod.get("version", "")
+        if postspawn:
+            if category == "Gameplay" and value == "1.0" and has_legacy_postspawn_graph(patch):
+                continue
+            try:
+                current_graph = category == RELEASE_CATEGORY and parse_version(value).precedence_key() >= POSTSPAWN_FIRST_RELEASE
+            except ValueError:
+                current_graph = False
+            if not current_graph:
+                raise ConfigError(f"{profile.name} 无法确认已应用 PostSpawn 人机资源。请用「准备精英兵资源.bat」"
+                                  "导出本版 BF1-Bot-Elite-Deploy.fbmod，在 Frosty 中重新应用。")
         if category != RELEASE_CATEGORY:
             value = str(value).strip()  # Preserve the legacy reader's numeric coercion and whitespace handling.
         try:
@@ -1284,14 +1408,14 @@ def _find_elite_profile(game, expected):
         # Releases before 1.1 used this second name for the combined pack.
         names = ("BF1Bot-Elite-Both", "BF1Bot-Elite-Player")
     else:
-        names = ("BF1Bot-Elite-Player",) if ELITE_PLAYER_MOD in expected else ("BF1Bot-Elite-AI",)
+        names = ("BF1Bot-Elite-Player",) if ELITE_PLAYER_MOD in expected else ("BF1Bot-Elite-AI", ELITE_AI_PROFILE)
     root = game / "ModData"
     first_error = None
     for name in names:
         profile = root / name
         if profile.is_dir():
             try:
-                _check_elite_profile(game, profile, expected, _elite_profile_mods(profile))
+                _check_profile(game, profile, expected, _profile_mods(profile), postspawn=name == ELITE_AI_PROFILE)
             except ConfigError as exc:
                 if first_error is None:
                     first_error = exc
@@ -1299,18 +1423,18 @@ def _find_elite_profile(game, expected):
             return profile.absolute()
     matches = []
     if root.is_dir():
-        canonical = {name.casefold() for name in names}
+        canonical = {name.casefold() for name in (*names, ELITE_AI_PROFILE, ELITE_AI_FRONTLINE_PROFILE, FRONTLINE_PROFILE)}
         for profile in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
             if profile.name.casefold() in canonical or not (profile / "Patch" / "mods.json").is_file():
                 continue
             try:
-                selected = _elite_profile_mods(profile)
+                selected = _profile_mods(profile)
             except ConfigError:
                 continue
             if {m["name"] for m in selected} != set(expected):
                 continue
             try:
-                _check_elite_profile(game, profile, expected, selected)
+                _check_profile(game, profile, expected, selected)
             except ConfigError as exc:
                 if first_error is None:
                     first_error = exc
@@ -1346,6 +1470,47 @@ def elite_launch_args(game):
     return f'-dataPath "{profile}"' if profile else ""
 
 
+def launch_profile_status(game, key="auto"):
+    if key not in LAUNCH_PROFILES:
+        raise ConfigError(f"未知的启动方案：{key}")
+    game = Path(game)
+    profile = None
+    try:
+        if key == "auto":
+            profile = elite_launch_profile(game)
+        elif key != "none":
+            name, expected = LAUNCH_PROFILES[key]
+            profile = game / "ModData" / name
+            if not profile.is_dir():
+                hint = "请在 Frosty 中应用 BF1-Verdun-Frontline.fbmod。" if key == "frontline" else "请在 Frosty 中应用对应资源。"
+                raise ConfigError(f"缺少 ModData/{name} 方案。{hint}")
+            _check_profile(game, profile, expected, _profile_mods(profile, include_frontline=True), postspawn=ELITE_AI_MOD in expected)
+    except (ValueError, OSError) as exc:
+        return dict(key=key, ready=False, profile=profile.name if profile else None,
+                    path=str(profile) if profile else "", reason=str(exc))
+    return dict(key=key, ready=True, profile=profile.name if profile else None,
+                path=str(profile.absolute()) if profile else "", reason="")
+
+
+def frontline_profile(game):
+    return launch_profile_status(game, "frontline")
+
+
+def launch_selection(game, key):
+    status = launch_profile_status(game, key)
+    if not status["ready"]:
+        raise ConfigError(f"启动方案不可用：{status['reason']}")
+    if not status["profile"]:
+        return None, ""
+    path = status["path"] if key == "auto" else "ModData/" + status["profile"]
+    return status["profile"], f'-dataPath "{path}"'
+
+
+def launch_args(game, frontline=False, profile=None):
+    key = profile if profile is not None else ("frontline" if frontline else "none")
+    return launch_selection(game, key)[1]
+
+
 def load_game_config(game_dir):
     with diagnostics.Operation("game_load", "validate", game_dir="<GAME_DIR>") as op:
         game_dir = _game_path(game_dir)
@@ -1367,6 +1532,7 @@ def get_schema():
         "version": _baseline()["version"],  # Existing API clients read the patch baseline here.
         **version_metadata(),
         "baseline_rows": len(_baseline()["patches"]),
+        "default_patch_count": len(_baseline()["patches"]) + sum(len(e["patches"]) for e in extensions.values() if e["default"]),
         "modules": {
             name: dict(title=MODULE_LABELS[name], default_enabled=True, patch_count=_baseline()["modules"][name],
                        parameters=fields)
@@ -1376,7 +1542,9 @@ def get_schema():
         "rules": RULE_PARAMETERS,
         "elite_kits": ELITE_PARAMETERS,
         "performance": PERFORMANCE_PARAMETERS,
+        "aircraft": AIRCRAFT_PARAMETERS,
         "operations": OPERATIONS_PARAMETERS,
+        "tweak_operations": TWEAK_OPERATIONS_PARAMETERS,
         "mod_config": {
             "bots": integer(None, 0, 255, "写入 [Bots] Count 的初始人机数量。null 保留文件现有值。"),
             "bots_switches": {name: boolean(None, "null 保留文件现有值。") for name in BOT_SWITCHES},
@@ -1389,7 +1557,7 @@ def get_schema():
             {k: v for k, v in ext.items() if k != "patches"} | {"patch_count": len(ext["patches"])}
             for ext in extensions.values()
         ],
-        "default_config": default_config(),
+        "default_config": default_config(extensions),
     }
 
 
@@ -1494,6 +1662,190 @@ def _snapshot(directory, names):
         path = directory / name
         result[name] = path.read_bytes() if _safe_entry(path) else None
     return result
+
+
+def _vanilla_dir(game_dir):
+    return game_dir / VANILLA_DIR
+
+
+def ensure_vanilla_backup(game_dir):
+    """Snapshot the untouched game files once, before this console first writes.
+
+    Kept apart from the per-deployment backups so one pristine copy always
+    survives, no matter how many times the player redeploys.
+    """
+    game_dir = _game_path(game_dir)
+    dest = _vanilla_dir(game_dir)
+    manifest = dest / "manifest.json"
+    with WRITE_LOCK, diagnostics.Operation("vanilla_backup", "write", game_dir="<GAME_DIR>") as op:
+        exists = _safe_entry(dest, directory=True)
+        if exists and _safe_entry(manifest):
+            files = read_json(manifest)
+            if not isinstance(files, dict) or not isinstance(files.get("files"), dict):
+                raise ConfigError("纯净备份清单无法读取，请检查游戏目录中的备份。")
+            return {"created": False, "path": str(dest), "files": files["files"]}
+        dest.mkdir(exist_ok=True)
+        entries = {}
+        for name in VANILLA_FILES:
+            source, target = game_dir / name, dest / name
+            if not _safe_entry(target):
+                if not _safe_entry(source):
+                    continue
+                _atomic_write(target, source.read_bytes())
+            entries[name] = target.stat().st_size
+        payload = json_text({"created": datetime.now().isoformat(timespec="seconds"), "files": entries})
+        _atomic_write(manifest, payload.encode("utf-8"))
+        op.emit("Pristine backup created", target_files=sorted(entries))
+        return {"created": True, "path": str(dest), "files": entries}
+
+
+def vanilla_status(game_dir):
+    game_dir = _game_path(game_dir)
+    dest = _vanilla_dir(game_dir)
+    manifest = dest / "manifest.json"
+    if not _safe_entry(dest, directory=True) or not _safe_entry(manifest):
+        return {"present": False, "path": str(dest), "files": {}}
+    try:
+        payload = read_json(manifest)
+    except (OSError, ValueError):
+        payload = {}
+    return {"present": True, "path": str(dest), "created": payload.get("created"),
+            "files": payload.get("files", {})}
+
+
+def _safe_member(name):
+    reserved = ntpath.isreserved if hasattr(ntpath, "isreserved") else lambda part: PureWindowsPath(part).is_reserved()
+    return all(part and part not in (".", "..") and not part.endswith((" ", "."))
+               and not re.search(r'[<>:"|?*\x00-\x1f]', part) and not reserved(part)
+               for part in name.split("/"))
+
+
+def _offline_mod_files(archive):
+    entries = {}
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        name = info.filename.replace("\\", "/")
+        if not _safe_member(name):
+            raise ConfigError(f"压缩包内含有非法路径：{name}")
+        path = PurePosixPath(name)
+        if path in entries:
+            raise ConfigError(f"压缩包中有重复文件：{path}")
+        entries[path] = info
+    required = set(OFFLINE_MOD_REQUIRED)
+    roots = {path.parent for path in entries if path.name == OFFLINE_MOD_REQUIRED[0]
+             and all(path.parent / marker in entries for marker in required)}
+    if len(roots) != 1:
+        raise ConfigError("压缩包须在同一目录包含 BF1OFFLINE.exe、2042LSX.dll 与 dinput8.dll。")
+    root = roots.pop()
+    files = {}
+    seen = set()
+    for path, info in entries.items():
+        if not path.is_relative_to(root):
+            continue
+        rel = path.relative_to(root)
+        if rel.parts[0].casefold() in (VANILLA_DIR.casefold(), BACKUP_ROOT.casefold()):
+            raise ConfigError(f"压缩包不能包含配置台备份目录：{rel}")
+        if rel == PurePosixPath(PROXY_FILE):
+            if info.file_size < OFFLINE_MOD_MIN_BYTES:
+                raise ConfigError("压缩包内的 dinput8.dll 过小，不是原版离线模组。")
+            rel = PurePosixPath("bf1bot.dll")
+        key = rel.as_posix().casefold()
+        if key in seen:
+            raise ConfigError(f"压缩包中有重复目标文件：{rel}")
+        seen.add(key)
+        files[rel] = info
+    if sum(info.file_size for info in files.values()) > OFFLINE_MOD_MAX_BYTES:
+        raise ConfigError("压缩包解压后的体积超出上限。")
+    return files
+
+
+def _install_import(game_dir, prepared, before, work):
+    # Keep original files on the same volume until all replacements succeed.
+    restored = []
+    saved = work / "original"
+    saved.mkdir()
+    try:
+        for target, staged in prepared.items():
+            previous = None
+            if before[target]:
+                previous = saved / target.relative_to(game_dir)
+                previous.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(target, previous)
+            restored.append((target, previous))
+            if staged is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, target)
+    except OSError as exc:
+        failures = []
+        for target, previous in reversed(restored):
+            try:
+                if previous is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(previous, target)
+            except OSError:
+                failures.append(str(target))
+        if failures:
+            recovery = game_dir / ("bf1bot_import_recovery_" + uuid.uuid4().hex)
+            saved.rename(recovery)
+            raise ConfigError(f"导入中断。以下文件未能还原：{', '.join(failures)}。原文件保存在 {recovery}。") from exc
+        raise ConfigError(f"导入中断，已还原原文件：{exc}") from exc
+
+
+def import_offline_mod(zip_path, game_dir):
+    """Validate and stage the original mod before replacing any game files."""
+    diagnostics.add_game_dir(game_dir)
+    with WRITE_LOCK, diagnostics.Operation("game_import_mod", "validate", game_dir="<GAME_DIR>") as op:
+        if not isinstance(zip_path, str) or not zip_path.strip():
+            raise ConfigError("请选择原版离线模组压缩包（BF1BOT_3779779_Pre-Alpha_v0.3.zip）。")
+        source = Path(zip_path.strip().strip('"')).expanduser().resolve()
+        if not _safe_entry(source):
+            raise ConfigError("找不到所选压缩包。", category="not_found")
+        if source.suffix.lower() != ".zip" or source.stat().st_size > OFFLINE_MOD_MAX_BYTES:
+            raise ConfigError("请选择有效的原版离线模组 .zip 压缩包。")
+        game_dir = _game_path(game_dir)
+        op.stage = "parse"
+        preserved = []
+        prepared, before = {}, {}
+        with tempfile.TemporaryDirectory(prefix=".bf1bot-import-", dir=game_dir) as temp:
+            work = Path(temp)
+            try:
+                with zipfile.ZipFile(source) as archive:
+                    files = _offline_mod_files(archive)
+                    settings = {n.casefold() for n in (MOD_FILE, MAP_FILE, PATCH_FILE, SPOT_FILE, TWEAK_FILE)}
+                    for index, (rel, info) in enumerate(files.items()):
+                        parent = game_dir
+                        for part in rel.parts[:-1]:
+                            parent /= part
+                            _safe_entry(parent, directory=True)
+                        target = game_dir / rel
+                        exists = _safe_entry(target)
+                        if exists and rel.as_posix().casefold() in settings:
+                            preserved.append(rel.as_posix())
+                            continue
+                        staged = work / str(index)
+                        with archive.open(info) as handle, staged.open("xb") as out:
+                            shutil.copyfileobj(handle, out, 1024 * 1024)
+                        prepared[target], before[target] = staged, exists
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
+                raise ConfigError(f"无法解压原版离线模组：{exc}") from exc
+            proxy = game_dir / PROXY_FILE
+            module = prepared[game_dir / "bf1bot.dll"]
+            if _safe_entry(proxy) and proxy.stat().st_size == module.stat().st_size:
+                # Remove only a byte-identical, unrenamed copy of the upstream
+                # module. An installed proxy or unrelated DLL stays in place.
+                with proxy.open("rb") as existing, module.open("rb") as imported:
+                    if all(block == existing.read(len(block)) for block in iter(lambda: imported.read(1024 * 1024), b"")):
+                        prepared[proxy], before[proxy] = None, True
+            op.stage = "snapshot"
+            backup = ensure_vanilla_backup(game_dir)
+            op.stage = "write"
+            _install_import(game_dir, prepared, before, work)
+        written = sorted(path.relative_to(game_dir).as_posix() for path in prepared)
+        op.emit("Offline mod imported", renamed=True, files=len(written))
+        return dict(game_dir=str(game_dir), files=written, renamed=True, preserved=sorted(preserved),
+                    vanilla_backup=backup["path"], created_backup=backup["created"])
 
 
 def _conquest_preference():
@@ -1612,12 +1964,14 @@ def _create_backup(game_dir, before, writes):
 
 def _proxy_update_available(game_dir):
     source, target = _proxy_dll_path(), game_dir / PROXY_FILE
-    if not (game_dir / "bf1bot.dll").is_file() or not source.is_file() or not target.is_file():
+    if not (game_dir / "bf1bot.dll").is_file() or not source.is_file():
         return False
+    if not _safe_entry(target):
+        with source.open("rb") as handle:
+            return b"dinput8 proxy attach" in handle.read(2 * 1024 * 1024)
     if source.samefile(target):
         return False
-    # Only preselect a replacement when both DLLs identify themselves as this
-    # proxy. First-time installations handle the original mod in the installer.
+    # When a DLL already exists, only preselect a replacement for our own proxy.
     marker = b"dinput8 proxy attach"
     _safe_entry(target)
     _safe_entry(source)
@@ -1643,6 +1997,8 @@ def deploy_to_game_dir(config, game_dir, options=None):
             copy_proxy = options["copy_proxy_dll"] if "copy_proxy_dll" in options else _proxy_update_available(game_dir)
             op.fields["copy_proxy_dll"] = copy_proxy
             op.emit("Deployment preflight passed")
+            # Keep one pristine snapshot of the files this console may overwrite.
+            ensure_vanilla_backup(game_dir)
             op.stage = "snapshot"
             files = list(DEPLOY_FILES if copy_proxy else (PATCH_FILE, SPOT_FILE, MOD_FILE, TWEAK_FILE))
             if preview["config"]["map_list"]["mode"] is not None and MAP_FILE not in files:
@@ -1939,8 +2295,12 @@ def _analyze_runtime_log(log_path_or_game_dir, game_dir, op):
 
 def _preset(path, preset_id, builtin):
     entry = read_json(path)
+    config = entry["config"]
+    if not builtin and isinstance(config, dict) and "weapon_extensions" not in config:
+        # Earlier user presets without this field selected only the baseline.
+        config = config | {"weapon_extensions": {}}
     return dict(id=preset_id, builtin=builtin, name=entry["name"], description=entry["description"],
-                config=normalize_config(entry["config"]))
+                config=normalize_config(config))
 
 
 def list_presets():

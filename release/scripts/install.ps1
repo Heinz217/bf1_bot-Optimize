@@ -237,24 +237,81 @@ function Test-DirWritable([string]$Dir) {
     }
 }
 
-function Ensure-BackupDir([string]$GameRoot, [string]$Stamp) {
-    $bk = Join-Path $GameRoot ("bf1bot_patch_backup_" + $Stamp)
-    if (-not (Test-Path -LiteralPath $bk -PathType Container)) {
-        [System.IO.Directory]::CreateDirectory($bk) | Out-Null
+function Get-VerifiedPackageInfo {
+    $problems = [Collections.Generic.List[string]]::new()
+    $manifest = $null
+    $manifestFile = Join-Path $PackageRoot "manifest.json"
+    try {
+        $manifest = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest.project -cne "BF1BOT AI Patch" -or $manifest.files -isnot [PSCustomObject]) {
+            throw "项目或文件清单不正确"
+        }
+    } catch {
+        $problems.Add("manifest.json 缺失或损坏，无法取得包内文件的 SHA-256。")
     }
-    return $bk
-}
 
-foreach ($req in @((Join-Path $PackageRoot "VERSION"), $SrcProxy, $SrcPatches, $SrcSpotIni, $SrcTweaks)) {
-    if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
-        Write-Err "[错误] 补丁包文件不完整，缺少：$req"
-        Write-Err "请完整解压压缩包后再运行一键安装.bat。"
+    # A deliberate GUI save changes the package copies of these three configuration files.
+    $mutable = @("files/bf1bot_patches.txt", "files/bf1bot_spot.ini", "files/bf1bot_tweaks.ini")
+    $packageSaved = $false
+    $state = Join-Path $PackageRoot "gui\.gui_state.json"
+    if ([IO.File]::Exists($state)) {
+        try {
+            $guiState = Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json
+            $packageSaved = ($guiState.package_saved -is [bool] -and $guiState.package_saved) -or $guiState.config_source -eq "repo"
+        } catch {}
+    }
+    $required = @("VERSION", "files/dinput8.dll", "scripts/install.ps1", "scripts/update_release.py",
+        "gui/release_version.py", "gui/runtime/python.exe", "files/extensions/corridor_roof_guard.json",
+        "files/extensions/vehicle_goal_hysteresis.json") + $mutable
+    if ($manifest.files) {
+        # Verify the libraries imported by the embedded Python as well as python.exe.
+        $required += @($manifest.files.PSObject.Properties.Name | Where-Object {
+            $_ -cne "gui/runtime/python.exe" -and $_ -cmatch '^gui/runtime/[A-Za-z0-9_-][A-Za-z0-9._-]*$'
+        })
+    }
+    foreach ($name in $required) {
+        $path = Join-Path $PackageRoot $name
+        if (-not [IO.File]::Exists($path)) {
+            $problems.Add("$name 缺失")
+            continue
+        }
+        if (-not $manifest.files) { continue }
+        $entry = $manifest.files.PSObject.Properties[$name]
+        if (-not $entry -or $entry.Value -isnot [string] -or $entry.Value -notmatch '^[0-9a-fA-F]{64}$') {
+            $problems.Add("manifest.json 中缺少 $name 的有效 SHA-256")
+            continue
+        }
+        if ($packageSaved -and $mutable -contains $name) { continue }
+        try {
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            if ($actual -ne $entry.Value) { $problems.Add("$name 校验失败（SHA-256 与 manifest 不符）") }
+        } catch {
+            $problems.Add("$name 读取或校验失败")
+        }
+    }
+    if ($problems.Count -gt 0) {
+        Write-Err "[错误] 安装包不完整，以下文件缺失或损坏："
+        foreach ($problem in $problems) { Write-Err "  - $problem" }
+        Write-Err "请从官方发布页取得 ZIP 和 SHA256SUMS.txt，核对完整 ZIP 的 SHA-256，再重新完整解压到一个新文件夹。"
+        Write-Err "如果文件在解压后消失，请检查安全软件的隔离历史。"
+        Write-Err "当前包目录：$PackageRoot"
         exit 1
     }
+    return [PSCustomObject]@{
+        ProxyHash = $manifest.files.PSObject.Properties["files/dinput8.dll"].Value
+        PackageSaved = $packageSaved
+        BaselineCount = $manifest.patch_count
+        DefaultCount = $manifest.default_patch_count
+    }
 }
 
+$python = Join-Path $PackageRoot "gui\runtime\python.exe"
+$versionCheck = Join-Path $PSScriptRoot "update_release.py"
+$packageInfo = Get-VerifiedPackageInfo
+$proxyHash = $packageInfo.ProxyHash
+
 $version = [IO.File]::ReadAllText((Join-Path $PackageRoot "VERSION")).Trim()
-$patchCount = @(Get-Content -LiteralPath $SrcPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9a-f]+\s*\|' }).Count
+$patchCount = $packageInfo.BaselineCount
 Write-Host "======================================================" -ForegroundColor Cyan
 Write-Host "  BF1BOT AI 补丁 v$version 一键安装程序" -ForegroundColor Cyan
 Write-Host "  ($patchCount 条 AI 行为补丁 + 原生自动标记)" -ForegroundColor Cyan
@@ -310,118 +367,180 @@ if ($running) {
     exit 1
 }
 
+# An interactive selection can leave the package open for a while. Recheck before writing.
+$packageInfo = Get-VerifiedPackageInfo
+if ($proxyHash -ne $packageInfo.ProxyHash) {
+    Write-Err "[错误] 选择目录期间包内代理发生变化，请重新核验官方 ZIP 并完整解压。"
+    exit 1
+}
 if (-not (Test-DirWritable $targetDir)) {
     Write-Err "[错误] 当前没有权限写入游戏目录：$targetDir"
     Write-Err "请右键点击「一键安装.bat」-> 选择「以管理员身份运行」后重试。"
     exit 1
 }
 
-$proxyHash  = (Get-FileHash -LiteralPath $SrcProxy -Algorithm SHA256).Hash
-$patchHash  = (Get-FileHash -LiteralPath $SrcPatches -Algorithm SHA256).Hash
-$dstBot     = Join-Path $targetDir "bf1bot.dll"
-$dstProxy   = Join-Path $targetDir "dinput8.dll"
-$dstPatches = Join-Path $targetDir "bf1bot_patches.txt"
-$dstSpotIni = Join-Path $targetDir "bf1bot_spot.ini"
-$dstTweaks  = Join-Path $targetDir "bf1bot_tweaks.ini"
+$targetDir = (Get-Item -LiteralPath $targetDir).FullName
+$versionMarker = Join-Path $targetDir "bf1bot_patch_version.txt"
+$lockPath = Join-Path $targetDir ".bf1bot_install.lock"
+try {
+    $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+} catch {
+    Write-Err "[错误] 无法锁定游戏目录，请先关闭其他安装或还原程序。"
+    exit 1
+}
+try {
+    & $python -I -B -X utf8 $versionCheck install-check --game-dir $targetDir
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 
-$botExists  = Test-Path -LiteralPath $dstBot -PathType Leaf
-$botValid   = $botExists -and (Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash)
-$dinExists  = Test-Path -LiteralPath $dstProxy -PathType Leaf
-$dinValid   = $dinExists -and (Test-OriginalBf1BotDll -Path $dstProxy -ProxySha256 $proxyHash)
-$stamp      = Get-Date -Format "yyyyMMdd-HHmmss"
-$backupUsed = $null
+    $dstBot = Join-Path $targetDir "bf1bot.dll"
+    $dstProxy = Join-Path $targetDir "dinput8.dll"
+    $dstPatches = Join-Path $targetDir "bf1bot_patches.txt"
+    $dstSpotIni = Join-Path $targetDir "bf1bot_spot.ini"
+    $dstTweaks = Join-Path $targetDir "bf1bot_tweaks.ini"
+    $botExists = [IO.File]::Exists($dstBot)
+    $botValid = Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash
+    $dinValid = Test-OriginalBf1BotDll -Path $dstProxy -ProxySha256 $proxyHash
+    if (-not $botValid -and -not $dinValid) {
+        Write-Err "[错误] 未在目录中检测到原版 BF1BOT v0.3 模组：$targetDir"
+        Write-Err "请先安装原版 BF1BOT_3779779 Pre-Alpha v0.3，再运行一键安装。"
+        exit 1
+    }
 
-if (-not $botExists -and $dinValid) {
-    Write-Info "[首次安装] 检测到原版 7.5 MB dinput8.dll，正在安全改名为 bf1bot.dll..."
-    Move-Item -LiteralPath $dstProxy -Destination $dstBot
-} elseif ($botValid) {
-    Write-Info "[升级安装] 检测到已存在的原版 bf1bot.dll（保持原模组文件不变）..."
-    if ($dinExists -or (Test-Path -LiteralPath $dstPatches -PathType Leaf) -or
-        (Test-Path -LiteralPath $dstSpotIni -PathType Leaf) -or (Test-Path -LiteralPath $dstTweaks -PathType Leaf)) {
-        $backupUsed = Ensure-BackupDir $targetDir $stamp
-        if ($dinExists) {
-            if ($dinValid) {
-                Move-Item -LiteralPath $dstProxy -Destination (Join-Path $backupUsed "dinput8.dll.orig_dup")
-            } else {
-                Copy-Item -LiteralPath $dstProxy -Destination (Join-Path $backupUsed "dinput8.dll") -Force
+    $extRows = [Collections.Generic.List[string]]::new()
+    $extDir = Join-Path $FilesDir "extensions"
+    if (Test-Path -LiteralPath $extDir -PathType Container) {
+        foreach ($file in Get-ChildItem -LiteralPath $extDir -File -Filter "*.json" | Sort-Object Name) {
+            $spec = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($spec.default -eq $false) { continue }
+            foreach ($patch in $spec.patches) {
+                $why = $patch.why -replace '\s+', ' '
+                $extRows.Add(("{0} | {1} | {2} | {3}" -f $patch.rva, $patch.expect, $patch.bytes, $why))
             }
         }
-        if (Test-Path -LiteralPath $dstPatches -PathType Leaf) {
-            Copy-Item -LiteralPath $dstPatches -Destination (Join-Path $backupUsed "bf1bot_patches.txt") -Force
-        }
-        if (Test-Path -LiteralPath $dstSpotIni -PathType Leaf) {
-            Copy-Item -LiteralPath $dstSpotIni -Destination (Join-Path $backupUsed "bf1bot_spot.ini") -Force
-        }
-        if (Test-Path -LiteralPath $dstTweaks -PathType Leaf) {
-            Copy-Item -LiteralPath $dstTweaks -Destination (Join-Path $backupUsed "bf1bot_tweaks.ini") -Force
-        }
-        Write-Info "已将旧版补丁文件备份至：$backupUsed"
     }
-} elseif ($botExists -and -not $botValid -and $dinValid) {
-    Write-Warn "[自修复] 检测到 bf1bot.dll 被误放为轻量文件，而 dinput8.dll 为原版模组，正在自动修正..."
-    $backupUsed = Ensure-BackupDir $targetDir $stamp
-    Move-Item -LiteralPath $dstBot -Destination (Join-Path $backupUsed "bf1bot.dll.invalid_replaced")
-    Move-Item -LiteralPath $dstProxy -Destination $dstBot
-} else {
-    Write-Err "[错误] 未在目录中检测到原版 BF1BOT v0.3 模组（约 7.5 MB 的原版 dinput8.dll 或 bf1bot.dll）："
-    Write-Err "       $targetDir"
-    Write-Err ""
-    Write-Err "请先按以下步骤准备前置环境，再运行本安装程序："
-    Write-Err "  1. 下载并安装原版 BF1BOT_3779779 Pre-Alpha v0.3 模组到游戏根目录；"
-    Write-Err "  2. 确认目录内存在原版约 7.5 MB 的 dinput8.dll（或已改名的 bf1bot.dll）；"
-    Write-Err "  3. 重新运行「一键安装.bat」（本修改版补丁不含原版闭源 DLL）。"
+
+    # Snapshot the files this operation may change before the first write to the game.
+    $targets = @($dstProxy, $dstPatches, $dstSpotIni, $dstTweaks, $versionMarker)
+    if (-not $botValid) { $targets += $dstBot }
+    $backup = Join-Path $targetDir ("bf1bot_patch_backup_" + (Get-Date -Format "yyyyMMdd-HHmmss") + "_" + [Guid]::NewGuid().ToString("N"))
+    $saved = @{}
+    $keepBackup = $botExists -or [IO.File]::Exists($dstPatches) -or [IO.File]::Exists($dstTweaks) -or [IO.File]::Exists($dstSpotIni)
+    [IO.Directory]::CreateDirectory($backup) | Out-Null
+    foreach ($path in $targets) {
+        if ([IO.Directory]::Exists($path)) { throw "需要文件，但发现了同名目录：$path" }
+        if (-not [IO.File]::Exists($path)) { continue }
+        $name = [IO.Path]::GetFileName($path)
+        if ($path -eq $dstBot) { $name = "bf1bot.dll.invalid_replaced" }
+        if ($path -eq $dstProxy -and $botValid -and $dinValid) { $name = "dinput8.dll.orig_dup" }
+        $saved[$path] = Join-Path $backup $name
+        [IO.File]::Copy($path, $saved[$path])
+    }
+    try {
+        if (-not $botValid) {
+            if ($botExists) { Write-Warn "[自修复] 已备份误放的 bf1bot.dll，正在重新部署原版模组。" }
+            else { Write-Info "[首次安装] 正在保存原版 bf1bot.dll。" }
+            [IO.File]::Copy($dstProxy, $dstBot, $true)
+        }
+        [IO.File]::Copy($SrcProxy, $dstProxy, $true)
+        if (-not [IO.File]::Exists($dstProxy) -or (Get-FileHash -LiteralPath $dstProxy).Hash -ne $proxyHash) {
+            throw "dinput8.dll 写入游戏目录后 SHA-256 与 manifest 不符，请检查安全软件的隔离历史。"
+        }
+
+        if ($saved.ContainsKey($dstPatches)) {
+            $expectedPatchHash = (Get-FileHash -LiteralPath $saved[$dstPatches]).Hash
+            Write-Info "保留现有补丁表及规则选择。"
+        } else {
+            $defaultBytes = [IO.File]::ReadAllBytes($SrcPatches)
+            if ($extRows.Count -gt 0 -and -not $packageInfo.PackageSaved) {
+                $nl = [Environment]::NewLine
+                $extra = $nl + "# ---- 默认启用的可选规则 ----" + $nl + ($extRows -join $nl) + $nl
+                $defaultBytes += [Text.Encoding]::UTF8.GetBytes($extra)
+            }
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $expectedPatchHash = [BitConverter]::ToString($sha.ComputeHash([byte[]]$defaultBytes)).Replace("-", "") }
+            finally { $sha.Dispose() }
+            [IO.File]::WriteAllBytes($dstPatches, [byte[]]$defaultBytes)
+        }
+        if (-not $saved.ContainsKey($dstSpotIni)) { [IO.File]::Copy($SrcSpotIni, $dstSpotIni) }
+        if (-not $saved.ContainsKey($dstTweaks)) {
+            [IO.File]::Copy($SrcTweaks, $dstTweaks)
+        } else {
+            # Only the untouched published v3.6.9 default is known to contain this accidental ban.
+            $oldHash = (Get-FileHash -LiteralPath $dstTweaks).Hash
+            if ($oldHash -eq "3825eef4047f660b3034f358d148f2c69e66f4fa83b1598f042219ed78d25795") {
+                $oldText = [IO.File]::ReadAllText($dstTweaks).Replace("banned_gadgets=FlareGun,Mortar", "banned_gadgets=")
+                [IO.File]::WriteAllText($dstTweaks, $oldText, [Text.UTF8Encoding]::new($false))
+                Write-Info "已修正 v3.6.9 原始默认配置中的误禁道具。"
+            }
+            if ($saved.ContainsKey($versionMarker) -and
+                -not (Select-String -LiteralPath $saved[$versionMarker] -Pattern '^\s*version_scheme\s*=' -Quiet) -and
+                -not (Select-String -LiteralPath $dstTweaks -Pattern '^\s*\[aircraft\]\s*$' -Quiet)) {
+                $setting = Select-String -LiteralPath $SrcTweaks -Pattern '^\s*fixed_aa_pause_ticks\s*=\s*\d+\s*$' | Select-Object -First 1
+                if ($setting) {
+                    $nl = [Environment]::NewLine
+                    [IO.File]::AppendAllText($dstTweaks, $nl + "[aircraft]" + $nl + $setting.Line.Trim() + $nl, [Text.UTF8Encoding]::new($false))
+                    Write-Info "已为旧版配置补充发行包的防空炮默认设置。"
+                }
+            }
+        }
+        foreach ($path in @($dstProxy, $dstPatches, $dstSpotIni, $dstTweaks)) {
+            Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
+        }
+        $rowCount = @(Get-Content -LiteralPath $dstPatches -Encoding UTF8 | Where-Object { $_ -match '^\s*0x[0-9a-f]+\s*\|' }).Count
+        $patchOk = (Get-FileHash -LiteralPath $dstPatches).Hash -eq $expectedPatchHash
+        if (-not $patchOk -or -not (Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash)) {
+            throw "安装后文件核验失败。"
+        }
+        if (-not [IO.File]::Exists($dstProxy) -or (Get-FileHash -LiteralPath $dstProxy).Hash -ne $proxyHash) {
+            throw "dinput8.dll 安装完成前复核失败，请检查安全软件的隔离历史。"
+        }
+        $marker = @("version=$version", "version_scheme=semver", "patches=$rowCount", "installed=$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+        [IO.File]::WriteAllLines($versionMarker, [string[]]$marker, [Text.UTF8Encoding]::new($false))
+    } catch {
+        $failure = $_
+        foreach ($path in $targets) {
+            try {
+                if ($saved.ContainsKey($path)) {
+                    if (-not [IO.File]::Exists($path) -or (Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath $saved[$path]).Hash) {
+                        [IO.File]::Copy($saved[$path], $path, $true)
+                    }
+                } elseif ([IO.File]::Exists($path)) {
+                    [IO.File]::Delete($path)
+                }
+            } catch {
+                Write-Err "[还原失败] $path，请使用备份恢复：$backup"
+            }
+        }
+        throw "安装中止：$failure，备份位于 $backup"
+    }
+    if ($keepBackup) {
+        Write-Info "旧版备份目录：$backup"
+    } else {
+        foreach ($copy in $saved.Values) { [IO.File]::Delete($copy) }
+        [IO.Directory]::Delete($backup)
+    }
+} catch {
+    Write-Err "[错误] $($_.Exception.Message)"
     exit 1
+} finally {
+    $lock.Dispose()
 }
 
-Copy-Item -LiteralPath $SrcProxy -Destination $dstProxy -Force
-Copy-Item -LiteralPath $SrcPatches -Destination $dstPatches -Force
-if (Test-Path -LiteralPath $dstSpotIni -PathType Leaf) {
-    Write-Info "保留你原有的自动标记配置文件：bf1bot_spot.ini"
-} else {
-    Copy-Item -LiteralPath $SrcSpotIni -Destination $dstSpotIni -Force
-}
+Write-Ok "[安装成功] BF1BOT AI 补丁 v$version 已部署到 $targetDir"
+Write-Host "本包基线 $patchCount 条，默认 $($packageInfo.DefaultCount) 条，实际安装 $rowCount 条。"
 
-if (Test-Path -LiteralPath $dstTweaks -PathType Leaf) {
-    Write-Info "保留你原有的玩法配置文件：bf1bot_tweaks.ini"
-} else {
-    Copy-Item -LiteralPath $SrcTweaks -Destination $dstTweaks -Force
-}
-
-foreach ($f in @($dstProxy, $dstPatches, $dstSpotIni, $dstTweaks)) {
-    Unblock-File -LiteralPath $f -ErrorAction SilentlyContinue
-}
-
-# 安装后完整性核验
-$okBot     = Test-OriginalBf1BotDll -Path $dstBot -ProxySha256 $proxyHash
-$okProxy   = (Test-Path -LiteralPath $dstProxy -PathType Leaf) -and ((Get-FileHash -LiteralPath $dstProxy -Algorithm SHA256).Hash -eq $proxyHash)
-$okPatches = (Test-Path -LiteralPath $dstPatches -PathType Leaf) -and ((Get-FileHash -LiteralPath $dstPatches -Algorithm SHA256).Hash -eq $patchHash)
-$okSpotIni = Test-Path -LiteralPath $dstSpotIni -PathType Leaf
-$okTweaks  = Test-Path -LiteralPath $dstTweaks -PathType Leaf
-
-if (-not ($okBot -and $okProxy -and $okPatches -and $okSpotIni -and $okTweaks)) {
-    Write-Err "[错误] 安装后文件核验未通过，请检查杀毒软件拦截或磁盘空间后重试。"
-    exit 1
-}
-
-Write-Host ""
-Write-Ok "======================================================"
-Write-Ok "  [安装成功] BF1BOT AI 补丁 v$version 已部署完成！"
-Write-Ok "======================================================"
-Write-Host "游戏目录：$targetDir"
-Write-Host "  - bf1bot.dll         (原版模组本体，已就绪)"
-Write-Host "  - dinput8.dll        (热补丁代理，SHA-256 校验通过)"
-Write-Host "  - bf1bot_patches.txt ($patchCount 条 AI 补丁表，SHA-256 校验通过)"
-Write-Host "  - bf1bot_spot.ini    (自动标记开关)"
-Write-Host "  - bf1bot_tweaks.ini  (投掷与载具接近设置)"
-if ($backupUsed) {
-    Write-Host "  - 旧版备份目录：$backupUsed"
-}
-Write-Host ""
 $stateFile = Join-Path $PackageRoot 'gui\.gui_state.json'
 $tempState = "$stateFile.$([Guid]::NewGuid().ToString('N')).tmp"
 try {
-    $settings = @{game_dir = (Get-Item -LiteralPath $targetDir).FullName; config_source = 'game'}
-    [IO.File]::WriteAllText($tempState, (ConvertTo-Json $settings -Compress))
+    $settings = [PSCustomObject]@{}
+    if ([IO.File]::Exists($stateFile)) {
+        $settings = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($settings -isnot [PSCustomObject]) { throw "无法识别原有配置台状态文件。" }
+    }
+    $settings | Add-Member -NotePropertyName game_dir -NotePropertyValue $targetDir -Force
+    $settings | Add-Member -NotePropertyName config_source -NotePropertyValue 'game' -Force
+    [IO.File]::WriteAllText($tempState, (ConvertTo-Json $settings -Depth 32 -Compress))
     if ([IO.File]::Exists($stateFile)) {
         [IO.File]::Replace($tempState, $stateFile, [NullString]::Value)
     } else {
@@ -435,7 +554,7 @@ try {
 Write-Host "双击本包的「启动离线游戏.bat」开始游戏。开启精英兵时，它会自动使用已应用的 Frosty 方案。"
 Write-Host "进局后可在聊天栏输入 !setbot 数量。"
 Write-Host "验证生效：启动后可查看游戏目录 bf1bot_patch.log，正常应包含："
-Write-Host "          patch summary: ok=$patchCount fail=0 skipped=0"
+Write-Host "          patch summary: ok=$rowCount fail=0 skipped=0"
 Write-Host "          spot_hooks installed=3"
 Write-Host "          vehicle_hooks installed=2 / v35_hooks installed=17"
 Write-Host "          spot_engine ready native_active=0x153DC00"

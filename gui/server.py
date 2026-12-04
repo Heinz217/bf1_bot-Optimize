@@ -41,6 +41,7 @@ CLIENT_MAX_JSON = 16 * 1024
 CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "action", "request_id")
 AUDIT_PATHS = frozenset({
     "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
+    "/api/equipment", "/api/game-dir/vanilla", "/api/game-dir/import-mod", "/api/launch-options",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
     "/api/game/launch", "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
@@ -61,11 +62,13 @@ class LocalServer(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR can bind another socket to an occupied port.
     allow_reuse_address = False
 
-    def __init__(self, port, *, static_root, state_path, game_dir, config_source, log):
+    def __init__(self, port, *, static_root, state_path, game_dir, config_source, launch_profile, package_saved, log):
         self.static_root = Path(static_root).resolve()
         self.state_path = Path(state_path)
         self.game_dir = game_dir
         self.config_source = config_source
+        self.launch_profile = launch_profile
+        self.package_saved = package_saved
         self.diagnostics = log
         self._started = False
         super().__init__((HOST, port), Handler)
@@ -74,17 +77,35 @@ class LocalServer(ThreadingHTTPServer):
     def authority(self):
         return f"{HOST}:{self.server_address[1]}"
 
-    def remember(self, game_dir, config_source=None):
+    def remember(self, game_dir=None, config_source=None, *, launch_profile=None):
         with engine.WRITE_LOCK:
-            if self.game_dir == game_dir and config_source is None:
-                config_source = self.config_source
-            if self.game_dir == game_dir and self.config_source == config_source and self.state_path.is_file():
+            directory = self.game_dir if game_dir is None else game_dir
+            source = self.config_source if config_source is None and directory == self.game_dir else config_source
+            key = self.launch_profile if launch_profile is None else launch_profile
+            if key not in engine.LAUNCH_PROFILES:
+                raise engine.ConfigError("未知的启动方案")
+            saved = self.package_saved or (engine.PACKAGED and config_source == "repo")
+            if ((directory, source, key, saved) == (self.game_dir, self.config_source, self.launch_profile, self.package_saved)
+                    and self.state_path.is_file()):
                 return
-            state = {"game_dir": game_dir}
-            if config_source:
-                state["config_source"] = config_source
-            engine._atomic_write(self.state_path, engine.json_text(state).encode("utf-8"))
-            self.game_dir, self.config_source = game_dir, config_source
+            data = {"game_dir": directory}
+            if source:
+                data["config_source"] = source
+            if key != "auto":
+                data["launch_profile"] = key
+            if key == "frontline":
+                data["frontline"] = True
+            if saved:
+                data["package_saved"] = True
+            engine._atomic_write(self.state_path, engine.json_text(data).encode("utf-8"))
+            self.game_dir, self.config_source, self.launch_profile, self.package_saved = directory, source, key, saved
+
+    def launch_options(self):
+        with engine.WRITE_LOCK:
+            profiles = {key: engine.launch_profile_status(self.game_dir, key)
+                        for key in engine.LAUNCH_PROFILES} if self.game_dir else {}
+            return dict(profile_key=self.launch_profile, frontline=self.launch_profile == "frontline",
+                        profile=profiles.get(self.launch_profile), profiles=profiles, labels=engine.LAUNCH_PROFILE_LABELS)
 
     def state(self):
         with engine.WRITE_LOCK:
@@ -103,6 +124,10 @@ class LocalServer(ThreadingHTTPServer):
             except (ValueError, OSError) as exc:
                 result["load_error"] = (result["load_error"] or "") + "补丁配置读取失败。" + self.diagnostics.sanitizer.text(str(exc))
                 return result | dict(config=engine.default_config(), config_source="baseline")
+            if (not self.package_saved and self.config_source is None and not result["load_error"]
+                    and engine.pristine_package_table()):
+                config["weapon_extensions"] = engine.default_config()["weapon_extensions"]
+                return result | dict(config=config, config_source="package_defaults")
             return result | dict(config=config, config_source="repo")
 
     def diagnostic_report(self):
@@ -137,8 +162,13 @@ def _stored_state(state_path):
         data = {}
     if not isinstance(data, dict):
         data = {}
+    key = data.get("launch_profile")
+    if not isinstance(key, str) or key not in engine.LAUNCH_PROFILES:
+        key = ("frontline" if data["frontline"] else "none") if type(data.get("frontline")) is bool else "auto"
+    source = data.get("config_source") if data.get("config_source") in ("repo", "game") else None
     return dict(game_dir=data.get("game_dir") if isinstance(data.get("game_dir"), str) else None,
-                config_source=data.get("config_source") if data.get("config_source") in ("repo", "game") else None)
+                config_source=source, launch_profile=key, package_saved=data.get("package_saved") is True or
+                (engine.PACKAGED and source == "repo"))
 
 
 def _detect_script():
@@ -170,6 +200,28 @@ def discover_game_dir(saved):
     if not found or not Path(found).is_dir() or not (Path(found) / "BF1OFFLINE.exe").is_file():
         return None
     return found
+
+
+def _open_app_window(url):
+    """Open the console in a standalone native window via Edge/Chrome --app.
+
+    Falls back to the default browser when neither is installed, so the console
+    still opens on a bare Windows install.
+    """
+    candidates = (
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
+    )
+    for exe in candidates:
+        if exe.is_file():
+            try:
+                subprocess.Popen([str(exe), f"--app={url}", "--window-size=1380,880"], close_fds=True)
+                return True
+            except OSError:
+                continue
+    return webbrowser.open(url)
 
 
 def create_server(port=DEFAULT_PORT, *, static_root=STATIC_ROOT, state_path=STATE_PATH, game_dir=None, log_dir=None):
@@ -424,6 +476,17 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, engine.get_schema()
             if path == "/api/state":
                 return 200, self.server.state()
+            if path == "/api/equipment":
+                return 200, engine.load_equipment_catalog()
+            if path == "/api/launch-options":
+                return 200, self.server.launch_options()
+            if path == "/api/game-dir/vanilla":
+                query = parse_qs(self.requestline.split()[1].partition("?")[2], keep_blank_values=True)
+                wanted = (query.get("game_dir") or [""])[0]
+                target = wanted or self.server.game_dir
+                if not target:
+                    raise HTTPError(400, "请先在「部署与备份」中扫描游戏目录。")
+                return 200, engine.vanilla_status(target)
             if path == "/api/conquest-target":
                 return 200, engine.read_conquest_target()
             if path == "/api/presets":
@@ -497,12 +560,26 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("game_dir", self.server.game_dir) != self.server.game_dir:
                     raise HTTPError(409, "配置台当前选择的游戏目录已改变，请重新扫描后再启动。")
                 try:
-                    profile = launch_offline_game(self.server.game_dir, original_resources=regular)
+                    profile = launch_offline_game(self.server.game_dir, original_resources=regular,
+                                                  launch_profile=self.server.launch_profile)
                 except FileNotFoundError as exc:
                     raise HTTPError(404, str(exc)) from exc
                 self.server.diagnostics.emit("server", "game_launch", "Offline launcher started", stage="launch",
                                              profile=profile, original_resources=regular)
             return 200, {"launched": True, "profile": profile}
+        if path == "/api/launch-options":
+            key = body.get("profile")
+            if key is None and "frontline" in body:
+                legacy = body.get("frontline")
+                if not isinstance(legacy, bool):
+                    raise HTTPError(400, "frontline 必须是布尔值", stage="validate", category="validation_error")
+                key = "frontline" if legacy else "none"
+            if not isinstance(key, str) or key not in engine.LAUNCH_PROFILES:
+                raise HTTPError(400, "profile 必须是 " + ", ".join(engine.LAUNCH_PROFILES),
+                                stage="validate", category="validation_error")
+            with engine.WRITE_LOCK:
+                self.server.remember(launch_profile=key)
+                return 200, self.server.launch_options()
         if path == "/api/conquest-target":
             return 200, engine.save_conquest_target(_required(body, "target"))
         if path == "/api/preview":
@@ -516,8 +593,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/save-repo", "/api/save"):
             with engine.WRITE_LOCK:
                 result = engine.save_repo(_required(body, "config"))
-                if self.server.game_dir:
-                    self.server.remember(self.server.game_dir, "repo")
+                self.server.remember(config_source="repo")
                 return 200, result
         if path == "/api/presets":
             return 201, engine.save_preset(_required(body, "name"), body.get("description", ""), _required(body, "config"))
@@ -536,7 +612,9 @@ class Handler(BaseHTTPRequestHandler):
         # Order related reads, writes and last-used state consistently across requests.
         with engine.WRITE_LOCK:
             game_dir = _required(body, "game_dir")
-            if path == "/api/game-dir/inspect":
+            if path == "/api/game-dir/import-mod":
+                result = engine.import_offline_mod(_required(body, "zip_path"), game_dir)
+            elif path == "/api/game-dir/inspect":
                 result = engine.inspect_game_dir(game_dir)
             elif path == "/api/game-dir/deploy":
                 options = {key: body[key] for key in ("write_mod_config", "copy_proxy_dll") if key in body}
@@ -567,20 +645,20 @@ def _required(body, key):
     return body[key]
 
 
-def launch_offline_game(game_dir, *, original_resources=False):
+def launch_offline_game(game_dir, *, original_resources=False, launch_profile="auto"):
     game = Path(game_dir).resolve()
     exe = game / "BF1OFFLINE.exe"
     if not exe.is_file():
         raise FileNotFoundError("未找到 BF1OFFLINE.exe，请检查游戏目录。")
-    profile = None if original_resources else engine.elite_launch_profile(game)
-    args = f'-dataPath "{profile}"' if profile else ""
+    profile, args = engine.launch_selection(game, "none" if original_resources else launch_profile)
     os.startfile(str(exe), arguments=args, cwd=str(game))
-    return profile.name if profile else None
+    return profile
 
 
 def launch_from_package(game_dir):
+    state = _stored_state(STATE_PATH)
     if not game_dir:
-        game_dir = _stored_state(STATE_PATH)["game_dir"]
+        game_dir = state["game_dir"]
         if game_dir and not (Path(game_dir) / "BF1OFFLINE.exe").is_file():
             game_dir = None
     if not game_dir:
@@ -592,13 +670,15 @@ def launch_from_package(game_dir):
         game_dir = discover_game_dir(None)
     if not game_dir:
         raise engine.ConfigError("请先运行发布包内的「一键安装.bat」，或从配置台扫描游戏目录。也可传入 --game-dir 指定目录。")
-    return launch_offline_game(game_dir)
+    return launch_offline_game(game_dir, launch_profile=state["launch_profile"])
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--app", action="store_true",
+                        help="open the console in a standalone desktop window (Edge/Chrome --app)")
     parser.add_argument("--game-dir")
     parser.add_argument("--launch-game", action="store_true", help="使用已部署的设置启动离线游戏")
     parser.add_argument("--proxy-dll", type=Path, help="compiled dinput8.dll to deploy")
@@ -629,7 +709,7 @@ def main(argv=None):
             print(f"端口 {args.port} 已被占用。请使用上方网址打开本次配置台，已有的浏览器标签仍指向原端口。", flush=True)
         if not args.no_browser:
             try:
-                opened = webbrowser.open(url)
+                opened = _open_app_window(url) if args.app else webbrowser.open(url)
             except Exception:
                 opened = False
             if not opened:

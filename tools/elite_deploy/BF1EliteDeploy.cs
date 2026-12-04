@@ -63,8 +63,7 @@ internal static partial class Deploy {
     static readonly string[] PickupDirectories = {"Gameplay/Weapons/FieldKits/","Gameplay/Weapons/FieldKits/","Gameplay/Weapons/FieldKits/","Xpack1/Gameplay/FieldKits/","Xpack3/Gameplay/FieldKits/"};
     static readonly string[] PayloadNames = {"Sentry","FlameThrower","AntiTank","Raider","Runner"};
     static readonly string[] PrimaryNames = {"U_MaximMG0815","U_FlameThrower","U_TankGewehr","U_RoyalClub","U_MartiniGrenadeLauncher"};
-    internal const int OnPlayerSet = 912482357, OnSpawned = -1036968738, OnPickup = -1836726032, Apply = 206074481;
-    internal static readonly int PrivateEvent = Hash("BF1BotEliteApplyToSpawnOwner");
+    internal const int OnSpawned = -1036968738, OnPickup = -1836726032, Apply = 206074481;
     const EventConnectionTargetType Server = EventConnectionTargetType.EventConnectionTargetType_Server;
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
@@ -133,17 +132,16 @@ internal static partial class Deploy {
         Need(restriction.ApplyRestrictionsToSpecificPlayer && face.InputEvents.Any(e=>e.Id==OnSpawned) &&
              bp.EventConnections.Any(e=>Eq(e.Source,face) && e.SourceEvent.Id==OnSpawned && Eq(e.Target,restriction) && e.TargetType==Server),
              "原版出生子图没有当前玩家的服务器限制事件。");
-        Need(!face.InputEvents.Any(e=>e.Id==PrivateEvent),"专属事件名冲突。");
         var gate=new EventGateEntityData {Realm=Realm.Realm_Server, Default=true, Flags=gateFlags};
         var apply=new BFCustomizeSoldierEntityData {Realm=stock.Realm, KitOverride=stock.KitOverride,
             CustomizeSoldierData=stock.CustomizeSoldierData, AutoPreloadOnCreation=stock.AutoPreloadOnCreation, Flags=stock.Flags};
         Need(gate.Flags!=apply.Flags && !copy.Asset.Objects.OfType<DataBusPeer>().Any(o=>o.Flags==apply.Flags||o.Flags==gate.Flags),"原版事件节点标识重复。");
         copy.Asset.AddObject(gate); copy.Asset.AddObject(apply);
         bp.Objects.Add(new PointerRef(gate)); bp.Objects.Add(new PointerRef(apply));
-        face.InputEvents.Add(new DynamicEvent{Id=PrivateEvent});
-        Wire(bp,face,PrivateEvent,gate,Hash("In"));
-        Wire(bp,gate,Hash("Out"),gate,Hash("Close"));
+        // The stock post-spawn path targets the newly spawned player.
+        Wire(bp,face,OnSpawned,gate,Hash("In"));
         Wire(bp,gate,Hash("Out"),apply,Apply);
+        Wire(bp,gate,Hash("Out"),gate,Hash("Close"));
         copy.Asset.Update();
     }
 
@@ -155,34 +153,30 @@ internal static partial class Deploy {
              Names.Equals(apply.KitOverride.ToString(),kind) && apply.Realm==Realm.Realm_Server &&
              Match(apply.CustomizeSoldierData,expected.External.FileGuid,expected.External.ClassGuid) &&
              bp.Objects.Count(p=>Eq(p,gate))==1 && bp.Objects.Count(p=>Eq(p,apply))==1 &&
-             face.InputEvents.Count(e=>e.Id==PrivateEvent)==1 && HasWire(bp,face,PrivateEvent,gate,Hash("In")) &&
+             face.InputEvents.Count(e=>e.Id==OnSpawned)==1 && HasWire(bp,face,OnSpawned,gate,Hash("In")) &&
              HasWire(bp,gate,Hash("Out"),gate,Hash("Close")) && HasWire(bp,gate,Hash("Out"),apply,Apply) &&
              bp.EventConnections.Count(e=>Eq(e.Target,apply))==1 && bp.EventConnections.Count(e=>Eq(e.Target,gate))==2 &&
              !asset.Objects.OfType<PickupEntityData>().Any() && !asset.Objects.OfType<PlayerIteratorEntityData>().Any(),
              "服务器一次性配发子图回读失败："+kind);
     }
 
-    internal static void SetSoldier(Copy soldier,Copy logic,EbxAsset sourceLogic,EbxAsset sourceGameplay) {
+    internal static void SetSoldier(Copy soldier,Copy logic,EbxAsset sourceLogic) {
         var bp=(SoldierBlueprint)soldier.Asset.RootObject;
-        var body=(SoldierEntityData)bp.Object.Internal;
-        var nodes=soldier.Asset.Objects.OfType<LogicPrefabReferenceObjectData>();
-        var grant=nodes.Single(n=>Match(n.Blueprint,sourceLogic.FileGuid,sourceLogic.RootInstanceGuid));
-        var gameplay=nodes.Single(n=>Match(n.Blueprint,sourceGameplay.FileGuid,sourceGameplay.RootInstanceGuid));
-        Need(body.DisableOnPlayerSetEventIfDead && bp.EventConnections.Any(e=>Eq(e.Source,body)&&e.SourceEvent.Id==OnPlayerSet &&
-             Eq(e.Target,gameplay)&&e.TargetType==EventConnectionTargetType.EventConnectionTargetType_ClientAndServer),
-             "找不到向本士兵持有人传递的原版服务器事件。");
-        Need(bp.EventConnections.Any(e=>Eq(e.Target,grant)&&e.TargetEvent.Id==OnSpawned&&e.TargetType==Server),"找不到原版出生子图的服务器连接。");
+        var grant=soldier.Asset.Objects.OfType<LogicPrefabReferenceObjectData>().Single(n=>Match(n.Blueprint,sourceLogic.FileGuid,sourceLogic.RootInstanceGuid));
+        Need(HasSpawnEvent(bp,grant),"找不到原版出生子图的服务器连接。");
         grant.Blueprint=logic.Ref;
-        Wire(bp,body,OnPlayerSet,grant,PrivateEvent);
         soldier.Asset.Update();
+    }
+
+    static bool HasSpawnEvent(SoldierBlueprint bp,LogicPrefabReferenceObjectData grant) {
+        return bp.EventConnections.Any(e=>e.Source.Type==PointerRefType.Internal && e.Source.Internal is BFSoldierHealthComponentData &&
+             Eq(e.Target,grant) && e.TargetEvent.Id==OnSpawned && e.TargetType==Server);
     }
 
     internal static void CheckSoldier(EbxAsset asset,string kind,Copy logic) {
         var bp=(SoldierBlueprint)asset.RootObject;
-        var body=(SoldierEntityData)bp.Object.Internal;
         var grant=asset.Objects.OfType<LogicPrefabReferenceObjectData>().Single(n=>Match(n.Blueprint,logic.Asset.FileGuid,logic.Asset.RootInstanceGuid));
-        Need(String.Equals(bp.Name.ToString(),Prefix+kind,StringComparison.Ordinal) && body.DisableOnPlayerSetEventIfDead &&
-             bp.EventConnections.Count(e=>e.TargetEvent.Id==PrivateEvent)==1 && HasWire(bp,body,OnPlayerSet,grant,PrivateEvent) &&
+        Need(String.Equals(bp.Name.ToString(),Prefix+kind,StringComparison.Ordinal) && HasSpawnEvent(bp,grant) &&
              !asset.Objects.OfType<BFCustomizeSoldierEntityData>().Any(),"专属蓝图持有人回读失败："+kind);
     }
 
@@ -194,7 +188,7 @@ internal static partial class Deploy {
     internal static void CheckCarrier(EbxAsset original,IList<Copy> soldiers,int normalEdges) {
         var bp=(SoldierBlueprint)original.RootObject; var face=Face(bp);
         Need(Names.Equals(bp.Name.ToString(),Soldier) && bp.EventConnections.Count==normalEdges &&
-             !bp.EventConnections.Any(e=>e.TargetEvent.Id==PrivateEvent) && !original.Objects.OfType<BFCustomizeSoldierEntityData>().Any(),
+             !original.Objects.OfType<BFCustomizeSoldierEntityData>().Any(),
              "普通士兵蓝图的原版配发图已更改。");
         for(int k=0;k<Kinds.Length;k++) {
             var f=face.Fields.Single(x=>x.Id==Port(Kinds[k]));
@@ -273,37 +267,38 @@ internal static partial class Deploy {
         soldier.AddDependency(primary.External.FileGuid);
     }
 
-    static EbxAssetEntry Equipment(AssetManager am,PointerRef p) {
+    static EbxAssetEntry Equipment(AssetManager am,PointerRef p,ISet<Guid> equipmentFiles=null) {
         Need(p.Type==PointerRefType.External,"原版精英装备中有无法解析的资源引用。");
         var entry=am.GetEbxEntry(p.External.FileGuid);
         Need(entry!=null && !entry.IsAdded,"当前游戏安装缺失精英装备资源："+p.External.FileGuid);
+        if(equipmentFiles!=null) equipmentFiles.Add(entry.Guid);
         return entry;
     }
 
-    static void CheckEquipment(AssetManager am,CustomizeSoldierData kit) {
+    static void CollectEquipmentFiles(AssetManager am,CustomizeSoldierData kit,ISet<Guid> equipmentFiles) {
         foreach(var row in kit.Weapons) {
             if(row.Weapon.Type==PointerRefType.Null) continue;
-            var entry=Equipment(am,row.Weapon);
+            var entry=Equipment(am,row.Weapon,equipmentFiles);
             var weapon=Read(am,entry).GetObject(row.Weapon.External.ClassGuid) as SoldierWeaponUnlockAsset;
             Need(weapon!=null,"当前游戏的武器解锁资源类型不匹配："+entry.Name);
             if(weapon.NonStreamedBlueprint.Type!=PointerRefType.Null) {
-                var blueprint=Equipment(am,weapon.NonStreamedBlueprint);
+                var blueprint=Equipment(am,weapon.NonStreamedBlueprint,equipmentFiles);
                 Need(Read(am,blueprint).GetObject(weapon.NonStreamedBlueprint.External.ClassGuid) is SoldierWeaponBlueprint,
                      "武器蓝图无法解析："+entry.Name);
             } else Need(row.Slot!=WeaponSlot.WeaponSlot_0,"精英主武器缺少实体蓝图："+entry.Name);
             foreach(var attachment in row.CustomizationUnlockAssets.Concat(row.UnlockAssets))
-                if(attachment.Type!=PointerRefType.Null) Equipment(am,attachment);
+                if(attachment.Type!=PointerRefType.Null) Equipment(am,attachment,equipmentFiles);
         }
     }
 
     static Plan Prepare(AssetManager am,Action<string,double> progress) {
         var p=new Plan();
+        var equipmentFiles=new HashSet<Guid>();
         p.Base=Entry(am,Soldier);
         var normal=Read(am,p.Base);
         p.OriginalSoldier=RoundTripBaseline(normal);
         var sourceLogic=Entry(am,PostSpawn);
         var template=Read(am,sourceLogic);
-        var gameplay=Read(am,Entry(am,Gameplay));
         var gateSource=Read(am,Entry(am,"Gameplay/Weapons/FieldKits/FieldKit_SpawnRequest"));
         var gate=gateSource.Objects.OfType<EventGateEntityData>().First(g=>g.Realm==Realm.Realm_Server && g.Flags!=0);
         p.Bundles=p.Base.EnumerateBundles().Distinct().ToArray();
@@ -320,12 +315,13 @@ internal static partial class Deploy {
             var row=((CustomizeSoldierData)payload.RootObject).Weapons.Single(w=>w.Slot==WeaponSlot.WeaponSlot_0).Weapon;
             CheckPickup(pickup,stock,payload,am.GetEbxEntry(row.External.FileGuid),k);
             p.PayloadEntries.Add(payloadEntry);
-            CheckEquipment(am,(CustomizeSoldierData)payload.RootObject);
+            equipmentFiles.Add(payloadEntry.Guid);
+            CollectEquipmentFiles(am,(CustomizeSoldierData)payload.RootObject,equipmentFiles);
             var g=Rename(Read(am,sourceLogic),Prefix+kind+"_OnOwner");
             MakeGrant(g,stock,gate.Flags);
             CheckGrant(g.Asset,kind,stock.CustomizeSoldierData);
             var s=Rename(Read(am,p.Base),Prefix+kind);
-            SetSoldier(s,g,template,gameplay);
+            SetSoldier(s,g,template);
             LinkPrimary(s.Asset,row);
             CheckSoldier(s.Asset,kind,g); CheckPrimary(s.Asset,row);
             p.Soldiers.Add(s);p.Graphs.Add(g);p.Payloads.Add(stock.CustomizeSoldierData);p.Primaries.Add(row);
@@ -337,18 +333,32 @@ internal static partial class Deploy {
         foreach(var copy in all)
             Need(am.GetEbxEntry(copy.Name)==null && am.GetEbxEntry(copy.Asset.FileGuid)==null,"当前工程已有同名或同标识的专属资产："+copy.Name);
         var registries=am.EnumerateEbx("NetworkRegistryAsset").Where(e=>!e.IsAdded).ToList();
+        var registeredEquipment=new HashSet<EbxImportReference>();
         var relevant=new Dictionary<EbxAssetEntry,EbxAsset>();
         for(int i=0;i<registries.Count;i++) {
             var e=registries[i];
             if ((i&63)==0) progress("检查原版网络登记 "+(i+1)+"/"+registries.Count,52+34.0*i/Math.Max(1,registries.Count));
             var reg=Read(am,e);
             var rows=((NetworkRegistryAsset)reg.RootObject).Objects;
+            foreach(var row in rows.Where(v=>v.Type==PointerRefType.External && equipmentFiles.Contains(v.External.FileGuid)))
+                registeredEquipment.Add(row.External);
+            // 前端部署界面的职业注册表不参与改写：实测登记新士兵蓝图会让部署界面停在
+            // 「足够玩家就绪后开始回合」。人机出生只依赖各张地图的 NetworkRegistry。
+            if((e.Name??String.Empty).StartsWith("levels/frontend/",StringComparison.OrdinalIgnoreCase)) continue;
             if(rows.Any(x=>x.Type==PointerRefType.External && (x.External.FileGuid==p.Base.Guid || x.External.FileGuid==sourceLogic.Guid)))
                 relevant.Add(e,reg);
         }
         foreach(var pair in relevant) {
             var reg=pair.Value; var rows=((NetworkRegistryAsset)reg.RootObject).Objects;
+            bool hasSoldier=rows.Any(x=>x.Type==PointerRefType.External && x.External.FileGuid==p.Base.Guid);
             Registry(reg,all);
+            if(hasSoldier) {
+                var existing=new HashSet<EbxImportReference>(rows.Where(x=>x.Type==PointerRefType.External).Select(x=>x.External));
+                foreach(var item in registeredEquipment.OrderBy(x=>x.FileGuid).ThenBy(x=>x.ClassGuid)) {
+                    if(!existing.Add(item)) continue;
+                    rows.Add(new PointerRef(item));reg.AddDependency(item.FileGuid);
+                }
+            }
             p.OriginalEdits.Add(pair.Key,reg);p.RegistryRows.Add(pair.Key,rows.ToList());
         }
         p.Stock=PlanEquipment(am,p.PayloadEntries,p.Bundles);
@@ -382,7 +392,7 @@ internal static partial class Deploy {
             }
             progress("导出 BF1 模组资源",90);
             var settings=new ModSettings {Title="BF1 Bot Elite Deployment",Author="BF1 Bot Patch",Category=ResourceCategory,Version=Version,
-                Description="Server field-kit equipment on assignment of the owning bot's private multiplayer soldier blueprint."};
+                Description="Server field-kit equipment from the owning bot's private post-spawn graph."};
             new FrostyProject().WriteToMod(tmp,settings,false,CancellationToken.None);
             var mod=new FrostyMod(tmp);
             Need(mod.NewFormat && mod.GameVersion==App.FileSystem.Head && mod.ModDetails.Version==Version && mod.ModDetails.Category==ResourceCategory,"精英兵包不是当前游戏或导出器版本。");

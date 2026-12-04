@@ -7,7 +7,6 @@ for %%A in (%*) do (
     if /I "%%~A"=="-NonInteractive" set "NO_PAUSE=1"
 )
 if not exist "%~dp0scripts\install.ps1" goto :missing_files
-if not exist "%~dp0files\dinput8.dll" goto :missing_files
 "%PS_EXE%" -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0scripts\install.ps1" %*
 set "RC=%ERRORLEVEL%"
 goto :done

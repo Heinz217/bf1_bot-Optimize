@@ -19,14 +19,15 @@ if not __package__:
     sys.path.insert(0, str(REPO))
 
 from gui.release_version import CONFIG_SCHEMA_VERSION, FULL_SHA, UPSTREAM_COMPATIBILITY, build_info, manifest_build_info
-from tools.elite_deploy.verify_package import MOD_TITLES, verify_pair
+from tools.elite_deploy.verify_package import MOD_TITLES, VERDUN_FILENAME, verify_pair, verify_verdun
 
 PROJECT = "BF1BOT AI Patch"
 CHECKSUM_NAME = "SHA256SUMS.txt"
 DEFAULT_OBJDUMP = Path(r"C:\msys64\ucrt64\bin\objdump.exe")
 BASELINE = "gui/baseline_v35.json"
+EQUIPMENT_CATALOG = "gui/data/class_equipment.json"
 GUI_FILES = (
-    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", BASELINE,
+    "gui/engine.py", "gui/server.py", "gui/logging_sys.py", "gui/frosty_layout.py", BASELINE, EQUIPMENT_CATALOG,
     "gui/release_version.py", "gui/elite_resources.py", "gui/launch_gui.bat", "gui/launch_gui.ps1",
     "gui/static/index.html", "gui/static/app.js", "gui/static/styles.css", "gui/presets/v34_default.json",
     "gui/presets/no_mortar_infantry.json", "gui/presets/vanilla_conservative.json",
@@ -35,14 +36,23 @@ GUI_FILES = (
 CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
 ELITE_PLUGIN = "Frosty/Plugins/BF1EliteDeploy.dll"
 ELITE_PREPARE = "Frosty/Tools/BF1ElitePrepare.exe"
+VERDUN_MOD = f"Frosty/Mods/{VERDUN_FILENAME}"
 PROXY = "files/dinput8.dll"
 ELITE_PREPARE_SCRIPTS = ("准备精英兵资源.bat", "scripts/prepare_elite.ps1")
 GAME_LAUNCHER = "启动离线游戏.bat"
 GUI_LAUNCHER = "参数控制台.bat"
-RELEASE_FILES = ("一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, "安装与回退说明.txt",
-                 "scripts/install.ps1", "scripts/uninstall.ps1")
-PATCH_FILES = ("all.json", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini")
-GUI_RUNTIME_URL = "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
+LOCAL_UPDATE = "一键更新-本地包.bat"
+ONLINE_UPDATE = "一键检查更新.bat"
+RELEASE_FILES = (
+    "一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, LOCAL_UPDATE, ONLINE_UPDATE,
+    "安装与回退说明.txt", "新手请先看.txt", "scripts/install.ps1", "scripts/uninstall.ps1",
+    "scripts/check_update.ps1", "scripts/update_local.ps1", "scripts/update_release.py", "scripts/update_mirrors.txt",
+)
+EXTENSION_FILES = ("extensions/corridor_roof_guard.json", "extensions/vehicle_goal_hysteresis.json")
+PATCH_FILES = ("all.json", "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", *EXTENSION_FILES)
+MAX_PAYLOAD_SIZE = 500_000  # Project code/data only. The embedded runtime and optional Frosty exports are checked separately.
+GUI_RUNTIME_VERSION = "3.14.10"
+GUI_RUNTIME_URL = f"https://www.python.org/ftp/python/{GUI_RUNTIME_VERSION}/python-{GUI_RUNTIME_VERSION}-embed-amd64.zip"
 GUI_RUNTIME_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 # Digest of the sorted upstream filenames and their individual SHA-256 values.
 GUI_RUNTIME_CONTENTS = "72fcc45fee2b74e63579171f9e2b2815c6e392773f6a275dedbeb0d94b295c10"
@@ -108,13 +118,10 @@ def verify_patches(patches_path: Path, spot_ini_path: Path, expected_count: int)
 
 
 def verify_release_text_files(release_dir: Path) -> None:
-    ascii_bats = [release_dir / name for name in ("一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, ELITE_PREPARE_SCRIPTS[0])]
-    utf8_bom_files = [
-        release_dir / "scripts" / "install.ps1",
-        release_dir / "scripts" / "uninstall.ps1",
-        release_dir / ELITE_PREPARE_SCRIPTS[1],
-        release_dir / "安装与回退说明.txt",
-    ]
+    scripts = (*RELEASE_FILES, *ELITE_PREPARE_SCRIPTS)
+    ascii_bats = [release_dir / name for name in scripts if name.endswith(".bat")]
+    utf8_bom_files = [release_dir / name for name in scripts
+                      if name.endswith(".ps1") or name in ("安装与回退说明.txt", "新手请先看.txt")]
     for p in ascii_bats:
         raw = p.read_bytes()
         if raw.startswith(b"\xef\xbb\xbf"):
@@ -138,6 +145,9 @@ def archive_folder(info: dict, development: bool = False) -> str:
 
 
 def source_info(root: Path, tag: str | None, *, require_tag: bool) -> dict:
+    for name in ("VERSION.txt", "gui/VERSION", "gui/VERSION.txt", "release/VERSION", "release/VERSION.txt"):
+        if (root / name).exists():
+            raise ValueError(f"Remove duplicate version source {name}. Use the root VERSION.")
     info = build_info(root)
     if tag is None:
         if require_tag:
@@ -160,15 +170,31 @@ def source_info(root: Path, tag: str | None, *, require_tag: bool) -> dict:
     return info
 
 
+def default_extension_rows(specs) -> int:
+    count = 0
+    for name, spec in specs:
+        if (not isinstance(spec, dict) or spec.get("id") != Path(name).stem or
+                type(spec.get("default")) is not bool or not isinstance(spec.get("patches"), list) or not spec["patches"]):
+            raise ValueError(f"Invalid shipped patch extension: {name}")
+        if spec["default"]:
+            count += len(spec["patches"])
+    return count
+
+
 def patch_metadata(root: Path) -> dict:
     snapshot = json.loads((root / BASELINE).read_text("utf-8"))
     table = json.loads((root / "patches/all.json").read_text("utf-8"))
     count = len(snapshot["patches"])
     if table["area"] != snapshot["area"] or len(table["patches"]) != count:
         raise ValueError("Patch table area or count does not match the GUI baseline")
-    verify_patches(root / "patches/bf1bot_patches.txt", root / "patches/bf1bot_spot.ini", count)
+    patches = root / "patches"
+    verify_patches(patches / "bf1bot_patches.txt", patches / "bf1bot_spot.ini", count)
+    shipped = {path.relative_to(patches).as_posix() for path in (patches / "extensions").glob("*.json")}
+    if shipped != set(EXTENSION_FILES):
+        raise ValueError(f"Source patch extensions and release file list disagree: {sorted(shipped ^ set(EXTENSION_FILES))}")
+    default_rows = default_extension_rows((name, json.loads((patches / name).read_bytes())) for name in EXTENSION_FILES)
     return dict(upstream_compatibility=UPSTREAM_COMPATIBILITY, config_schema=CONFIG_SCHEMA_VERSION,
-                patch_baseline=snapshot["version"], patch_count=count)
+                patch_baseline=snapshot["version"], patch_count=count, default_patch_count=count + default_rows)
 
 
 def verify_binary_versions(paths: list[Path], info: dict) -> None:
@@ -215,7 +241,7 @@ def checksum_line(archive: Path) -> str:
 
 
 def package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elite_plugin,
-                   elite_prepare, elite_mods, development):
+                   elite_prepare, elite_mods, development, verdun_mod=None):
     if not development and (conquest_plugin is None or elite_plugin is None):
         raise ValueError("Release packages require both --conquest-plugin and --elite-plugin, and the elite helper")
     if elite_prepare is not None and elite_plugin is None:
@@ -250,6 +276,14 @@ def package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elit
         else:
             verify_pair(mods_dir, expected_release=info["version"])
 
+    if verdun_mod is not None:
+        if verdun_mod.name != VERDUN_FILENAME:
+            raise ValueError(f"Expected {VERDUN_FILENAME}")
+        dest = staging / VERDUN_FILENAME
+        shutil.copyfile(verdun_mod, dest)
+        verify_verdun(dest)
+        entries[VERDUN_MOD] = dest
+
     release = REPO / "release"
     entries.update({name: release / name for name in RELEASE_FILES})
     if elite_plugin is not None:
@@ -261,6 +295,15 @@ def package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elit
 
 def verified_manifest(archive: ZipFile, folder: str) -> dict:
     """Validate identity, file layout and every payload digest before callers extract anything."""
+    prefix = folder + "/"
+    names = archive.namelist()
+    if len(names) != len(set(names)) or any(not name.startswith(prefix) for name in names):
+        raise ValueError("Archive contains duplicate entries or a root different from its filename")
+    contents = {name[len(prefix):] for name in names}
+    if not {"manifest.json", "VERSION"} <= contents:
+        raise ValueError("Archive requires root VERSION and manifest.json")
+    if any(archive.getinfo(prefix + path).file_size > MAX_PAYLOAD_SIZE for path in ("manifest.json", "VERSION")):
+        raise ValueError("Oversized package identity file")
     manifest = json.loads(archive.read(f"{folder}/manifest.json"))
     version = archive.read(f"{folder}/VERSION").decode("ascii").splitlines()
     if not isinstance(manifest, dict) or len(version) != 1 or version[0] != manifest.get("version"):
@@ -273,26 +316,11 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
     if folder != archive_folder(info, manifest["development"]):
         raise ValueError("Archive name, package directory and manifest version must match")
 
-    baseline = json.loads(archive.read(f"{folder}/{BASELINE}"))
-    table = json.loads(archive.read(f"{folder}/files/all.json"))
-    rows = archive.read(f"{folder}/files/bf1bot_patches.txt").decode("utf-8").splitlines()
-    count = sum(1 for row in rows if row.strip() and not row.lstrip().startswith(("#", ";")))
-    if (manifest.get("upstream_compatibility") != UPSTREAM_COMPATIBILITY or
-            type(manifest.get("config_schema")) is not int or manifest["config_schema"] != CONFIG_SCHEMA_VERSION or
-            manifest.get("patch_baseline") != baseline["version"] or table["area"] != baseline["area"] or
-            type(manifest.get("patch_count")) is not int or
-            not (manifest["patch_count"] == count == len(table["patches"]) == len(baseline["patches"]))):
-        raise ValueError("Manifest compatibility, schema, patch baseline or patch count is inconsistent")
     timestamp = manifest.get("build_time_utc")
     if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
         raise ValueError("Manifest requires a UTC build timestamp")
     datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
 
-    prefix = folder + "/"
-    names = archive.namelist()
-    if len(names) != len(set(names)) or any(not name.startswith(prefix) for name in names):
-        raise ValueError("Archive contains duplicate entries or more than one root")
-    contents = {name[len(prefix):] for name in names}
     contents.remove("manifest.json")
     hashes = manifest.get("files")
     if not isinstance(hashes, dict) or hashes.keys() != contents:
@@ -302,10 +330,11 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
         required.update((CONQUEST_PLUGIN, ELITE_PLUGIN))
     if ELITE_PLUGIN in contents:
         required.update((ELITE_PLUGIN, ELITE_PREPARE, *ELITE_PREPARE_SCRIPTS))
-    mods = {f"Frosty/Mods/{name}" for name in MOD_TITLES}
-    if contents & mods:
-        required.update(mods)
-    optional = {CONQUEST_PLUGIN}
+    elite_mods = {f"Frosty/Mods/{name}" for name in MOD_TITLES}
+    if contents & elite_mods:
+        required.update(elite_mods)
+    mods = elite_mods | {VERDUN_MOD}
+    optional = {CONQUEST_PLUGIN, VERDUN_MOD}
     for path in contents:
         runtime = path.startswith("gui/runtime/")
         if "\\" in path or ":" in path or any(part in ("", ".", "..") for part in path.split("/")):
@@ -314,7 +343,7 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
             continue
         if path not in required | optional:
             raise ValueError(f"Unexpected archive member: {path}")
-        if path not in mods and archive.getinfo(prefix + path).file_size > 500_000:
+        if path not in mods and archive.getinfo(prefix + path).file_size > MAX_PAYLOAD_SIZE:
             raise ValueError(f"Oversized archive member: {path}")
     if not required <= contents:
         raise ValueError(f"Missing archive members: {sorted(required - contents)}")
@@ -328,6 +357,30 @@ def verified_manifest(archive: ZipFile, folder: str) -> dict:
             runtime_digest.update(runtime_name.encode("ascii") + b"\0" + bytes.fromhex(expected))
     if runtime_digest.hexdigest() != GUI_RUNTIME_CONTENTS:
         raise ValueError("Embedded runtime differs from the pinned Windows x64 distribution")
+    if contents & mods:
+        with TemporaryDirectory(prefix="bf1bot-verify-mods-") as directory:
+            mods_dir = Path(directory)
+            for path in sorted(contents & mods):
+                with archive.open(prefix + path) as source, (mods_dir / Path(path).name).open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            if contents & elite_mods:
+                verify_pair(mods_dir, expected_release=None if manifest["development"] else manifest["version"])
+            if VERDUN_MOD in contents:
+                verify_verdun(mods_dir / VERDUN_FILENAME)
+
+    baseline = json.loads(archive.read(prefix + BASELINE))
+    table = json.loads(archive.read(prefix + "files/all.json"))
+    rows = archive.read(prefix + "files/bf1bot_patches.txt").decode("utf-8").splitlines()
+    count = sum(1 for row in rows if row.strip() and not row.lstrip().startswith(("#", ";")))
+    default_rows = default_extension_rows(
+        (name, json.loads(archive.read(prefix + "files/" + name))) for name in EXTENSION_FILES)
+    if (manifest.get("upstream_compatibility") != UPSTREAM_COMPATIBILITY or
+            type(manifest.get("config_schema")) is not int or manifest["config_schema"] != CONFIG_SCHEMA_VERSION or
+            manifest.get("patch_baseline") != baseline["version"] or table["area"] != baseline["area"] or
+            type(manifest.get("patch_count")) is not int or
+            not (manifest["patch_count"] == count == len(table["patches"]) == len(baseline["patches"])) or
+            type(manifest.get("default_patch_count")) is not int or manifest["default_patch_count"] != count + default_rows):
+        raise ValueError("Manifest compatibility, schema, patch baseline or patch counts are inconsistent")
     return manifest
 
 
@@ -391,7 +444,8 @@ def staging_parent(out_path: Path) -> Path:
 
 def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plugin: Path | None = None,
               elite_plugin: Path | None = None, elite_mods: Path | None = None, gui_runtime: Path | None = None,
-              elite_prepare: Path | None = None, *, tag: str | None = None, development: bool = False) -> None:
+              elite_prepare: Path | None = None, *, tag: str | None = None, development: bool = False,
+              verdun_mod: Path | None = None) -> None:
     if development and tag is not None:
         raise ValueError("--development and --tag cannot be combined")
     info = source_info(REPO, tag, require_tag=not development)
@@ -415,7 +469,7 @@ def build_zip(out_path: Path, objdump_path: Path, proxy_dll: Path, conquest_plug
         staged_pair.mkdir()
         staged_zip = staged_pair / out_path.name
         entries = package_inputs(staging, info, proxy_dll, objdump_path, conquest_plugin, elite_plugin,
-                                 elite_prepare, elite_mods, development)
+                                 elite_prepare, elite_mods, development, verdun_mod)
         runtime = gui_runtime_files(gui_runtime)
         with ZipFile(staged_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
             for path, source in sorted(entries.items()):
@@ -452,6 +506,7 @@ def main(argv=None) -> int:
     parser.add_argument("--elite-plugin", type=Path, help="Compiled BF1EliteDeploy.dll")
     parser.add_argument("--elite-prepare", type=Path, help="Compiled BF1ElitePrepare.exe (defaults to the elite plugin directory)")
     parser.add_argument("--elite-mods", type=Path, help="Optional directory containing both exported elite .fbmod files")
+    parser.add_argument("--verdun-mod", type=Path, help=f"Optional standalone {VERDUN_FILENAME} export")
     parser.add_argument("--gui-runtime", type=Path, help="Local official Windows x64 embeddable ZIP for offline packaging")
     args = parser.parse_args(argv)
     try:
@@ -469,7 +524,8 @@ def main(argv=None) -> int:
             if not args.out:
                 parser.error("building requires --out with the versioned ZIP filename")
             build_zip(args.out, args.objdump, args.proxy, args.conquest_plugin, args.elite_plugin,
-                      args.elite_mods, args.gui_runtime, args.elite_prepare, tag=args.tag, development=args.development)
+                      args.elite_mods, args.gui_runtime, args.elite_prepare, tag=args.tag,
+                      development=args.development, verdun_mod=args.verdun_mod)
     except (OSError, ValueError, KeyError, BadZipFile, subprocess.SubprocessError, AssertionError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

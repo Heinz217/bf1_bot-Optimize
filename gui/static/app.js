@@ -56,16 +56,22 @@ const MODULE_META = {
 };
 
 const PARAM_LABELS = {
+  shotgun_reaction_ms: "霰弹枪首枪反应窗",
+  smoke_sight: "烟雾遮挡人机视线",
   random_bot_names: "随机人机名",
   ban_assault: "禁用 AI 突击兵",
   ban_medic: "禁用 AI 医疗兵",
   ban_support: "禁用 AI 支援兵",
   ban_scout: "禁用 AI 侦察兵",
-  max_per_team: "每队精英兵上限",
   respawn_cooldown_s: "名额冷却（秒）",
   classes: "可部署职业",
+  player_enabled: "玩家精英兵",
+  max_per_team: "每队人机精英兵名额",
   prefer_vcache_or_pcores: "CPU 亲和度模式",
   spread_infantry_path_work: "分摊步兵寻路",
+  boost_priority: "进程优先级",
+  disable_power_throttling: "关闭 Windows 进程节能节流",
+  fixed_aa_pause_ticks: "定点防空炮每 32 tick 的停火时长",
   banned_weapons: "禁用 AI 武器",
   banned_gadgets: "自定义道具 ID（禁用 AI 道具）",
   soldier_damage_percent: "士兵承伤倍率（%）",
@@ -145,6 +151,7 @@ const MOD_SWITCH_LABELS = {
   GeometryProbe: "几何探测（GeometryProbe）",
   VehicleProbe: "载具探测（VehicleProbe）",
   BayonetCharge: "刺刀冲锋（BayonetCharge）",
+  DefenderCounterattack: "防守方主动反击（关掉后防守交回原生 AI）",
 };
 
 const MODE_LABELS = {
@@ -171,6 +178,7 @@ const CAVE_COLORS = {
 };
 
 const app = {
+  searchQuery: "",
   schema: null,
   config: null,
   configDir: "",
@@ -181,6 +189,7 @@ const app = {
   gameDir: "",
   inspectData: null,
   inspectRequest: 0,
+  launchOptions: null,
   appLogs: null,
   activeTab: "weapons",
   activePreviewFile: "bf1bot_patches.txt",
@@ -209,7 +218,9 @@ function fmtBytes(n) {
 
 function fmtValueHint(key, val, spec) {
   if (val == null) return "保留原值";
+  if (key === "shotgun_reaction_ms") return val === 0 ? "原版" : `${val} ms`;
   if (key === "post_shot_ticks") return `${val} tick`;
+  if (key === "fixed_aa_pause_ticks") return `${val} / 32 tick`;
   if (key.endsWith("_ticks")) {
     return `${val} tick (≈ ${(val / 60).toFixed(2)} s)`;
   }
@@ -323,7 +334,7 @@ function updateDirtyIndicator() {
 
 function setConfigSource(source, gameDir = "") {
   const badge = document.getElementById("configSourceBadge");
-  const label = source === "game" ? "游戏目录" : source === "baseline" ? "内置基线" : app.configDir + "/";
+  const label = source === "game" ? "游戏目录" : source === "baseline" ? "内置默认" : source === "package_defaults" ? "补丁包首次部署默认" : app.configDir + "/";
   badge.textContent = "配置来源 · " + label;
   badge.title = source === "game" ? gameDir : label;
 }
@@ -342,8 +353,121 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${tabId}`);
   });
+  buildSectionNav();
+  if (app.searchQuery) applySearch(app.searchQuery);
   if (tabId === "applogs") {
     refreshAppLogs().catch(() => {});
+  }
+}
+
+
+/* ---------- 页内快捷导航 / 折叠控制 / 全局搜索 ---------- */
+function currentPanel() {
+  return document.getElementById(`tab-${app.activeTab}`);
+}
+
+function setFolds(open) {
+  const panel = currentPanel();
+  if (!panel) return;
+  panel.querySelectorAll("details.fold").forEach((d) => { d.open = open; });
+}
+
+function buildSectionNav() {
+  const nav = document.getElementById("sectionNav");
+  if (!nav) return;
+  const panel = currentPanel();
+  nav.replaceChildren();
+  if (!panel) { nav.classList.add("hidden"); return; }
+
+  const chips = [];
+  panel.querySelectorAll(":scope > details.fold:not([hidden]) > summary").forEach((sum) => {
+    const label = (sum.textContent || "").trim();
+    if (!label) return;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.textContent = label;
+    chip.title = "跳转到：" + label;
+    chip.addEventListener("click", () => {
+      const det = sum.parentElement;
+      if (det) det.open = true;
+      (det || sum).scrollIntoView({ behavior: "smooth", block: "start" });
+      chip.classList.add("chip-active");
+      setTimeout(() => chip.classList.remove("chip-active"), 1200);
+    });
+    chips.push(chip);
+  });
+
+  if (!chips.length) { nav.classList.add("hidden"); return; }
+  nav.classList.remove("hidden");
+
+  const left = document.createElement("div");
+  left.className = "section-nav-chips";
+  chips.forEach((c) => left.appendChild(c));
+
+  const right = document.createElement("div");
+  right.className = "section-nav-actions";
+  const btnOpen = document.createElement("button");
+  btnOpen.type = "button";
+  btnOpen.className = "btn btn-ghost btn-sm";
+  btnOpen.textContent = "展开全部";
+  btnOpen.addEventListener("click", () => setFolds(true));
+  const btnClose = document.createElement("button");
+  btnClose.type = "button";
+  btnClose.className = "btn btn-ghost btn-sm";
+  btnClose.textContent = "收起全部";
+  btnClose.addEventListener("click", () => setFolds(false));
+  right.append(btnOpen, btnClose);
+
+  nav.append(left, right);
+}
+
+function clearSearch() {
+  const input = document.getElementById("settingsSearch");
+  if (input) input.value = "";
+  app.searchQuery = "";
+  document.querySelectorAll(".search-hidden").forEach((el) => el.classList.remove("search-hidden"));
+  document.querySelectorAll(".nav-item.search-dim").forEach((el) => el.classList.remove("search-dim"));
+  document.querySelectorAll(".tab-panel").forEach((p) => { p.dataset.searchHits = "0"; });
+  const summary = document.getElementById("searchSummary");
+  if (summary) summary.classList.add("hidden");
+}
+
+function applySearch(rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  app.searchQuery = q;
+  const summary = document.getElementById("searchSummary");
+  if (!q) { clearSearch(); return; }
+
+  let total = 0;
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    let hits = 0;
+    panel.querySelectorAll("details.fold").forEach((det) => {
+      const hit = (det.textContent || "").toLowerCase().includes(q);
+      det.classList.toggle("search-hidden", !hit);
+      if (hit) { det.open = true; hits += 1; }
+    });
+    panel.querySelectorAll(":scope > .card, :scope > .section-block, :scope > .panel-header, :scope > form.card").forEach((el) => {
+      if (el.querySelector("details.fold")) return;
+      const hit = (el.textContent || "").toLowerCase().includes(q);
+      el.classList.toggle("search-hidden", !hit);
+      if (hit) hits += 1;
+    });
+    panel.dataset.searchHits = String(hits);
+    total += hits;
+  });
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    const panel = document.getElementById(`tab-${btn.dataset.tab}`);
+    const hits = panel ? Number(panel.dataset.searchHits || 0) : 0;
+    btn.classList.toggle("search-dim", hits === 0);
+  });
+
+  if (summary) {
+    summary.classList.remove("hidden");
+    summary.textContent = total
+      ? `找到 ${total} 处匹配；左侧变灰的页签没有匹配。切换页签可查看该页的结果。`
+      : "没有找到匹配的设置项，换个关键词试试。";
   }
 }
 
@@ -395,7 +519,9 @@ function renderTopStatus() {
     deployBtn.disabled = true;
   }
 
-  pillCount.textContent = `${p.row_count} / ${app.schema.baseline_rows} 条`;
+  pillCount.textContent = `当前 ${p.row_count} 条`;
+  pillCount.title = `基线 ${app.schema.baseline_rows} 条 · 默认部署 ${app.schema.default_patch_count} 条`;
+  document.getElementById("previewPatchCounts").textContent = pillCount.textContent + " · " + pillCount.title;
   if (p.cave_map) {
     const used = p.cave_map.used_bytes;
     const total = p.cave_map.size;
@@ -409,8 +535,8 @@ function renderTopStatus() {
     const base = app.schema.default_config;
     const config = p.config;
     const iniChanged = config && (Object.keys(base.rules).some(k => config.rules[k] !== base.rules[k])
-      || Object.keys(base.elite_kits).some(k => config.elite_kits[k] !== base.elite_kits[k])
-      || Object.keys(base.performance).some(k => config.performance[k] !== base.performance[k])
+      || ["elite_kits", "tweak_operations", "aircraft", "operations", "performance"].some(group =>
+        Object.keys(base[group]).some(key => config[group][key] !== base[group][key]))
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || (config.map_list || {}).mode !== (base.map_list || {}).mode
       || config.mod_config.bots !== base.mod_config.bots
@@ -478,14 +604,52 @@ let weaponGroup = "突击兵";
 // Kept in sync with engine.MAX_BANNED_WEAPONS and LOADOUT_MAX_WEAPONS in the proxy.
 const MAX_BANNED_WEAPONS = 256;
 
+/* Full Chinese equipment catalog shipped as gui/data/class_equipment.json and read
+   through /api/equipment. It widens the curated lists below with every variant the
+   game actually ships; the configuration keeps storing the same comma-separated
+   resource ids, so nothing changes for the proxy. */
+const EQUIPMENT_CLASS_LABELS = { assault: "突击兵", medic: "医疗兵", support: "支援兵", scout: "侦察兵" };
+
+function equipmentItems(catalog, field, sharedField) {
+  const out = [];
+  const classes = (catalog && catalog.classes) || {};
+  for (const [key, label] of Object.entries(EQUIPMENT_CLASS_LABELS)) {
+    const cls = classes[key] || {};
+    for (const item of Array.isArray(cls[field]) ? cls[field] : []) {
+      if (item && item.id) out.push([label, item]);
+    }
+  }
+  const shared = (catalog && catalog.shared) || {};
+  if (sharedField && Array.isArray(shared[sharedField])) {
+    for (const item of shared[sharedField]) if (item && item.id) out.push([sharedField === "sidearms" ? "通用手枪" : "手雷", item]);
+  }
+  return out;
+}
+
+function equipmentName(item, prefix) {
+  return prefix + " " + (item.name_cn || item.short || item.id);
+}
+
+function weaponGroupPalette() {
+  const palette = Object.assign({}, weaponGroups);
+  const variants = {};
+  for (const [group, item] of equipmentItems(app.equipment, "primary", "sidearms")) {
+    variants[item.id] = equipmentName(item, group);
+  }
+  if (Object.keys(variants).length) palette["变体（精确）"] = variants;
+  return palette;
+}
+
 function renderWeaponChoices() {
   const ids = app.config.rules.banned_weapons.split(",").map(id => id.trim()).filter(Boolean);
   const selected = new Set(ids.map(id => id.toLowerCase()));
   document.getElementById("weaponCount").textContent =
     "已禁用 " + ids.length + " / " + MAX_BANNED_WEAPONS;
+  const palette = weaponGroupPalette();
+  if (!palette[weaponGroup]) weaponGroup = Object.keys(palette)[0];
   const groups = document.getElementById("weaponGroups");
   groups.replaceChildren();
-  for (const group of Object.keys(weaponGroups)) {
+  for (const group of Object.keys(palette)) {
     const btn = document.createElement("button");
     btn.className = "btn btn-ghost";
     btn.textContent = group;
@@ -495,7 +659,7 @@ function renderWeaponChoices() {
   }
   const list = document.getElementById("weaponChoices");
   list.replaceChildren();
-  for (const [id, name] of Object.entries(weaponGroups[weaponGroup])) {
+  for (const [id, name] of Object.entries(palette[weaponGroup] || {})) {
     const label = document.createElement("label");
     const box = document.createElement("input");
     box.type = "checkbox";
@@ -518,7 +682,7 @@ function renderWeaponChoices() {
    slot 2 keys off Syringe / AmmoBag / AmmoPouch / AmmoCrate / FlareGun and slot 5
    off Bandages / MedicBag / AmmoCrate / TripWire; the mortar asset path is
    Gameplay/Gadgets/Support/Mortar/U_Mortar_HE. Only verified names are listed. */
-const gadgetGroups = {
+const gadgetFolderGroups = {
   "医疗兵": {
     Syringe: "注射器 Syringe",
     MedicBag: "医疗箱 MedicBag",
@@ -536,8 +700,21 @@ const gadgetGroups = {
   },
 };
 
-let gadgetGroup = "医疗兵";
+let gadgetGroup = "常用（整类）";
 const MAX_BANNED_GADGETS = 64;
+
+/* Verified folder names stay in one tab because they ban a whole gadget family
+   at once; the catalog then adds every concrete variant and grenade by name. */
+function gadgetGroupPalette() {
+  const verified = {};
+  for (const group of Object.values(gadgetFolderGroups)) Object.assign(verified, group);
+  const palette = { "常用（整类）": verified };
+  for (const [label, item] of equipmentItems(app.equipment, "gadgets", "grenades")) {
+    const bucket = palette[label] || (palette[label] = {});
+    bucket[item.id] = item.name_cn || item.short || item.id;
+  }
+  return palette;
+}
 
 function renderGadgetChoices() {
   const holder = document.getElementById("gadgetChoices");
@@ -549,9 +726,11 @@ function renderGadgetChoices() {
     counter.textContent = "已禁用 " + ids.length + " / " + MAX_BANNED_GADGETS;
     counter.className = "pill pill-mono " + (ids.length ? "pill-warn" : "pill-neutral");
   }
+  const palette = gadgetGroupPalette();
+  if (!palette[gadgetGroup]) gadgetGroup = Object.keys(palette)[0];
   const groups = document.getElementById("gadgetGroups");
   groups.replaceChildren();
-  for (const group of Object.keys(gadgetGroups)) {
+  for (const group of Object.keys(palette)) {
     const btn = document.createElement("button");
     btn.className = "btn btn-ghost";
     btn.type = "button";
@@ -561,7 +740,7 @@ function renderGadgetChoices() {
     groups.append(btn);
   }
   holder.replaceChildren();
-  for (const [id, name] of Object.entries(gadgetGroups[gadgetGroup])) {
+  for (const [id, name] of Object.entries(palette[gadgetGroup] || {})) {
     const label = document.createElement("label");
     const box = document.createElement("input");
     box.type = "checkbox";
@@ -795,7 +974,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     return row;
   }
 
-  if (spec.type === "weapon_ids") {
+  if (spec.type === "weapon_ids" || spec.type === "gadget_ids") {
     row.className = "param-row";
     const caption = document.createElement("label");
     caption.className = "param-label";
@@ -806,8 +985,14 @@ function createParamControl(targetObj, key, spec, disabled) {
     caption.htmlFor = input.id;
     input.value = targetObj[key];
     input.disabled = disabled;
-    input.placeholder = "RemingtonM10, ColtM1911";
-    input.addEventListener("input", () => { targetObj[key] = input.value; renderWeaponChoices(); schedulePreview(); });
+    const gadgets = spec.type === "gadget_ids";
+    input.placeholder = gadgets ? "FlareGun, Mortar" : "RemingtonM10, ColtM1911";
+    input.addEventListener("input", () => {
+      targetObj[key] = input.value;
+      if (gadgets) renderGadgetChoices();
+      else renderWeaponChoices();
+      schedulePreview();
+    });
     const help = document.createElement("div");
     help.className = "param-desc";
     help.textContent = spec.description;
@@ -889,6 +1074,7 @@ function createParamControl(targetObj, key, spec, disabled) {
     slider.step = String(step);
     slider.value = String(targetObj[key]);
     slider.disabled = disabled;
+    slider.setAttribute("aria-label", label);
 
     const num = document.createElement("input");
     num.type = "number";
@@ -917,9 +1103,10 @@ function createParamControl(targetObj, key, spec, disabled) {
     };
 
     slider.addEventListener("input", () => applyNum(slider.value));
-    if (key === "respawn_cooldown_s") num.addEventListener("input", () => {
+    if (key === "respawn_cooldown_s" || key === "shotgun_reaction_ms") num.addEventListener("input", () => {
       if (num.value !== "" && num.validity.valid) {
         targetObj[key] = num.valueAsNumber;
+        slider.value = num.value;
         hintEl.textContent = fmtValueHint(key, targetObj[key], spec);
         schedulePreview();
       }
@@ -954,6 +1141,8 @@ function renderAllModuleGrids() {
   };
   renderGroup("weaponsModuleGrid", MODULE_GROUPS.weapons);
   renderGroup("supportVehiclesGrid", MODULE_GROUPS.support_vehicles);
+  document.getElementById("aircraftSettings").replaceChildren(...Object.entries(app.schema.aircraft).map(([key, spec]) =>
+    createParamControl(app.config.aircraft, key, spec, false)));
   renderGroup("tacticsGrid", MODULE_GROUPS.tactics);
 }
 
@@ -977,9 +1166,10 @@ function renderWeaponExtensions() {
           </label>
         </div>
         <p class="ext-desc">${escapeHtml(ext.description)}</p>
-        <div class="module-meta"><span>补丁数: ${ext.patch_count}</span></div>
+        <div class="module-meta"><span>${ext.patch_count} 条补丁 · ${ext.default ? "默认启用" : "默认关闭"}</span></div>
       `;
       const cb = card.querySelector("input");
+      cb.setAttribute("aria-label", ext.title);
       cb.addEventListener("change", () => {
         if (cb.checked) app.config.weapon_extensions[ext.id] = true;
         else delete app.config.weapon_extensions[ext.id];
@@ -999,7 +1189,49 @@ function renderWeaponExtensions() {
 }
 
 /* ---------- Rendering: AutoSpot + Proxy Status + Mod Config ---------- */
+const COMBAT_SIGHT_KEYS = ["shotgun_reaction_ms", "smoke_sight"];
+
+function renderCombatSight() {
+  const controls = document.getElementById("combatSightControls");
+  controls.replaceChildren(...COMBAT_SIGHT_KEYS.map((key) =>
+    createParamControl(app.config.rules, key, app.schema.rules[key], false)));
+  document.getElementById("combatSightRecommended").onclick = () => {
+    Object.assign(app.config.rules, { shotgun_reaction_ms: 400, smoke_sight: true });
+    renderCombatSight();
+    document.getElementById("combatSightRecommended").focus();
+    schedulePreview();
+    toast("已选中 400 ms 和烟雾遮挡，点「一键部署」生效");
+  };
+}
+
+function renderExperiment() {
+  const eliteCard = document.getElementById("chkEliteAiCard");
+  const relief = document.getElementById("chkDefenderRelief");
+  if (!eliteCard || !relief) return;
+  eliteCard.checked = Boolean(app.config.elite_kits.enabled);
+  document.getElementById("chkEliteAI").checked = eliteCard.checked;
+  relief.checked = Boolean(app.config.tweak_operations && app.config.tweak_operations.defender_reinforcements);
+  eliteCard.onchange = () => setEliteEnabled(eliteCard.checked);
+  relief.onchange = () => {
+    app.config.tweak_operations.defender_reinforcements = relief.checked;
+    schedulePreview();
+    toast(relief.checked ? "已开启防守方增援（实验，需要重新部署）" : "已关闭防守方增援（重新部署生效）", relief.checked ? "warn" : "ok");
+  };
+  refreshEliteAiHint();
+}
+
+function refreshEliteAiHint() {
+  const hint = document.getElementById("eliteAiCardHint");
+  if (!hint) return;
+  const st = app.launchOptions?.profiles?.elite;
+  hint.textContent = st?.ready
+    ? "PostSpawn 人机资源已就绪。部署后可在「启动选项」选择该方案。"
+    : "需要单独使用 PostSpawn 人机资源时，在 Frosty 中应用 BF1Bot-Elite-AI-PostSpawn。";
+}
+
 function renderSpotAndModTab() {
+  renderCombatSight();
+  renderExperiment();
   // 1. AutoSpot card
   const spotCard = document.getElementById("spotConfigCard");
   spotCard.innerHTML = "";
@@ -1039,25 +1271,27 @@ function renderSpotAndModTab() {
   const rulesList = document.createElement("div");
   rulesList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.rules)) {
-    if (key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
+    if (COMBAT_SIGHT_KEYS.includes(key) || key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);
 
   const eliteCard = document.getElementById("eliteCard");
   eliteCard.innerHTML = `
-    <div class="card-head"><div><h3>精英兵部署</h3><p class="muted">玩家在游戏部署界面的职业栏中选择精英兵，与突击兵、医疗兵等常规职业同一排。修改开关后点「一键部署」。</p></div></div>
-    <details class="fold"><summary>首次准备 Frosty 资源方案</summary>
-      <p>双击补丁包顶层的「准备精英兵资源.bat」生成本版资源。在 Frosty Mod Manager 中复制平时使用的方案，保留原有模组和顺序。沿用旧资源时，仅开人机需要旧资源 1.1.0 或更高，玩家菜单需要旧资源 1.2.0 或更高。同时开启时，两个包必须出自同一版导出器。</p>
-      <ul><li>只开人机时，给 <code>BF1Bot-Elite-AI</code> 追加 <code>BF1-Bot-Elite-Deploy.fbmod</code>。</li>
-      <li>只开玩家时，给 <code>BF1Bot-Elite-Player</code> 追加 <code>BF1-Player-Elite-Menu.fbmod</code>。</li>
-      <li>同时开启时，给 <code>BF1Bot-Elite-Both</code> 追加两个包。</li></ul>
-      <p>人机名额设为 0 或职业全未勾选时，按关闭人机处理。在 Frosty 中应用方案后即可从配置台启动。两项都关闭时沿用原启动方式。需要暂时跳过方案时，可在部署页点「按原方式启动本次游戏」。</p>
+    <p class="muted">使用玩家菜单时，启动选项选「按已部署的人机和玩家开关匹配」。游戏内表现仍待实测。</p>
+    <details class="fold"><summary>准备 Frosty 资源</summary>
+      <p>运行包内「准备精英兵资源.bat」导出资源，保留原有模组，在 Frosty Mod Manager 中应用所需组合。</p>
+      <ul><li>人机使用 <code>BF1-Bot-Elite-Deploy.fbmod</code>。自动匹配可用 <code>BF1Bot-Elite-AI</code>，PostSpawn 专用方案名为 <code>BF1Bot-Elite-AI-PostSpawn</code>。</li>
+      <li>玩家使用 <code>BF1-Player-Elite-Menu.fbmod</code>，方案名为 <code>BF1Bot-Elite-Player</code>。</li>
+      <li>同时启用时，把同一版本导出的两个包加入 <code>BF1Bot-Elite-Both</code>。</li></ul>
+      <p>每队名额为 0 或职业全未勾选时，自动匹配会跳过人机资源。通用旧人机资源需 1.1.0 以上，玩家菜单需 1.2.0 以上。3.6.14 的专用 PostSpawn 方案按实际已应用的资源识别。</p>
     </details>`;
   const eliteList = document.createElement("div");
   eliteList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.elite_kits)) {
-    eliteList.appendChild(createParamControl(app.config.elite_kits, key, key === "enabled" ? {...spec, label: "人机可部署精英兵"} : key === "player_enabled" ? {...spec, label: "玩家可从部署界面选择精英兵"} : spec, false));
+    if (key === "enabled") continue;
+    eliteList.appendChild(createParamControl(app.config.elite_kits, key,
+      key === "player_enabled" ? {...spec, label: "玩家部署菜单（实验）"} : spec, false));
   }
   eliteCard.appendChild(eliteList);
 
@@ -1448,7 +1682,7 @@ function renderCaveAndDiff() {
       ...d.removed.map((r) => `<span class="rva-chip chip-removed">关 ${escapeHtml(r)}</span>`),
       ...d.added.map((r) => `<span class="rva-chip chip-added">增 ${escapeHtml(r)}</span>`),
     ];
-    const eliteChanges = Object.entries(p.config.elite_kits).filter(([k, v]) => v !== app.schema.default_config.elite_kits[k]);
+    const eliteChanges = Object.entries(p.config.elite_kits).filter(([key, value]) => value !== app.schema.default_config.elite_kits[key]);
     diffDetail.innerHTML = chips.length
       ? chips.join("")
       : `<span class="muted">当前补丁表与补丁基线 ${escapeHtml(app.schema.patch_baseline)} 的 ${app.schema.baseline_rows} 条记录逐字节一致。</span>`;
@@ -1476,14 +1710,14 @@ function renderCodePreview() {
 function renderEliteProfile(profile) {
   const status = document.getElementById("eliteProfileStatus");
   status.className = "module-callout";
-  if (!profile) {
+  if (!profile || (app.launchOptions && app.launchOptions.profile_key !== "auto")) {
     status.textContent = "";
     status.classList.add("hidden");
   } else if (profile.enabled == null) {
     status.classList.add("callout-warn");
     status.textContent = "无法检查游戏中的精英兵设置。" + (profile.error || "");
   } else if (!profile.enabled) {
-    status.textContent = "当前部署无需精英兵资源，启动游戏将使用原资源。";
+    status.textContent = "按已部署的开关匹配时，将使用原游戏资源。";
   } else if (profile.ready) {
     status.classList.add("callout-ok");
     status.textContent = profile.profile ? "精英兵资源已就绪。启动游戏将使用 " + profile.profile + "。" : "精英兵资源已就绪。";
@@ -1861,6 +2095,8 @@ async function inspectGameDir(dir, { readExisting = false, notify = true } = {})
     const proxy = document.getElementById("chkCopyProxyDll");
     if (!proxy.dataset.userChoice && !proxy.disabled) proxy.checked = data.proxy_update_available;
     renderGameInspection();
+    refreshLaunchOptions();
+    refreshVanillaStatus();
     if (readExisting && changedDir && data.files["bf1bot_patches.txt"]?.exists) {
       if (JSON.stringify(app.config) === app.savedSignature && await readGameConfig(data.game_dir, true)) {
         toast("已扫描游戏目录并载入已部署的配置");
@@ -1891,6 +2127,138 @@ async function saveToRepo() {
   }
 }
 
+const LAUNCH_PROFILE_ORDER = ["auto", "none", "frontline", "elite", "elite-frontline"];
+
+async function refreshLaunchOptions() {
+  const sel = document.getElementById("selLaunchProfile");
+  const pill = document.getElementById("frontlinePill");
+  const hint = document.getElementById("frontlineHint");
+  const eliteChk = document.getElementById("chkEliteAI");
+  if (eliteChk && app.config && app.config.elite_kits) {
+    eliteChk.checked = Boolean(app.config.elite_kits.enabled);
+  }
+  const inspected = app.inspectRequest;
+  try {
+    const res = await api("GET", "/api/launch-options");
+    if (inspected !== app.inspectRequest) return;
+    app.launchOptions = res;
+    refreshEliteAiHint();
+    renderEliteProfile(app.inspectData?.elite_profile);
+    const labels = res.labels || {};
+    const profiles = res.profiles || {};
+    if (sel) {
+      const current = res.profile_key || "auto";
+      sel.replaceChildren(...LAUNCH_PROFILE_ORDER.map((key) => {
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = labels[key] || key;
+        const st = profiles[key];
+        if (st && !st.ready) opt.textContent += "（方案缺失）";
+        if (key === current) opt.selected = true;
+        return opt;
+      }));
+    }
+    const st = res.profile || profiles[res.profile_key || "auto"];
+    if (!app.gameDir) {
+      pill.textContent = "方案：未扫描目录";
+      hint.textContent = "扫描游戏目录后可检查所选方案。";
+      return;
+    }
+    const ready = st ? st.ready : false;
+    if (pill) {
+      pill.textContent = ready ? "方案：已就绪" : "方案：缺失";
+      pill.className = "pill pill-mono " + (ready ? "pill-ok" : "pill-warn");
+    }
+    if (hint) {
+      if (st && st.profile) {
+        hint.textContent = ready
+          ? "启动时将带上 -dataPath \"ModData/" + st.profile + "\"。"
+          : ((st.reason || "方案缺失") + "。");
+      } else {
+        hint.textContent = st && !ready ? st.reason : "使用原游戏资源。";
+      }
+    }
+  } catch (err) {
+    if (pill) pill.textContent = "方案：未知";
+  }
+}
+
+async function saveLaunchOptions() {
+  const sel = document.getElementById("selLaunchProfile");
+  if (!sel) return;
+  try {
+    await api("POST", "/api/launch-options", { profile: sel.value });
+    const opt = sel.options[sel.selectedIndex];
+    toast("启动方案已保存：" + (opt ? opt.textContent : sel.value));
+    await refreshLaunchOptions();
+  } catch (err) {
+    toast(err.message, "danger");
+  }
+}
+
+function setEliteEnabled(on) {
+  const main = document.getElementById("chkEliteAI");
+  const card = document.getElementById("chkEliteAiCard");
+  const sel = document.getElementById("selLaunchProfile");
+  if (!app.config || !app.config.elite_kits) return;
+  if (main) main.checked = on;
+  if (card) card.checked = on;
+  app.config.elite_kits.enabled = on;
+  if (sel && sel.value) {
+    const cur = sel.value;
+    if (on && cur === "none") { sel.value = app.config.elite_kits.player_enabled ? "auto" : "elite"; }
+    if (on && cur === "frontline") { sel.value = "elite-frontline"; }
+    if (!on && cur === "elite") { sel.value = "none"; }
+    if (!on && cur === "elite-frontline") { sel.value = "frontline"; }
+    if (cur !== sel.value) saveLaunchOptions();
+  }
+  schedulePreview();
+  toast(on ? "已启用人机精英兵（记得重新部署一次）" : "已关闭人机精英兵（记得重新部署一次）", on ? "warn" : "ok");
+}
+
+function syncEliteToggle() {
+  const chk = document.getElementById("chkEliteAI");
+  if (!chk) return;
+  setEliteEnabled(Boolean(chk.checked));
+}
+
+async function refreshVanillaStatus() {
+  const pill = document.getElementById("vanillaPill");
+  const dir = document.getElementById("gameDirInput").value.trim();
+  if (!dir) { if (pill) pill.textContent = "纯净备份：未扫描目录"; return; }
+  try {
+    const res = await api("GET", "/api/game-dir/vanilla?game_dir=" + encodeURIComponent(dir));
+    if (pill) {
+      const count = Object.keys(res.files || {}).length;
+      pill.textContent = res.present ? "纯净备份：已保存 " + count + " 个文件" : "纯净备份：首次部署时创建";
+    }
+  } catch (err) {
+    if (pill) pill.textContent = "纯净备份：未知";
+  }
+}
+
+async function importOfflineMod() {
+  const zip = document.getElementById("modZipInput").value.trim();
+  const dir = document.getElementById("gameDirInput").value.trim();
+  const status = document.getElementById("importModStatus");
+  if (!zip) { toast("请填写原版离线模组压缩包的完整路径", "warn"); return; }
+  if (!dir) { toast("请先填写或扫描游戏根目录", "warn"); return; }
+  if (status) status.textContent = "正在导入…";
+  try {
+    const res = await api("POST", "/api/game-dir/import-mod", { zip_path: zip, game_dir: dir });
+    if (status) {
+      status.textContent = "已导入 " + res.files.length + " 个文件" +
+        (res.renamed ? "，原模组已安装为 bf1bot.dll" : "") +
+        (res.preserved?.length ? "。已保留 " + res.preserved.join("、") : "") + "。纯净备份位于 " + res.vanilla_backup;
+    }
+    toast("原版模组导入完成，可以点「一键部署」写入补丁");
+    await inspectGameDir(dir, { notify: false });
+  } catch (err) {
+    if (status) status.textContent = "导入失败：" + err.message;
+    toast(err.message, "danger");
+  }
+}
+
 async function deployToGame() {
   const dir = document.getElementById("gameDirInput").value.trim();
   if (!dir) {
@@ -1915,7 +2283,7 @@ async function deployToGame() {
     app.gameDir = res.game_dir;
     document.getElementById("gameDirInput").value = res.game_dir;
     renderEliteProfile(res.elite_profile);
-    if (res.elite_profile && !res.elite_profile.ready) {
+    if ((!app.launchOptions || app.launchOptions.profile_key === "auto") && res.elite_profile && !res.elite_profile.ready) {
       toast("配置已部署，精英兵资源尚未就绪。请查看部署按钮下方的检查结果。", "warn");
     } else {
       toast(`配置已部署（备份 ${res.backup_id}）。`);
@@ -1960,6 +2328,7 @@ function bindEvents() {
   document.getElementById("btnResetDefault").addEventListener("click", () => {
     app.config = deepClone(app.schema.default_config);
     renderAllControls();
+    buildSectionNav();
     schedulePreview();
     toast(`已恢复补丁基线 ${app.schema.patch_baseline} 的默认配置`);
   });
@@ -2085,6 +2454,13 @@ function bindEvents() {
     }
   });
   document.getElementById("btnDeployGame").addEventListener("click", deployToGame);
+  document.getElementById("btnImportMod").addEventListener("click", importOfflineMod);
+  const launchSel = document.getElementById("selLaunchProfile");
+  if (launchSel) launchSel.addEventListener("change", saveLaunchOptions);
+  const launchBtn = document.getElementById("btnSaveLaunchOptions");
+  if (launchBtn) launchBtn.addEventListener("click", saveLaunchOptions);
+  const eliteChk = document.getElementById("chkEliteAI");
+  if (eliteChk) eliteChk.addEventListener("change", syncEliteToggle);
   document.getElementById("chkCopyProxyDll").addEventListener("change", event => {
     event.target.dataset.userChoice = "1";
   });
@@ -2172,16 +2548,28 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  const searchInput = document.getElementById("settingsSearch");
+  if (searchInput) {
+    searchInput.addEventListener("input", (ev) => applySearch(ev.target.value));
+    searchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); clearSearch(); }
+    });
+  }
+  const clearSearchBtn = document.getElementById("btnClearSearch");
+  if (clearSearchBtn) clearSearchBtn.addEventListener("click", () => clearSearch());
   try {
-    const [schema, state, presetsData, proxyStatus] = await Promise.all([
+    const [schema, state, presetsData, proxyStatus, equipment] = await Promise.all([
       api("GET", "/api/schema"),
       api("GET", "/api/state"),
       api("GET", "/api/presets"),
       api("POST", "/api/proxy/status"),
+      api("GET", "/api/equipment").catch(() => null),
     ]);
     app.schema = schema;
     app.configDir = state.config_dir;
+    document.getElementById("packageUpdates").hidden = app.configDir !== "files";
     app.config = state.config;
+    if (equipment && typeof equipment === "object" && !equipment.error) app.equipment = equipment;
     app.savedSignature = JSON.stringify(state.config);
     app.presets = presetsData.presets || [];
     app.proxyStatus = proxyStatus;
@@ -2191,7 +2579,7 @@ async function init() {
       `配置台 ${schema.release} · 修订 ${schema.build.revision}`;
     document.getElementById("appLogBuildMeta").textContent =
       `配置台 ${schema.release} · Git 提交 ${schema.build.git_commit || "未记录"} · 修订 ${schema.build.revision}\n` +
-      `适配 ${schema.upstream_compatibility} · 补丁基线 ${schema.patch_baseline}（${schema.baseline_rows} 条） · 配置格式 ${schema.config_schema}`;
+      `适配 ${schema.upstream_compatibility} · 补丁基线 ${schema.patch_baseline}（${schema.baseline_rows} 条） · 默认部署 ${schema.default_patch_count} 条 · 配置格式 ${schema.config_schema}`;
     const destination = app.configDir === "files" ? "补丁包" : "仓库";
     document.getElementById("btnSaveRepo").textContent = "保存到" + destination;
     document.getElementById("btnSaveRepoSecondary").textContent = `仅保存到${destination} ${app.configDir}/`;
@@ -2215,6 +2603,8 @@ async function init() {
 
     if (state.game_dir) {
       inspectGameDir(state.game_dir, { notify: false });
+    } else {
+      refreshLaunchOptions();
     }
   } catch (err) {
     showGlobalBanner([`初始化失败：${err.message}`]);

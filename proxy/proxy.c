@@ -2272,8 +2272,10 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 }
 
 #include "player_priority.inc"
+#include "defender_relief.inc"
 #include "elite_kits.inc"
 #include "loadout_rules.inc"
+#include "combat_sight.inc"
 
 static float soldier_damage_scale = 1.0f;
 static bool soldier_damage_active;
@@ -2365,7 +2367,19 @@ typedef struct {
   unsigned continuation[3];
   BYTE applied[12];
 } GameplayHook;
+static unsigned sight_mask;
+static GameplayHook sight_hooks[] = {
+ {0xba6d5,5,SIGHT_REACTION|SIGHT_SMOKE,"\xe8\x06\x0a\x08\x00",R2_VENEER(p1_call),(Addr)sight_aim,{0xba6da},{0}},
+ {0x120ef6,5,SIGHT_SMOKE,"\xe8\x95\xbc\xff\xff",R2_VENEER(p1_call),(Addr)sight_grenade,{0x120efb},{0}},
+ {0x13387d,5,SIGHT_SMOKE,"\xe8\x0e\x93\xfe\xff",R2_VENEER(p1_call),(Addr)sight_grenade,{0x133882},{0}},
+ {0x13109f,5,SIGHT_SMOKE,"\xe8\x6c\x2c\xfc\xff",R2_VENEER(p1_call),(Addr)sight_frame,{0x1310a4},{0}},
+};
+#define SIGHT_NHOOK (sizeof(sight_hooks)/sizeof(*sight_hooks))
 static bool path_step_active;
+static bool defender_relief_active;
+static GameplayHook defender_relief_hook = {
+  0xd0e49,5,1,"\xe8\x32\xa6\xfc\xff",R2_VENEER(p1_call),(Addr)defender_relief_goal,{0xd0e4e},{0}
+};
 static GameplayHook path_step_hook = {
   0xe6e0f,5,1,"\xe8\xcc\xb2\xf2\xff",R2_VENEER(path_step),(Addr)infantry_path_step,{0xe6e14},{0}
 };
@@ -2602,6 +2616,8 @@ static DWORD WINAPI watchdog(LPVOID param) {
   gameplay_watchdog(repair_hooks,R2_NHOOK,repair_mask,"v35_hooks");
   gameplay_watchdog(player_hooks,P1_NHOOK,p1_features,"p1_hooks");
   if (path_step_active) gameplay_watchdog(&path_step_hook,1,1,"infantry_path_budget");
+  if (defender_relief_active) gameplay_watchdog(&defender_relief_hook,1,1,"defender_relief");
+  if (sight_mask) gameplay_watchdog(sight_hooks,SIGHT_NHOOK,sight_mask,"combat_sight");
   if (aa_pause_active) gameplay_watchdog(&aa_pause_hook,1,1,"fixed_aa");
   if (bl9_active) gameplay_watchdog(bl9_hooks,BL9_NHOOK,1,"bl9_howitzer");
   if (supply_active) gameplay_watchdog(supply_hooks,SUPPLY_NHOOK,1,"player_supply");
@@ -2728,11 +2744,13 @@ static TopoDecision topo_decide(const TopoInput *in) {
   }
   d.eff_tiers = tiers;
 
-  /* A process affinity mask is inherited by the game. Leave all available
-     cores to the scheduler on hybrids unless the user explicitly requests
-     the preferred-core mask. */
-  if (eff_ok && in->mode == TOPO_AUTO) {
-    d.reason = "hybrid_scheduler";
+  /* A process affinity mask is inherited by the game. In AUTO mode leave the
+     whole mask to the Windows scheduler on every CPU layout: pinning a
+     multi-CCD / multi-L3 process to one cache cluster halves the cores the
+     game can use and shows up as low CPU utilisation. Pin explicitly with
+     prefer_vcache_or_pcores=force only when the user asks for it. */
+  if (in->mode == TOPO_AUTO) {
+    d.reason = eff_ok ? "scheduler_auto_hybrid" : "scheduler_auto";
     return d;
   }
   if (l3_ok && eff_ok) { d.mask = in->l3[best_i].mask & eff_mask; d.mode = "l3+eff"; }
@@ -3059,7 +3077,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
   } else plog("bot_names enabled=0");
   aa_pause_ticks=(unsigned)GetPrivateProfileIntW(L"aircraft",L"fixed_aa_pause_ticks",6,g_tweakpath);
-  if (aa_pause_ticks>16) aa_pause_ticks=6;
+  if (aa_pause_ticks>31) aa_pause_ticks=6;
   if (aa_pause_ticks) aa_pause_active=gameplay_install((Addr)m,1,&aa_pause_hook,1,"fixed_aa");
   if (GetPrivateProfileIntW(L"vehicles",L"enable_bl9_howitzer",1,g_tweakpath)==1) {
     bl9_active=gameplay_install((Addr)m,1,bl9_hooks,BL9_NHOOK,"bl9_howitzer");
@@ -3067,6 +3085,15 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   }
 
   p1_mod=(Addr)m;
+  sight_reaction_ms=GetPrivateProfileIntW(L"rules",L"shotgun_reaction_ms",0,g_tweakpath);
+  if (sight_reaction_ms>800) sight_reaction_ms=0;
+  sight_smoke=GetPrivateProfileIntW(L"rules",L"smoke_sight",0,g_tweakpath)==1;
+  sight_mask=(sight_reaction_ms ? SIGHT_REACTION : 0) | (sight_smoke ? SIGHT_SMOKE : 0);
+  if (sight_mask && !gameplay_install(p1_mod,sight_mask,sight_hooks,SIGHT_NHOOK,"combat_sight")) sight_mask=0;
+  if (GetPrivateProfileIntW(L"operations",L"defender_reinforcements",0,g_tweakpath)==1) {
+    defender_relief_active=gameplay_install(p1_mod,1,&defender_relief_hook,1,"defender_relief");
+    if (!defender_relief_active) plog("defender_relief unavailable");
+  }
   for (int i=0;i<g_npatch;++i) {
     if (g_patches[i].rva==0x11f01e && g_patches[i].applied) {
       supply_active=gameplay_install(p1_mod,1,supply_hooks,SUPPLY_NHOOK,"player_supply");
