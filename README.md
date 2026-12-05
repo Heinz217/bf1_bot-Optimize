@@ -57,7 +57,7 @@
 | 渠道 | 发布页 | Windows x64 安装包 |
 | --- | --- | --- |
 | 默认稳定版（GitHub Latest） | [v0.4.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1) | `BF1BOT-AI-Patch-v0.4.1-win-x64.zip` |
-| 可选公测版（Pre-release） | [v0.4.2-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.2-beta.1) | `BF1BOT-AI-Patch-v0.4.2-beta.1-win-x64.zip` |
+| 可选公测版（Pre-release） | [v0.5.1-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.5.1-beta.1) | `BF1BOT-AI-Patch-v0.5.1-beta.1-win-x64.zip` |
 
 1. 完全退出游戏（含 `BF1OFFLINE.exe` 及控制台窗口）。
 2. 从上表选择一个渠道，下载完整 ZIP 和同页的 `SHA256SUMS.txt`，核对整包 SHA-256 后完整解压到本地文件夹。请勿直接从压缩包预览窗口启动。
@@ -71,7 +71,7 @@
 ### 更新与历史版本迁移
 > 从旧版迁移时，`v0.4.0` 和规范版 `v0.4.0-beta.1`（包内含 `一键检查更新.bat` 和 `一键更新-本地包.bat`）均支持在线更新和本地包更新。稳定渠道只选稳定版，beta 渠道也可选版本更高的稳定版。规范版 `v0.4.0-alpha.9` 至 `v0.4.0-alpha.14` 支持在线更新，`v0.4.0-alpha.15` 和 `v0.4.0-alpha.16` 另支持本地包更新。`v0.3.0-beta.1` 或使用历史 3.x/12.x 旧编号的用户，推荐手动下载规范完整 ZIP 与同页 `SHA256SUMS.txt`，核对后完成首次迁移，之后即可一键更新。
 
-- 已安装 v0.4.1 的用户默认留在稳定渠道。如需自愿试用 v0.4.2-beta.1，请按[切换步骤](docs/版本管理与发行.md#稳定渠道试用测试版)选择 `beta`。
+- 已安装 v0.4.1 的用户默认留在稳定渠道。如需自愿试用 v0.5.1-beta.1，请按[切换步骤](docs/版本管理与发行.md#稳定渠道试用测试版)选择 `beta`。
 - **在线检查更新（新包）**：双击 `一键检查更新.bat`。优先直连 GitHub，失败时可按 `scripts/update_mirrors.txt` 的 `[api]` / `[download]` 回退至 HTTPS 镜像；镜像仅用于发现或传输，安装前强制核对官方 GitHub API 哈希或官方 `SHA256SUMS.txt`。支持 `-NoMirror`（仅直连）与 `-CheckOnly`（仅检查）。
 - **更新成功后的入口**：更新器把校验通过的新包解压到旧补丁包旁边；该位置不可写时改存到 `%LOCALAPPDATA%\BF1BOT-AI-Patch\packages\`，并保留原有预设与启动方案。安装成功后按提示使用新版「参数控制台.bat」「启动离线游戏.bat」「一键检查更新.bat」。
 - **本地包离线更新（新包）**：将官方完整 ZIP 与同页 `SHA256SUMS.txt` 放入同一目录，双击 `一键更新-本地包.bat`（或直接将 ZIP 拖到脚本上），校验通过后自动备份并安装。

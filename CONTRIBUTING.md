@@ -93,10 +93,10 @@ $outDir = Join-Path $env:TEMP 'bf1bot-frosty-build'
 
 | 字段 | 规范要求 | 示例 |
 | :--- | :--- | :--- |
-| **Git Tag** | 格式为 `v<VERSION>`。标签须指向对应 `VERSION` 的干净提交。 | `v0.4.2-beta.1` |
-| **Release 标题** | 正式标题使用 `BF1BOT AI Patch v<VERSION>`。可按需追加简短中文主题。 | `BF1BOT AI Patch v0.4.2-beta.1` |
-| **Pre-release 勾选** | 含 `alpha`、`beta`、`rc` 预发布标识时勾选 `Pre-release`。无预发布标识如 `v0.4.1` 时取消勾选。 | 勾选（`v0.4.2-beta.1` 含 `beta` 标识） |
-| **标准附件** | 仅上传 `tools/pack_release.py` 打包并通过 `--verify` 校验的正式 ZIP 与 `SHA256SUMS.txt`。 | `BF1BOT-AI-Patch-v0.4.2-beta.1-win-x64.zip`、`SHA256SUMS.txt` |
+| **Git Tag** | 格式为 `v<VERSION>`。标签须指向对应 `VERSION` 的干净提交。 | `v0.5.1-beta.1` |
+| **Release 标题** | 正式标题使用 `BF1BOT AI Patch v<VERSION>`。可按需追加简短中文主题。 | `BF1BOT AI Patch v0.5.1-beta.1` |
+| **Pre-release 勾选** | 含 `alpha`、`beta`、`rc` 预发布标识时勾选 `Pre-release`。无预发布标识如 `v0.4.1` 时取消勾选。 | 勾选（`v0.5.1-beta.1` 含 `beta` 标识） |
+| **标准附件** | 仅上传 `tools/pack_release.py` 打包并通过 `--verify` 校验的正式 ZIP 与 `SHA256SUMS.txt`。 | `BF1BOT-AI-Patch-v0.5.1-beta.1-win-x64.zip`、`SHA256SUMS.txt` |
 
 ### 5.2 正文撰写红线
 

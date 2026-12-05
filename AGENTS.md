@@ -8,7 +8,7 @@ BF1BOT AI Patch 是面向 Windows x64 的 Public Beta 开源项目，适配上�
 
 ## 1. 版本与发行红线
 
-- **唯一发行号来源**：根目录 [`VERSION`](VERSION) 仅含一行无 `v` 前缀的 ASCII SemVer（例如 `0.4.2-beta.1`），是所有组件、GUI、日志、资源导出和打包的唯一项目发行号。
+- **唯一发行号来源**：根目录 [`VERSION`](VERSION) 仅含一行无 `v` 前缀的 ASCII SemVer（例如 `0.5.1-beta.1`），是所有组件、GUI、日志、资源导出和打包的唯一项目发行号。
 - **不擅自改号**：普通开发与修 bug 不修改 `VERSION`；版本推进严格按 [docs/版本管理与发行.md](docs/版本管理与发行.md) 与 [docs/CHANGELOG.md](docs/CHANGELOG.md) 执行（`0.x` 引入新功能递增 MINOR，同轮小修递增 `beta.N`）。
 - **独立元数据边界**（严禁互相混用）：
 
