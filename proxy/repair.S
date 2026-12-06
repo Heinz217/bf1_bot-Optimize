@@ -159,6 +159,7 @@ begin soldier_damage
     save
     mov rcx,r12
     lea rdx,[rsp+0x250]  /* entry RSP+0x190 after save's 0xc0 bytes */
+    lea r8,[rsp+0xc0]    /* wrapper's own shooter, victim and resolved player/body */
     call [rip+r2_soldier_damage_slots]
     mov [rsp+0xa0],rax   /* restored as the native third argument R8 */
     restore
@@ -540,16 +541,19 @@ begin foot_return_retry
     jmp [rip+r2_foot_return_retry_slots+16]
 slots foot_return_retry,3
 
-/* Support's gadget slots: try a legal AmmoCrate, then run the native passes 0 and 1. */
+/* Optional first pass; the native legality checks and fallback passes 0/1 stay intact. */
 begin crate_pass
+    save
+    mov ecx,r12d
+    mov edx,[rsp+0xc0+0x7c]
+    call [rip+r2_crate_pass_slots]
+    test al,al
+    jnz 2f
+    restore
     xor r14d,r14d
-    cmp dword ptr [rsp+0x7c],2
-    jne 1f
-    cmp r12d,2
-    je 2f
-    cmp r12d,5
-    jne 1f
-2:  dec r14d
+    jmp 1f
+2:  restore
+    mov r14d,-1
 1:  mov [rsp+0x4c],r14d
     jmp [rip+r2_crate_pass_slots+8]
 slots crate_pass,2
@@ -562,11 +566,17 @@ begin crate_filter
     test al,al
     jnz 1f
 2:  jmp [rip+r2_crate_filter_slots+16]
-3:  lea rcx,[rbp+0x540]
+3:  save
+    lea rcx,[rbp+0x540]
+    mov edx,r12d
+    mov r8d,[rsp+0xc0+0x7c]
     call [rip+r2_crate_filter_slots]
-    test eax,eax
-    jz 2b
+    test al,al
+    jz 4f
+    restore
 1:  jmp [rip+r2_crate_filter_slots+8]
+4:  restore
+    jmp 2b
 slots crate_filter,3
 
 /* Weapon candidates for AI infantry loadouts. Slot 0/1 are the primary and

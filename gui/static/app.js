@@ -56,6 +56,13 @@ const MODULE_META = {
 };
 
 const PARAM_LABELS = {
+  upstream_only: "仅运行原版模组",
+  faction_weapons: "阵营武器池", team1_faction: "队伍 1 阵营",
+  class_weight_assault: "突击兵权重", class_weight_medic: "医疗兵权重",
+  class_weight_support: "支援兵权重", class_weight_scout: "侦察兵权重",
+  prefer_antitank_gadgets: "突击兵优先反坦克装备", prefer_smoke_grenade: "优先烟雾手雷（%）",
+  player_damage_dealt_percent: "玩家造成伤害（%）", player_damage_taken_percent: "玩家承受伤害（%）",
+  ai_damage_percent: "人机互伤（%）", high_precision_timer: "1 毫秒计时精度",
   shotgun_reaction_ms: "霰弹枪首枪反应窗",
   smoke_sight: "烟雾遮挡人机视线",
   random_bot_names: "随机人机名",
@@ -133,9 +140,7 @@ const PARAM_LABELS = {
 };
 
 const MOD_SWITCH_LABELS = {
-  Loadout: "配装生成（Loadout）",
-  Spawn: "出生选点（Spawn）",
-  Simulate: "模拟更新（Simulate）",
+  ArmorResponse: "反装甲响应", Squad: "小队协作", AutoBoard: "自动登车",
   Navigate: "寻路（Navigate）",
   Combat: "射击战斗（Combat）",
   Support: "支援模块（Support）",
@@ -149,9 +154,7 @@ const MOD_SWITCH_LABELS = {
   WaterTransport: "水上载具（WaterTransport）",
   Mortars: "迫击炮（Mortars）",
   Behemoths: "战争巨兽（Behemoths）",
-  RandomClassRanks: "随机兵种与军衔（RandomClassRanks）",
-  GeometryProbe: "几何探测（GeometryProbe）",
-  VehicleProbe: "载具探测（VehicleProbe）",
+  Traverse: "跨越障碍", SwimAssault: "泅渡进攻", MajorRoutes: "主路线导航",
   BayonetCharge: "刺刀冲锋（BayonetCharge）",
   DefenderCounterattack: "防守方主动反击（关掉后防守交回原生 AI）",
 };
@@ -201,7 +204,7 @@ const app = {
   eliteNotice: "",
   appLogs: null,
   logRequest: 0,
-  activeTab: "weapons",
+  activeTab: "home",
   activePreviewFile: "bf1bot_patches.txt",
   previewTimer: null,
   reportingClientError: false,
@@ -414,6 +417,7 @@ function showReadWarning(message = "") {
 
 function switchTab(tabId) {
   app.activeTab = tabId;
+  if (tabId === "home" && app.config) renderHome();
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
@@ -444,7 +448,7 @@ function buildSectionNav() {
   if (!nav) return;
   const panel = currentPanel();
   nav.replaceChildren();
-  if (!panel) { nav.classList.add("hidden"); return; }
+  if (!panel || panel.id==="tab-home") { nav.classList.add("hidden"); return; }
 
   const chips = [];
   panel.querySelectorAll(":scope > details.fold:not([hidden]) > summary").forEach((sum) => {
@@ -636,7 +640,7 @@ function renderTopStatus(unavailable = false) {
         Object.keys(base[group] || {}).some(key => config[group]?.[key] !== base[group][key]))
       || Object.keys(base.spot).some(k => config.spot[k] !== base.spot[k])
       || config.mortar_enabled !== base.mortar_enabled || (config.map_list || {}).mode !== (base.map_list || {}).mode
-      || config.mod_config.bots !== base.mod_config.bots
+      || config.bot_names!=null || ["bots","AimErrorPercent","MaxVehicleCrewPerTeam","UnlockAll"].some(k=>config.mod_config[k]!==base.mod_config[k])
       || Object.values(config.mod_config.bots_switches).some(value => value !== null));
     document.getElementById("navBadgeDiff").textContent = totalDiff ? `${totalDiff} 行改动` : iniChanged ? "配置已改" : "补丁行相同";
   }
@@ -715,6 +719,7 @@ function equipmentItems(catalog, field, sharedField) {
     for (const item of Array.isArray(cls[field]) ? cls[field] : []) {
       if (item && item.id) out.push([label, item]);
     }
+    if (sharedField==="sidearms") for (const item of cls.sidearms || []) out.push([label, item]);
   }
   const shared = (catalog && catalog.shared) || {};
   if (sharedField && Array.isArray(shared[sharedField])) {
@@ -724,7 +729,8 @@ function equipmentItems(catalog, field, sharedField) {
 }
 
 function equipmentName(item, prefix) {
-  return prefix + " " + (item.name_cn || item.short || item.id);
+  const faction={entente:"协约国",central:"同盟国",shared:"共用"}[item.faction];
+  return prefix+" "+(item.name_cn || item.short || item.id)+(faction ? " · "+faction : "");
 }
 
 function weaponGroupPalette() {
@@ -856,7 +862,11 @@ function renderGadgetChoices() {
   }
 }
 
+const poolKeys=["faction_weapons","team1_faction","class_weight_assault","class_weight_medic",
+  "class_weight_support","class_weight_scout","prefer_antitank_gadgets","prefer_smoke_grenade"];
 function renderInfantry() {
+  document.getElementById("poolRules").replaceChildren(...poolKeys.map(key=>
+    createParamControl(app.config.rules,key,app.schema.rules[key],false)));
   const infantry = document.getElementById("infantryLoadout");
   infantry.replaceChildren();
   for (const key of ["ban_assault", "ban_medic", "ban_support", "ban_scout", "banned_weapons", "banned_gadgets"]) {
@@ -1143,7 +1153,9 @@ function createParamControl(targetObj, key, spec, disabled) {
       } else if (key === "contact_mode") {
         btn.textContent = choice === "fast" ? "快速 (0.8 / 0.4s)" : "原版 (5.0 / 2.25s)";
       } else if (key === "prefer_vcache_or_pcores") {
-        btn.textContent = {auto: "自动", force: "强制优选", all: "全部核心", off: "关闭"}[choice];
+        btn.textContent = {auto: "自动", soft: "软优选", force: "强制优选", all: "全部核心（旧版）", off: "关闭"}[choice];
+      } else if (key === "faction_weapons" || key === "team1_faction") {
+        btn.textContent = {off:"关闭", loose:"宽松", strict:"严格", entente:"协约国", central:"同盟国"}[choice];
       } else {
         btn.textContent = String(choice);
       }
@@ -1419,7 +1431,7 @@ function renderSpotAndModTab() {
   const rulesList = document.createElement("div");
   rulesList.className = "param-list";
   for (const [key, spec] of Object.entries(app.schema.rules)) {
-    if (COMBAT_SIGHT_KEYS.includes(key) || key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
+    if (COMBAT_SIGHT_KEYS.includes(key) || poolKeys.includes(key) || key.startsWith("ban_") || key === "banned_weapons" || key === "banned_gadgets") continue;
     rulesList.appendChild(createParamControl(app.config.rules, key, spec, false));
   }
   rulesCard.appendChild(rulesList);
@@ -1447,6 +1459,13 @@ function renderSpotAndModTab() {
   performance.replaceChildren(...Object.entries(app.schema.performance).map(([key, spec]) =>
     createParamControl(app.config.performance, key, spec, false)));
 
+  const hint=document.createElement("p");
+  hint.className="muted";
+  const t=app.inspectData?.patch_log?.topology;
+  hint.textContent=t ? `上次启动：L3 缓存 ${t.l3_top} / ${t.l3_next} MB，${t.tiers} 个能效层级；`+
+    (t.applied==="1" ? `${t.requested} 已选择 ${t.cores} 个物理核心 / ${t.threads} 个逻辑处理器。` : "未改变核心选择。") :
+    "读取游戏目录后，这里会显示代理最近一次启动识别的 CPU 拓扑。";
+  performance.append(hint);
   renderOperationsCard();
 
   // 3. Mod config card
@@ -1496,6 +1515,21 @@ function renderSpotAndModTab() {
     schedulePreview();
   });
   list.appendChild(botsRow);
+
+  for (const [key,label] of [["MaxVehicleCrewPerTeam","每队载具乘员上限"],["UnlockAll","玩家装备全解锁"]]) {
+    const row=document.createElement("label");
+    row.className="param-row param-inline";
+    row.textContent=label+" ";
+    const v=app.config.mod_config[key];
+    const field=document.createElement(key==="UnlockAll" ? "select" : "input");
+    if (key==="UnlockAll") {
+      for (const [value,name] of [["","保留原值"],["1","开启"],["0","关闭"]]) field.add(new Option(name,value));
+    } else { field.type="number"; field.min=0; field.max=255; field.placeholder="留空保留"; }
+    field.value=v==null ? "" : String(Number(v));
+    field.onchange=()=>{app.config.mod_config[key]=field.value==="" ? null :
+      key==="UnlockAll" ? field.value==="1" : Number(field.value); stageGameplay(); schedulePreview();};
+    row.append(field); list.append(row);
+  }
 
   // mode selector
   const modeRow = document.createElement("div");
@@ -1721,6 +1755,127 @@ function renderProxyDeployOption() {
 }
 
 /* ---------- Rendering: Presets ---------- */
+const airClaims = ["fighter","attack_plane","bomber","heavy_bomber","coastal_airship"];
+const vehicleSwitches = ["Vehicles","VehicleDeploy","VehicleDrive","Aircraft","AircraftCombat","Cavalry","Behemoths","WaterTransport","AutoBoard"];
+const quickRules = {
+  trip: {label:"禁绊雷", ids:["U_TripWireBomb","U_TripWireGas","U_TripWireBurn"]},
+  mortar: {label:"禁迫击炮", ids:["Mortar"], switches:["Mortars"],
+           set:{"mortar_enabled":false,"modules.mortar_nerf.enabled":true,"modules.mortar_nerf.team_limit":0}},
+  aa: {label:"禁防空炮", claims:["stationary_aa"]},
+  air: {label:"禁飞机", switches:["Aircraft","AircraftCombat"], claims:airClaims},
+  foot: {label:"纯步兵", switches:vehicleSwitches, allClaims:true},
+};
+let quickOwner, quickPrevious = {}, chosenScenario = "";
+function quickFields(config, rule) {
+  const fields = {...rule.set};
+  for (const key of rule.switches || []) fields["mod_config.bots_switches."+key]=false;
+  for (const key of rule.allClaims ? Object.keys(config.vehicle_claims) : rule.claims || [])
+    fields["vehicle_claims."+key]=0;
+  return fields;
+}
+function quickTarget(config, path) {
+  const parts=path.split("."), key=parts.pop();
+  return [parts.reduce((obj,part)=>obj[part], config),key];
+}
+function quickActive(config, rule) {
+  const ids=config.rules.banned_gadgets.toLowerCase().split(",").map(x=>x.trim());
+  return (rule.ids || []).every(id=>ids.includes(id.toLowerCase())) &&
+    Object.entries(quickFields(config,rule)).every(([path,value])=>{
+      const [obj,key]=quickTarget(config,path); return obj[key]===value;
+    });
+}
+function setQuickRule(config,id,on,base) {
+  if (quickOwner!==config) { quickOwner=config; quickPrevious={}; }
+  const rule=quickRules[id], previous=quickPrevious[id] || {};
+  for (const [path,value] of Object.entries(quickFields(config,rule))) {
+    const [obj,key]=quickTarget(config,path), [defaults,k]=quickTarget(base,path);
+    if (on) { previous[path]=obj[key]; obj[key]=value; }
+    else obj[key]=previous[path] ?? defaults[k] ?? true; // write an explicit upstream value to lift a ban
+  }
+  let ids=config.rules.banned_gadgets.split(",").map(s=>s.trim()).filter(Boolean);
+  for (const item of rule.ids || []) {
+    const has=ids.some(s=>s.toLowerCase()===item.toLowerCase());
+    if (on) { previous[item]=has; if (!has) ids.push(item); }
+    else if (!previous[item]) ids=ids.filter(s=>s.toLowerCase()!==item.toLowerCase());
+  }
+  config.rules.banned_gadgets=ids.join(",");
+  config.rules.upstream_only=false;
+  if (on) quickPrevious[id]=previous; else delete quickPrevious[id];
+}
+function stageGameplay() {
+  document.getElementById("chkWriteModConfig").checked=true;
+  chosenScenario="";
+}
+function editNames(text) {
+  const seen=new Set(), names=[];
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    const name=line.trim(), key=name.toLowerCase();
+    if (name && !seen.has(key)) { names.push(name); seen.add(key); }
+  }
+  app.config.bot_names=names;
+  document.getElementById("nameCount").textContent=names.length ? `去重后 ${names.length} 个名字` : "使用自动组合呼号";
+  schedulePreview();
+}
+function renderHome() {
+  const home=document.getElementById("homeScenarios");
+  if (!home || !app.config?.vehicle_claims) return;
+  home.replaceChildren();
+  for (const p of app.presets.filter(p=>p.builtin)) {
+    const button=document.createElement("button");
+    button.type="button"; button.className="btn btn-secondary scenario-button";
+    button.setAttribute("aria-pressed", String(chosenScenario===p.id));
+    const title=document.createElement("strong"), desc=document.createElement("small");
+    title.textContent=p.name; desc.textContent=p.description;
+    button.append(title,desc); button.onclick=()=>applyPresetById(p.id); home.append(button);
+  }
+  const wrap=document.getElementById("quickRules"); wrap.replaceChildren();
+  const foot=quickActive(app.config, quickRules.foot);
+  for (const [id,rule] of Object.entries(quickRules)) {
+    const label=document.createElement("label"), input=document.createElement("input");
+    input.type="checkbox"; input.checked=quickActive(app.config,rule);
+    input.disabled=foot && (id==="aa" || id==="air");
+    input.onchange=()=>{
+      setQuickRule(app.config,id,input.checked,app.schema.default_config);
+      stageGameplay(); renderAllControls(); schedulePreview();
+    };
+    label.append(input,document.createTextNode(rule.label)); wrap.append(label);
+  }
+  document.getElementById("quickRulesHint").textContent=app.config.rules.upstream_only ?
+    "当前只加载原版模组。选择其他场景或服规可重新启用补丁。" :
+    foot ? "纯步兵已禁用载具和固定炮位。" : "只调整所选服规，保留其他禁用清单。";
+  const mod=app.config.mod_config, aim=document.getElementById("homeAim"), value=document.getElementById("homeAimValue");
+  aim.value=mod.AimErrorPercent ?? 100;
+  value.textContent=mod.AimErrorPercent===null ? "保留原值" : aim.value+"%";
+  aim.oninput=()=>{ mod.AimErrorPercent=Number(aim.value); value.textContent=aim.value+"%";
+    app.config.rules.upstream_only=false; stageGameplay(); schedulePreview(); };
+  const enabled=document.getElementById("homeNamesEnabled");
+  enabled.checked=app.config.rules.random_bot_names;
+  enabled.onchange=()=>{app.config.rules.random_bot_names=enabled.checked; renderAllControls(); schedulePreview();};
+  const box=document.getElementById("homeNames");
+  box.value=(app.config.bot_names || []).join("\n");
+  box.oninput=()=>editNames(box.value);
+  box.onblur=()=>{box.value=(app.config.bot_names || []).join("\n");};
+  document.getElementById("nameCount").textContent=app.config.bot_names?.length ?
+    `${app.config.bot_names.length} 个名字` : "未指定名单时使用自动组合呼号";
+  const use=text=>{app.config.rules.random_bot_names=true; editNames(text); renderAllControls();};
+  document.getElementById("useBuiltinNames").onclick=async()=>{
+    try { use((await api("GET","/api/names")).names.join("\n")); } catch(err) { toast(err.message,"danger"); }
+  };
+  document.getElementById("importNames").onchange=async e=>{
+    const file=e.target.files[0]; if (!file) return;
+    if (/^config\.txt(?:\.|$)/i.test(file.name)) {
+      e.target.value=""; toast("不能把原模组配置或其备份用作人机名单。","danger"); return;
+    }
+    try {
+      const bytes=await file.arrayBuffer(); let text;
+      try { text=new TextDecoder("utf-8",{fatal:true}).decode(bytes); }
+      catch { text=new TextDecoder("gbk",{fatal:true}).decode(bytes); }
+      use(text);
+    } catch { toast("无法读取名单，请使用 UTF-8 或 GBK 文本。","danger"); }
+    e.target.value="";
+  };
+}
+
 function renderPresets() {
   // Quick dropdown
   const sel = document.getElementById("quickPresetSelect");
@@ -1769,7 +1924,10 @@ function renderPresets() {
 function applyPresetById(id) {
   const preset = app.presets.find((p) => p.id === id);
   if (!preset) return;
+  const names=app.config.bot_names;
   app.config = deepClone(preset.config);
+  if (app.config.bot_names==null) app.config.bot_names=names;
+  if (preset.builtin) { stageGameplay(); chosenScenario=id; }
   renderAllControls();
   schedulePreview();
   toast(`已套用预设「${preset.name}」`);
@@ -2096,6 +2254,7 @@ function renderLogVerification(res) {
 }
 
 function renderAllControls() {
+  renderHome();
   renderInfantry();
   renderWeaponMatrix();
   renderAllModuleGrids();
@@ -2259,6 +2418,7 @@ async function inspectGameDir(dir, { readExisting = false, notify = true } = {})
     input.value = data.game_dir;
     showTarget(data.game_dir);
     app.inspectData = data;
+    if (app.config && app.schema) renderSpotAndModTab();
     if (changedDir) app.launchOptions = null;
     app.eliteNotice = "";
     renderGameInspection();

@@ -32,7 +32,8 @@ GUI_FILES = (
     "gui/release_version.py", "gui/elite_resources.py", "gui/launch_gui.bat", "gui/launch_gui.ps1",
     "gui/static/index.html", "gui/static/app.js", "gui/static/styles.css", "gui/presets/v34_default.json",
     "gui/presets/no_mortar_infantry.json", "gui/presets/vanilla_conservative.json",
-    "gui/presets/intense_battlefield.json", "tools/verify_runtime_log.py",
+    "gui/presets/intense_battlefield.json", "gui/presets/training_range.json", "gui/presets/stock_gameplay.json",
+    "gui/data/multiplayer_names.txt", "tools/verify_runtime_log.py",
 )
 CONQUEST_PLUGIN = "Frosty/Plugins/BF1ConquestScore.dll"
 ELITE_PLUGIN = "Frosty/Plugins/BF1EliteDeploy.dll"

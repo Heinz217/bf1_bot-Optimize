@@ -174,11 +174,29 @@ static void check_roster(Addr mod,bool enabled) {
 
 int main(int argc,char **argv) {
   assert(argc==2);
+  WCHAR dir[MAX_PATH];
+  assert(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"bnp",0,g_namespath));
+  FILE *pool=_wfopen(g_namespath,L"wb");
+  assert(pool);
+  fputs("\xef\xbb\xbfNorthRelay\r\nnorthrelay\nSlateFinch\n\n"
+        "\xe6\x98\x9f\xe5\x87\xa1\n012345678901234567890123\n",pool);
+  fclose(pool);
   for (unsigned enabled=0;enabled<=1;++enabled) {
     Addr mod=prepare_image(argv[1]);
     configure(mod,enabled);
     bind_game(mod);
     check_roster(mod,enabled!=0);
+    if (enabled) {
+      assert(name_count==3);
+      char first[24],next[24];
+      bot_display_name(first,sizeof first,"BF1Bot_%02u",1);
+      assert(!strcmp(first,"NorthRelay") || !strcmp(first,"SlateFinch") || !strcmp(first,"\xe6\x98\x9f\xe5\x87\xa1"));
+      ++AT(unsigned,mod,MOD_GENERATION);
+      bot_display_name(next,sizeof next,"BF1Bot_%02u",1);
+      assert(strcmp(first,next));
+      assert(DeleteFileW(g_namespath)); load_bot_names(g_namespath);
+      assert(!name_count && bot_names[254][0]);
+    }
     assert(VirtualFree((void *)spot_game,0,MEM_RELEASE));
     assert(VirtualFree((void *)mod,0,MEM_RELEASE));
   }

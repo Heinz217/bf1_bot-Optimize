@@ -336,7 +336,7 @@ select:focus {
 .sidebar {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  gap: 10px;
   background: var(--bg-1);
   border-right: 1px solid var(--border);
   padding: 14px 10px;
@@ -431,7 +431,7 @@ select:focus {
 .sidebar-footer {
   padding: 12px 10px 4px;
   border-top: 1px solid var(--border);
-  margin-top: 12px;
+  margin-top: auto;
 }
 
 .mini-meter-head {
@@ -1627,4 +1627,33 @@ input[type="range"]:disabled {
   border: 0;
   border-top: 1px solid var(--border);
   margin: 14px 0;
+}
+
+.scenario-grid, .quick-rules { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(200px,100%),1fr)); }
+.scenario-button { text-align: left; height: auto; align-items: flex-start; flex-direction: column; white-space: normal; padding: 14px; }
+.scenario-button small { font-size: .86rem; line-height: 1.45; font-weight: 400; }
+.scenario-button[aria-pressed="true"] { border-color: var(--accent, #ebb656); }
+.quick-rules label { display: flex; gap: 8px; align-items: center; padding: 6px 0; cursor: pointer; }
+.aim-scale, #homeNames { width: 100%; }
+.aim-ticks { position: relative; display: flex; justify-content: space-between; margin: 6px 0; }
+.aim-ticks span:nth-child(2) { position: absolute; left: 25%; transform: translateX(-50%); }
+#homeNames { display: block; resize: vertical; margin: 8px 0; }
+.name-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+
+@media (min-width: 1081px) {
+  .scenario-grid { grid-template-columns: repeat(3, minmax(0,1fr)); }
+  .quick-rules { grid-template-columns: repeat(5, minmax(0,1fr)); }
+}
+
+@media (max-width: 640px) {
+  .topbar { position: static; padding: 10px 12px; gap: 8px; }
+  .topbar-presets { display: none; }
+  .topbar-actions { gap: 6px; justify-content: flex-start; }
+  .topbar-actions .target-hint { display: none; }
+  .workspace { grid-template-columns: minmax(0,1fr); }
+  .sidebar { min-width: 0; padding: 8px 10px; }
+  .nav-list { flex-wrap: nowrap; overflow-x: auto; }
+  .nav-item { flex: 0 0 auto; padding: 7px 10px; }
+  .content { padding: 16px 12px 28px; }
+  .quick-rules { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }

@@ -155,7 +155,7 @@ def main():
                 r"(?i)([a-z]:[\\/](?:users|documents and settings|steamlibrary|msys64)[\\/]|[\w.+-]+@[\w-]+(?:\.[\w-]+)+)"
             )
             for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
-                text = data.decode(encoding, errors="ignore")
+                text = data.decode(encoding, errors="replace")
                 assert not re.search(leak_pattern, text), member.filename
         z.extractall(root)
         unpacked = root / package

@@ -142,6 +142,15 @@ int main(int argc,char **argv) {
   assert(gameplay_install(repair_mod,1,&path_step_hook,1,"path-test"));
   int spread_peak=run_batch();
   assert(path_reduced_steps && spread_peak<stock_peak);
+  assert(perf_drain().calls[PERF_PATH]>0);
+  AT(uint64_t,repair_mod,MOD_TICK)=400;
+  ++AT(unsigned,repair_mod,MOD_GENERATION);
+  for (unsigned i=0;i<BOTS;i++) {
+    new_search(&jobs[i],CELLS-1,400);
+    assert(poll_route(jobs[i].route)==0);
+    int expanded=AT(int,jobs[i].query,0x38);
+    if (i>=7) assert(expanded>0 && expanded<=2*PATH_CLOCK_NODES);
+  }
 
   int isolated=mixed_route_ticks(0,0);
   int mixed=mixed_route_ticks(12,1);

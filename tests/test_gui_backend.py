@@ -596,8 +596,8 @@ class CompilerTests(unittest.TestCase):
 
     def test_cpu_and_elite_settings_deploy_and_rollback(self):
         key = "prefer_vcache_or_pcores"
-        self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "force", "all", "off"])
-        for mode in ("auto", "force", "all", "off"):
+        self.assertEqual(engine.get_schema()["performance"][key]["choices"], ["auto", "soft", "force", "all", "off"])
+        for mode in ("auto", "soft", "force", "all", "off"):
             with self.subTest(mode=mode):
                 self.round_trip({"performance": {key: mode, "spread_infantry_path_work": mode == "auto"}})
         self.assertFalse(engine.preview_config({"performance": {key: "high"}})["valid"])
@@ -923,10 +923,10 @@ class CompilerTests(unittest.TestCase):
 
     def test_bot_switch_list_matches_the_module_key_table(self):
         # Every name below has a direct code reference in the decrypted AI module.
-        expected = ("Loadout", "Spawn", "Simulate", "Navigate", "Combat", "Support", "Grenades",
-                    "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
-                    "Cavalry", "WaterTransport", "Mortars", "Behemoths", "RandomClassRanks",
-                    "GeometryProbe", "VehicleProbe", "BayonetCharge", "DefenderCounterattack")
+        expected = ("Combat", "Grenades", "Mortars", "BayonetCharge", "Support", "ArmorResponse",
+                    "DefenderCounterattack", "Vehicles", "VehicleDeploy", "VehicleDrive", "Aircraft", "AircraftCombat",
+                    "Cavalry", "Behemoths", "WaterTransport", "Squad", "AutoBoard", "Navigate", "Traverse",
+                    "SwimAssault", "MajorRoutes")
         self.assertEqual(engine.BOT_SWITCHES, expected)
         self.assertEqual(engine.BOT_COUNT_KEY, "Count")
         schema = engine.get_schema()["mod_config"]["bots_switches"]
@@ -1062,10 +1062,11 @@ class CompilerTests(unittest.TestCase):
             if preset["builtin"]:
                 with self.subTest(preset=preset["id"]):
                     result = self.round_trip(preset["config"])
-                    self.assertTrue(result["config"]["modules"]["vault_optimization"]["enabled"])
+                    self.assertEqual(result["config"]["modules"]["vault_optimization"]["enabled"], preset["id"] != "stock_gameplay")
         default = next(preset for preset in presets if preset["id"] == "v34_default")
         self.assertEqual(default["name"], "推荐全开（默认）")
-        self.assertEqual(default["config"], engine.default_config())
+        self.assertEqual(default["config"] | {"mod_config": engine.default_config()["mod_config"]}, engine.default_config())
+        self.assertEqual(default["config"]["mod_config"]["AimErrorPercent"], 100)
         self.assertTrue(default["config"]["spot"]["enable_auto_spot"])
 
     def test_weapon_registry_discovery_round_trip_and_dependencies(self):
@@ -1107,7 +1108,7 @@ spot_target_cooldown_ms = 999999999999999999
 
     def test_mod_config_writes_the_keys_the_module_reads(self):
         # The AI module reads [Bots] Count; a root "bots=" line is only a migration hint.
-        self.assertEqual(engine.parse_mod_config("bots=63\r\n[Bots]\r\nSupport=1\r\n")["bots"], 63)
+        self.assertEqual(engine.parse_mod_config("bots=63\r\n[Bots]\r\nSupport=1\r\n")["bots"], None)
         self.assertEqual(engine.parse_mod_config("[Bots]\r\nCount=7\r\n")["bots"], 7)
         self.assertIsNone(engine.parse_mod_config("[Bots]\r\nSupport=1\r\n")["bots"])
         old = "\ufeff; intro\r\n BoTs = 90  # legacy, ignored by the module\r\nopaque?\r\n[Bots]\r\nCount=12\r\nSupport=off\r\nCustom=1\r\n[Other]\r\nbots=17"
@@ -1198,7 +1199,7 @@ class GameDirectoryTests(unittest.TestCase):
             self.assertEqual(state["backups"], engine.list_backups(root))
             backup = root / engine.BACKUP_ROOT / result["backup_id"]
             for name, data in prior.items():
-                self.assertEqual((backup / name).read_bytes(), data)
+                self.assertEqual(engine._backup_file(backup, name, True).read_bytes(), data)
             engine.rollback_backup(root, result["backup_id"])
             for name, data in (prior | protected).items():
                 self.assertEqual((root / name).read_bytes(), data)
@@ -1626,10 +1627,10 @@ with patch.object(server.os, 'startfile', side_effect=AssertionError('duplicate 
         self.assertEqual((vault["title"], vault["default_enabled"], vault["patch_count"]), ("翻越阈值优化", True, 10))
         self.assertEqual(len(vault["parameters"]), 7)
         self.assertIsNone(self.request("GET", "/api/state")["game_dir"])
-        self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), 4)
+        self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), len(engine.BUILTINS))
         item = self.request("POST", "/api/presets", {"name": "测试", "description": "Custom", "config": {}}, status=201)
         self.assertFalse(item["builtin"])
-        self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), 5)
+        self.assertEqual(len(self.request("GET", "/api/presets")["presets"]), len(engine.BUILTINS)+1)
         self.request("DELETE", f"/api/presets/{item['id']}")
         self.request("DELETE", "/api/presets/v34_default", status=400)
         preview = self.request("POST", "/api/preview", {"config": {}})

@@ -846,6 +846,44 @@ static void test_infantry_loadout(void) {
   assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)==1);
   FIELD(Addr,secondary,0x10)=(Addr)"Gameplay/Weapons/SideArms/LugerP08/U_LugerP08";
   assert(verify_infantry_weapons((Addr)rows,(Addr)(rows+sizeof(rows)),4,1));
+  weapon_count=gadget_count=0; banned_classes=0; weighted_classes=true;
+  class_weights[0]=0; class_weights[1]=15; class_weights[2]=85; class_weights[3]=0;
+  unsigned counts[4]={0};
+  for (unsigned i=0;i<100;i++) ++counts[weighted_class((Addr)(table+1),4,0,i)];
+  assert(counts[0]==0 && counts[1]==15 && counts[2]==85 && counts[3]==0);
+  assert(weighted_class((Addr)(table+1),4,2,0)==2);
+  assert(weighted_class((Addr)(table+1),4,6,0)==UINT32_MAX);
+  faction_mode=2; team1_side=ENTENTE; smoke_chance=100; prefer_at=true;
+  const char *mp="X/MP18/U_MP18_Trench", *colt="X/M1911/U_M1911", *shared="X/MauserC96/U_MauserC96";
+  for (unsigned team=1;team<=2;team++) {
+    FIELD(unsigned,ally,0x1c34)=team;
+    assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)<4);
+    assert(bot_weapon_blocked(mp,0,0)==(team==1) && bot_weapon_blocked(colt,1,0)==(team==2));
+    assert(!bot_weapon_blocked(shared,1,0) && bot_weapon_blocked("X/Missing/U_Missing",0,0));
+  }
+  team1_side=CENTRAL;
+  assert(bot_infantry_class((Addr)ally,4,(Addr)kit_data,2)<4 && plan_side==ENTENTE && plan_smoke);
+  assert(!verify_infantry_weapons((Addr)rows,(Addr)(rows+sizeof(rows)),4,1));
+  faction_mode=1; assert(!bot_weapon_blocked(mp,0,0) && !preferred_asset(mp,0,0));
+  assert(preferred_asset(shared,1,0) && preferred_asset(colt,1,0));
+  assert(gameplay_install(p1_mod,1,crate_hooks,CRATE_NHOOK,"test_loadout_preferences"));
+  STUB(p1_mod,0xf6a3b,frame_yes); STUB(p1_mod,0xf6be0,frame_yes); STUB(p1_mod,0xf6d64,frame_no);
+  STUB(p1_mod,entry+5,p1_mod+0xf6a33);
+  reset_frame(); frame_gpr[R12]=2; frame_gpr[R10]=0;
+  assert(run(entry) && (unsigned)frame_gpr[R14]==UINT32_MAX);
+  frame_gpr[R10]=1; assert(run(entry) && frame_gpr[R14]==0);
+  STUB(p1_mod,entry+5,p1_mod+0xf6bd3);
+  frame_gpr[R14]=UINT32_MAX; frame_gpr[R10]=0;
+  for (unsigned i=0;i<5;i++) {
+    const char *id[]={"U_BreechGun","U_ATGrenade","U_Dynamite","U_ATMine","U_BreechGun_Flak"};
+    snprintf((char *)(bp+0x540),128,"G/Tools/%s",id[i]);
+    assert(run(entry)==(i!=4));
+  }
+  frame_gpr[R12]=6; strcpy((char *)(bp+0x540),"G/Smoke/U_SmokeGrenade");
+  assert(run(entry) && prefer_slot(6,0));
+  plan_smoke=false; assert(!prefer_slot(6,0));
+  plan_is_bot=false; assert(!prefer_slot(2,0) && !bot_weapon_blocked(mp,0,0));
+  puts("PASS weighted/native class, team remap, strict vs loose, AT/smoke extra pass and human exclusion");
   puts("PASS native infantry class planning and both weapon slots; vehicle kits and gadgets keep their stock selection");
 }
 

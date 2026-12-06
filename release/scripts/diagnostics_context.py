@@ -38,7 +38,7 @@ PACKAGE_COMPONENTS = (
 )
 GAME_COMPONENTS = (
     "BF1OFFLINE.exe", "bf1.exe", "dinput8.dll", "bf1bot.dll", "2042LSX.dll", "navigation.bf1pack",
-    "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", "config.txt", "MapList.txt",
+    "bf1bot_patches.txt", "bf1bot_spot.ini", "bf1bot_tweaks.ini", "MapList.txt",
     "bf1bot_patch_version.txt", "Patch/layout.toc", "Data/layout.toc", "Patch/initfs_win32",
 )
 PROFILES = ("BF1Bot-Elite-AI", "BF1Bot-Elite-Player", "BF1Bot-Elite-Both", "BF1Bot-Elite-AI-PostSpawn",

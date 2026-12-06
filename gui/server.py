@@ -45,7 +45,7 @@ CLIENT_MAX_JSON = 16 * 1024
 CLIENT_FIELDS = ("kind", "message", "source", "line", "col", "stack", "tab", "action", "request_id")
 AUDIT_PATHS = frozenset({
     "/", "/api/schema", "/api/state", "/api/presets", "/api/preview", "/api/save-repo", "/api/save", "/api/conquest-target",
-    "/api/equipment", "/api/game-dir/vanilla", "/api/game-dir/import-mod", "/api/launch-options",
+    "/api/equipment", "/api/names", "/api/game-dir/vanilla", "/api/game-dir/import-mod", "/api/launch-options",
     "/api/proxy/status", "/api/logs/verify", "/api/logs/client-error", "/api/app-logs", "/api/app-logs/export",
     "/api/game/launch", "/api/game-dir/inspect", "/api/game-dir/deploy", "/api/game-dir/load", "/api/game-dir/rollback",
 })
@@ -561,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, self.server.state()
             if path == "/api/equipment":
                 return 200, engine.load_equipment_catalog()
+            if path == "/api/names":
+                return 200, {"names": engine.read_names(engine.GUI / "data" / "multiplayer_names.txt")}
             if path == "/api/launch-options":
                 return 200, self.server.launch_options()
             if path == "/api/game-dir/vanilla":

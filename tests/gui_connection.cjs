@@ -86,6 +86,26 @@ function page(serve = () => undefined, protocol = "http:") {
   };
 }
 
+test("quick rules coordinate upstream switches, claims and gadgets without erasing independent bans", () => {
+  const ui=page();
+  ui.run(`const base={rules:{banned_gadgets:"U_Dynamite,U_TripWireGas"},mortar_enabled:true,
+    modules:{mortar_nerf:{enabled:true,team_limit:4}},
+    mod_config:{bots_switches:Object.fromEntries([...vehicleSwitches,"Mortars"].map(k=>[k,null]))},
+    vehicle_claims:Object.fromEntries([...airClaims,"stationary_aa","light_tank"].map(k=>[k,100]))};
+    const cfg=JSON.parse(JSON.stringify(base)), toggle=(id,b)=>setQuickRule(cfg,id,b,base);`);
+  for (const id of ["trip","mortar","aa","air"]) {
+    ui.run('toggle("' + id + '",true)');
+    assert.equal(ui.run('quickActive(cfg,quickRules.'+id+')'),true);
+  }
+  assert.equal(ui.run("cfg.mortar_enabled || cfg.mod_config.bots_switches.Mortars"),false);
+  ui.run('toggle("foot",true);toggle("foot",false)');
+  assert.equal(ui.run("cfg.vehicle_claims.light_tank"),100);
+  assert.equal(ui.run("cfg.vehicle_claims.stationary_aa+cfg.vehicle_claims.fighter"),0);
+  ui.run('toggle("mortar",false);toggle("trip",false);toggle("aa",false);toggle("air",false)');
+  assert.equal(ui.run("cfg.rules.banned_gadgets"),"U_Dynamite,U_TripWireGas");
+  assert.equal(ui.run("cfg.mortar_enabled && cfg.mod_config.bots_switches.Aircraft && cfg.mod_config.bots_switches.Mortars"),true);
+});
+
 test("scanning an incomplete installation clears a lingering proxy overwrite choice", () => {
   const ui = page();
   const checkbox = ui.element("chkCopyProxyDll");

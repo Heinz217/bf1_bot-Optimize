@@ -1,6 +1,7 @@
 // dinput8.dll proxy loader + byte patcher for BF1BOT mod
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@ static WCHAR g_logpath[PATH_CAP];
 static WCHAR g_patchpath[PATH_CAP];
 static WCHAR g_spotpath[PATH_CAP];
 static WCHAR g_tweakpath[PATH_CAP];
+static WCHAR g_namespath[PATH_CAP];
 static WCHAR g_temp_log[PATH_CAP];
 static WCHAR g_warn_msg[1024];
 
@@ -394,7 +396,7 @@ static unsigned spot_bot_cooldown_ms = 6000, spot_target_cooldown_ms = 7500;
 static unsigned spot_max_per_sec = 6, spot_min_interval_ms = 150;
 static unsigned spot_fail_cooldown_ms = 2500, spot_mounted_interval_ms = 250;
 
-enum PerfKind { PERF_SPOT, PERF_VEHICLE, PERF_REPAIR, PERF_KINDS };
+enum PerfKind { PERF_SPOT, PERF_VEHICLE, PERF_REPAIR, PERF_PATH, PERF_KINDS };
 typedef struct {
   LONG64 ticks[PERF_KINDS];
   LONG calls[PERF_KINDS];
@@ -454,7 +456,8 @@ static void spot_flush(void) {
   HookPerf window=perf_drain();
   LONG calls=window.calls[PERF_SPOT], vcalls=window.calls[PERF_VEHICLE], rcalls=window.calls[PERF_REPAIR];
   LONG64 qpc=window.ticks[PERF_SPOT], vqpc=window.ticks[PERF_VEHICLE], rqpc=window.ticks[PERF_REPAIR];
-  if (!calls && !vcalls && !rcalls && !qpc && !vqpc && !rqpc && !window.throttled) return;
+  LONG samples=window.calls[PERF_PATH];
+  if (!calls && !vcalls && !rcalls && !samples && !qpc && !vqpc && !rqpc && !window.throttled) return;
   if (calls && __atomic_load_n(&spot_engine, __ATOMIC_ACQUIRE) == 1) {
     unsigned c[SPOT_TYPES];
     for (unsigned i = 0; i < SPOT_TYPES; ++i)
@@ -471,8 +474,9 @@ static void spot_flush(void) {
   double vus = freq ? (double)vqpc * 1000000.0 / freq : 0.0;
   double rus = freq ? (double)rqpc * 1000000.0 / freq : 0.0;
   plog("perf_stats spot_calls=%ld spot_native=%ld spot_fail_cd=%ld spot_throttled=%ld spot_us=%.0f "
-       "veh_calls=%ld veh_us=%.0f v35_calls=%ld v35_us=%.0f",
-       calls, native, fails, throttled, us, vcalls, vus, rcalls, rus);
+       "veh_calls=%ld veh_us=%.0f v35_calls=%ld v35_us=%.0f path_samples=%ld path_mean_us=%.2f",
+       calls, native, fails, throttled, us, vcalls, vus, rcalls, rus,samples,
+       freq && samples ? window.ticks[PERF_PATH]*1000000.0/freq/samples : 0.0);
 }
 
 static unsigned spot_ini_uint(const WCHAR *ini, const WCHAR *key, unsigned fallback,
@@ -1326,10 +1330,17 @@ static int infantry_path_step(Addr query, int nodes, double milliseconds, uint64
     double share=2.4*PATH_CLOCK_NODES/demand;
     if (share<0.25) share=0.25;
     if (share<budget) budget=share;
+    /* Native time checks are 32 pops apart. Bound a busy young search to
+       two such blocks; a pending search retains its heap for next tick. */
+    if (budget<milliseconds && demand>=8*PATH_CLOCK_NODES && nodes>2*PATH_CLOCK_NODES)
+      nodes=2*PATH_CLOCK_NODES;
   }
   InterlockedIncrement(budget<milliseconds ? &path_reduced_steps : &path_full_steps);
   typedef int (*NativeStep)(Addr,int,double);
+  static _Thread_local unsigned sequence;
+  LONG64 sample=(++sequence&15u)==0 ? spot_enter() : 0;
   int state=((NativeStep)(repair_mod+0x120e0))(query,nodes,budget);
+  if (sample) perf_exit(sample,PERF_PATH);
   unsigned units=PATH_CLOCK_NODES;
   if (state==1 && started==tick) {
     /* Native A* checks elapsed time every 32 heap pops. On success the
@@ -2429,6 +2440,37 @@ static void repair_repush(unsigned bot, unsigned native_try, const SpotVec *pos,
 }
 
 static void observe_vehicle_claims(ULONGLONG now);
+typedef struct { LONG64 sum,peak; unsigned count,over50; } TickLatency;
+static TickLatency tick_latency;
+static LARGE_INTEGER tick_hz;
+static SRWLOCK tick_lock=SRWLOCK_INIT;
+static void record_tick_latency(uint64_t tick,unsigned generation,LONG64 now,LONG64 hz) {
+  static uint64_t previous;
+  static unsigned map;
+  static LONG64 last;
+  if (!TryAcquireSRWLockExclusive(&tick_lock)) return;
+  if (tick!=previous || generation!=map) {
+    if (last && generation==map && tick==previous+1 && now>last) {
+      LONG64 elapsed=now-last;
+      ++tick_latency.count;
+      tick_latency.sum+=elapsed;
+      if (elapsed>tick_latency.peak) tick_latency.peak=elapsed;
+      tick_latency.over50+=elapsed>hz/20;
+    }
+    previous=tick; map=generation; last=now;
+  }
+  ReleaseSRWLockExclusive(&tick_lock);
+}
+static void tick_latency_summary(void) {
+  AcquireSRWLockExclusive(&tick_lock);
+  TickLatency window=tick_latency;
+  tick_latency=(TickLatency){0};
+  ReleaseSRWLockExclusive(&tick_lock);
+  LARGE_INTEGER hz;
+  if (window.count && QueryPerformanceFrequency(&hz))
+    plog("ai_tick_interval samples=%u mean_ms=%.2f max_ms=%.2f over_50ms=%u",window.count,
+         1000.0*window.sum/hz.QuadPart/window.count,1000.0*window.peak/hz.QuadPart,window.over50);
+}
 #include "player_priority.inc"
 static bool is_bl9(const char *model);
 /* Read strict decimal integers with the same optional quotes and trailing
@@ -2462,7 +2504,9 @@ static unsigned profile_uint_setting(const WCHAR *ini,const WCHAR *section,const
 #include "combat_sight.inc"
 
 static float soldier_damage_scale = 1.0f;
+static float damage_dealt=1, damage_taken=1, damage_bots=1;
 static bool soldier_damage_active;
+static Addr observer_damage_player(int victim,Addr body);
 
 static unsigned soldier_damage_percent(const WCHAR *ini) {
   WCHAR value[32], *end;
@@ -2476,25 +2520,48 @@ static unsigned soldier_damage_percent(const WCHAR *ini) {
 
 /* The native damage wrapper owns an aligned 0xd0-byte stack record. It may
    already contain the engine-facing flags and attribution for this hit. */
-static const BYTE *scale_soldier_hit(const BYTE *hit, BYTE *local) {
+static const BYTE *scale_soldier_hit(const BYTE *hit, BYTE *local, const BYTE *frame) {
+  float scale=soldier_damage_scale;
+  int attacker, victim;
+  memcpy(&attacker,frame+0xc0,4);
+  memcpy(&victim,frame+0x98,4);
+  if (attacker>=0 && victim>=0) scale*=damage_bots;
+  if (attacker<0 && damage_dealt!=1) {
+    Addr player;
+    memcpy(&player,frame+0xc8,sizeof(player));
+    if (local_identity(player)) scale*=damage_dealt;
+  }
+  if (victim<0 && damage_taken!=1) {
+    Addr body;
+    memcpy(&body,frame+0xe0,sizeof(body));
+    if (observer_damage_player(victim,body)) scale*=damage_taken;
+  }
+  if (scale==1) return hit;
   if (hit!=local && (!hit || !read_exact(hit,local,0xc6))) return hit;
   float amount;
   memcpy(&amount,local+0x88,sizeof(amount));
   if (!(amount>0) || !isfinite(amount)) return hit;
-  float scaled=amount*soldier_damage_scale;
+  float scaled=amount*scale;
   if (!isfinite(scaled) || scaled==amount) return hit;
   memcpy(local+0x88,&scaled,sizeof(scaled));
   return local;
 }
 
-static unsigned name_offset, name_step;
+static char bot_names[255][24];
+static unsigned name_count, name_seed;
 static bool names_active, crate_active;
 
 static int is_ammo_crate(const char *asset_path) {
   return strstr(asset_path,"AmmoCrate") != NULL;
 }
 
-static int bot_display_name(char *out, size_t size, const char *format, unsigned number) {
+static void add_bot_name(const char *name, unsigned *count) {
+  for (unsigned i=0;i<*count;++i)
+    if (!_stricmp(name,bot_names[i])) return;
+  strcpy(bot_names[(*count)++],name);
+}
+
+static void load_bot_names(const WCHAR *path) {
   static const char *const prefix[] = {
     "Amber","Arctic","Ash","Birch","Blue","Copper","Dusk","Flint",
     "Frost","Gold","Grey","Iron","Jade","Red","Silver","Slate"
@@ -2503,10 +2570,56 @@ static int bot_display_name(char *out, size_t size, const char *format, unsigned
     "Badger","Bear","Crane","Crow","Falcon","Finch","Fox","Hare",
     "Hawk","Heron","Lark","Lynx","Otter","Owl","Raven","Wolf"
   };
-  if (number == 0 || number > 255) return snprintf(out,size,format,number);
-  /* An odd step permutes all 256 combinations without repeating a callsign. */
-  unsigned slot = (name_offset + name_step * (number - 1)) & 255u;
-  return snprintf(out,size,"%s%s",prefix[slot >> 4],suffix[slot & 15]);
+  unsigned count=0;
+  FILE *file=_wfopen(path,L"rb");
+  if (file) {
+    char line[128];
+    bool first=true;
+    while (count<255 && fgets(line,sizeof line,file)) {
+      char *start=line;
+      if (first && !strncmp(start,"\xef\xbb\xbf",3)) start+=3;
+      first=false;
+      if (!strchr(start,'\n') && !feof(file)) {
+        int ch; do { ch=fgetc(file); } while (ch!=EOF && ch!='\n');
+        continue;
+      }
+      start+=strspn(start," \t");
+      size_t n=strlen(start);
+      while (n && strchr(" \t\r\n",start[n-1])) start[--n]=0;
+      if (n==0 || n>23) continue;
+      bool clean=true;
+      for (size_t i=0;i<n;i++) if ((BYTE)start[i]<32 || start[i]==127) clean=false;
+      if (clean && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,start,(int)n,NULL,0))
+        add_bot_name(start,&count);
+    }
+    fclose(file);
+  }
+  name_count=count;
+  for (unsigned i=0;count<255 && i<256;i++) {
+    char fallback[24];
+    unsigned slot=(name_seed+((name_seed>>8)|1u)*i)&255;
+    snprintf(fallback,sizeof fallback,"%s%s",prefix[slot>>4],suffix[slot&15]);
+    add_bot_name(fallback,&count);
+  }
+}
+
+static unsigned name_slot(unsigned i,unsigned count,unsigned generation) {
+  unsigned step=(name_seed>>8)%count+1;
+  for (;;) {
+    unsigned a=count,b=step;
+    while (b) { unsigned r=a%b; a=b; b=r; }
+    if (a==1) break;
+    ++step;
+  }
+  return (name_seed%count+generation%count+i*step)%count;
+}
+
+static int bot_display_name(char *out, size_t size, const char *format, unsigned number) {
+  if (!number || number>255) return snprintf(out,size,format,number);
+  unsigned g=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
+  unsigned slot=number<=name_count ? name_slot(number-1,name_count,g) :
+    name_count+name_slot(number-1-name_count,255-name_count,g);
+  return snprintf(out,size,"%s",bot_names[slot]);
 }
 
 /* The stock creator reads the server identity back after registration. Preserve
@@ -2522,7 +2635,7 @@ static BotIdentity *bot_name_readback(BotIdentity *dest, const BotIdentity *play
     bot_display_name(expected,sizeof(expected),"BF1Bot_%02u",(unsigned)number);
     bool ok=strncmp(seen->name,expected,sizeof(seen->name))==0;
     if (InterlockedIncrement(ok ? &name_matches : &name_misses)<=3)
-      plog("bot_name_readback slot=%u expected=%s matched=%u",(unsigned)number,expected,(unsigned)ok);
+      plog("bot_name_readback slot=%u matched=%u",(unsigned)number,(unsigned)ok);
   }
   return seen;
 }
@@ -2890,8 +3003,8 @@ static GameplayHook bl9_hooks[] = {
 #define BL9_NHOOK (sizeof(bl9_hooks)/sizeof(*bl9_hooks))
 
 static GameplayHook crate_hooks[] = {
- {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),0,{0xf6a3b},{0}},
- {0xf6bd3,7,1,"\x45\x85\xf6\x75\x08\x84\xc0",R2_VENEER(crate_filter),(Addr)is_ammo_crate,{0xf6be0,0xf6d64},{0}}
+ {0xf6a33,8,1,"\x45\x33\xf6\x44\x89\x74\x24\x4c",R2_VENEER(crate_pass),(Addr)prefer_slot,{0xf6a3b},{0}},
+ {0xf6bd3,7,1,"\x45\x85\xf6\x75\x08\x84\xc0",R2_VENEER(crate_filter),(Addr)preferred_asset,{0xf6be0,0xf6d64},{0}}
 };
 #define CRATE_NHOOK (sizeof(crate_hooks)/sizeof(*crate_hooks))
 static GameplayHook soldier_damage_hook = {
@@ -2919,7 +3032,7 @@ static GameplayHook name_hooks[] = {
 };
 
 static GameplayHook player_hooks[] = {
- {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM|P1_CLAIMS,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
+ {0x148de0,5,P1_SEAT|P1_DEPLOY|P1_TEAM|P1_CLAIMS|P1_METRICS,"\xe8\x0b\x58\xfe\xff",R2_VENEER(p1_call),(Addr)player_roster_tick,{0x148de5},{0}},
  {0x85add,11,P1_SEAT,"\x84\xdb\x74\x64\x48\x8b\x0d\x10\xae\xc2\x00",R2_VENEER(player_yield),(Addr)mounted_player_yield,{0x85ae8,0x85b45,MOD_TICK},{0}},
  {0x7cdcc,5,P1_DEPLOY,"\xe8\x7f\x3e\xfc\xff",R2_VENEER(p1_tank),(Addr)player_deploy_enabled,{0x7cdd1},{0}},
  {0x7d107,5,P1_DEPLOY,"\xe8\x44\x3b\xfc\xff",R2_VENEER(p1_plane),(Addr)player_deploy_enabled,{0x7d10c},{0}},
@@ -3021,10 +3134,12 @@ static void gameplay_watchdog(GameplayHook *hooks, unsigned count, unsigned mask
 
 typedef struct { ULONGLONG at_ms, cpu_100ns; } CpuSample;
 static void process_cpu_usage(CpuSample *previous);
+static void start_background_scheduling(HMODULE mod);
 
 static DWORD WINAPI watchdog(LPVOID param) {
   HMODULE m = (HMODULE)param;
   CpuSample cpu={0};
+  start_background_scheduling(m);
   process_cpu_usage(&cpu);
   for (int round = 0; round < 30; round++) {
     fixed_input_wait(500);
@@ -3069,12 +3184,14 @@ static DWORD WINAPI watchdog(LPVOID param) {
   if (player_menu_active) gameplay_watchdog(player_menu_hooks,2,1,"player_elite_menu");
   if (names_active) gameplay_watchdog(name_hooks,2,1,"bot_names");
   plog("watchdog end: applied=%d failed=%d total=%d", ok, fail, g_npatch);
-  if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active) {
+  if (repair_mask || spot_hooks_on || vehicle_hooks_on || path_step_active || defender_relief_active || p1_features) {
     /* The existing worker only reads state and writes counters after the byte watchdog. */
     fixed_input_wait(15000);
     for (;;) {
       process_cpu_usage(&cpu);
       spot_flush();
+      if (defender_relief_active) relief_flush();
+      tick_latency_summary();
       if (path_step_active) {
         LONG full=InterlockedExchange(&path_full_steps,0), reduced=InterlockedExchange(&path_reduced_steps,0);
         if (full || reduced) plog("infantry_path_steps full=%ld reduced=%ld",full,reduced);
@@ -3091,7 +3208,7 @@ static DWORD WINAPI watchdog(LPVOID param) {
 #define TOPO_MAX_L3 8
 #define TOPO_MAX_CORES 128
 
-enum { TOPO_AUTO, TOPO_OFF, TOPO_FORCE, TOPO_ALL };
+enum { TOPO_AUTO, TOPO_OFF, TOPO_FORCE, TOPO_ALL, TOPO_SOFT };
 typedef struct {
   ULONGLONG sys_mask, proc_mask;
   int mode;
@@ -3143,6 +3260,7 @@ static TopoDecision topo_decide(const TopoInput *in) {
   memset(&d, 0, sizeof(d));
   d.mode = "none";
   d.reason = "";
+  if (in->mode==TOPO_OFF) { d.reason="off"; return d; }
   if (in->group_count > 1) { d.reason = "multigroup"; return d; }
   if (!in->sys_mask || !in->proc_mask) { d.reason = "no_mask"; return d; }
   if (in->mode==TOPO_ALL) {
@@ -3169,33 +3287,20 @@ static TopoDecision topo_decide(const TopoInput *in) {
   bool l3_ok = in->l3_count >= 2 && best_i >= 0 && second > 0 &&
                (ULONGLONG)best * 2 >= (ULONGLONG)second * 3;
 
-  unsigned max_eff = 0, min_eff = ~0u;
+  unsigned max_eff = 0, min_eff = ~0u, tiers = 0;
+  bool seen[256]={0};
   for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i) {
+    BYTE rank=(BYTE)in->cores[i].eff;
+    if (!seen[rank]) { seen[rank]=true; ++tiers; }
     if (in->cores[i].eff > max_eff) max_eff = in->cores[i].eff;
     if (in->cores[i].eff < min_eff) min_eff = in->cores[i].eff;
   }
   bool eff_ok = in->core_count > 0 && max_eff > min_eff;
   ULONGLONG eff_mask = 0;
-  unsigned tiers = 0;
   for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i)
     if (eff_ok && in->cores[i].eff == max_eff) eff_mask |= in->cores[i].mask;
-  for (unsigned e = 0; e <= max_eff && e < 8; ++e) {
-    bool seen = false;
-    for (unsigned i = 0; i < in->core_count && i < TOPO_MAX_CORES; ++i)
-      if (in->cores[i].eff == e) seen = true;
-    if (seen) ++tiers;
-  }
   d.eff_tiers = tiers;
 
-  /* A process affinity mask is inherited by the game. In AUTO mode leave the
-     whole mask to the Windows scheduler on every CPU layout: pinning a
-     multi-CCD / multi-L3 process to one cache cluster halves the cores the
-     game can use and shows up as low CPU utilisation. Pin explicitly with
-     prefer_vcache_or_pcores=force only when the user asks for it. */
-  if (in->mode == TOPO_AUTO) {
-    d.reason = eff_ok ? "scheduler_auto_hybrid" : "scheduler_auto";
-    return d;
-  }
   if (l3_ok && eff_ok) { d.mask = in->l3[best_i].mask & eff_mask; d.mode = "l3+eff"; }
   else if (l3_ok) { d.mask = in->l3[best_i].mask; d.mode = "l3"; }
   else if (eff_ok) { d.mask = eff_mask; d.mode = "eff"; }
@@ -3299,9 +3404,97 @@ static int topology_mode(const WCHAR *pref) {
   size_t len=wcscspn(pref,L";#");
   while (len && (pref[len-1]==L' ' || pref[len-1]==L'\t')) --len;
   if (len==3 && !_wcsnicmp(pref,L"all",len)) return TOPO_ALL;
+  if (len==4 && !_wcsnicmp(pref,L"soft",len)) return TOPO_SOFT;
   if (len==5 && !_wcsnicmp(pref,L"force",len)) return TOPO_FORCE;
   if ((len==3 && !_wcsnicmp(pref,L"off",len)) || (len && wcschr(L"0fFnN",pref[0]))) return TOPO_OFF;
   return TOPO_AUTO;
+}
+
+typedef BOOL (WINAPI *SetCpuSets)(HANDLE,const ULONG *,ULONG);
+typedef BOOL (WINAPI *GetCpuSets)(PSYSTEM_CPU_SET_INFORMATION,ULONG,PULONG,HANDLE,ULONG);
+typedef BOOL (WINAPI *GetDefaultSets)(HANDLE,PULONG,ULONG,PULONG);
+typedef UINT (WINAPI *TimerPeriod)(UINT);
+static SetCpuSets select_worker_sets;
+static ULONG secondary_ids[64], secondary_count;
+static bool schedule_background,request_timer;
+static TimerPeriod end_period;
+
+static unsigned cpu_ids(const BYTE *buf,DWORD bytes,ULONGLONG mask,ULONG *ids) {
+  unsigned n=0;
+  for (DWORD off=0;bytes-off>=sizeof(DWORD)*2;) {
+    const SYSTEM_CPU_SET_INFORMATION *e=(const SYSTEM_CPU_SET_INFORMATION *)(buf+off);
+    if (e->Size<sizeof(DWORD)*2 || e->Size>bytes-off) break;
+    if (e->Type==CpuSetInformation && e->Size>=sizeof(*e) && !e->CpuSet.Group &&
+        (!e->CpuSet.Allocated || e->CpuSet.AllocatedToTargetProcess) && e->CpuSet.LogicalProcessorIndex<64 &&
+        (mask&(1ull<<e->CpuSet.LogicalProcessorIndex)) && n<64) ids[n++]=e->CpuSet.Id;
+    off+=e->Size;
+  }
+  return n;
+}
+
+static bool apply_soft_sets(TopoDecision *d,const TopoInput *in) {
+  HMODULE k=GetModuleHandleW(L"kernel32.dll");
+  GetCpuSets query=(GetCpuSets)GetProcAddress(k,"GetSystemCpuSetInformation");
+  GetDefaultSets current=(GetDefaultSets)GetProcAddress(k,"GetProcessDefaultCpuSets");
+  SetCpuSets set=(SetCpuSets)GetProcAddress(k,"SetProcessDefaultCpuSets");
+  select_worker_sets=(SetCpuSets)GetProcAddress(k,"SetThreadSelectedCpuSets");
+  if (!query || !current || !set) { d->reason="cpu_sets_unavailable"; return false; }
+  ULONG n=0,bytes=0,preferred[64];
+  HANDLE self=GetCurrentProcess();
+  if (!current(self,NULL,0,&n) || n) { d->reason="existing_cpu_sets"; return false; }
+  query(NULL,0,&bytes,self,0);
+  BYTE *buf=bytes ? malloc(bytes) : NULL;
+  if (!buf || !query((PSYSTEM_CPU_SET_INFORMATION)buf,bytes,&bytes,self,0)) {
+    free(buf); d->reason="query_cpu_sets"; return false;
+  }
+  n=cpu_ids(buf,bytes,d->mask,preferred);
+  unsigned other=cpu_ids(buf,bytes,in->proc_mask & ~d->mask,secondary_ids);
+  free(buf);
+  if (n!=d->lps || !set(self,preferred,n)) { d->reason="cpu_sets_not_applied"; return false; }
+  secondary_count=other;
+  schedule_background=true;
+  return true;
+}
+
+static bool background_entry(Addr start,Addr mod) {
+  return (start==mod+0x14bcf0 && spot_bytes(start,"\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10",10)) ||
+         (start==mod+0x149dc0 && spot_bytes(start,"\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10",10));
+}
+
+static void start_background_scheduling(HMODULE mod) {
+  if (request_timer) {
+    HMODULE mm=LoadLibraryExW(L"winmm.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    TimerPeriod begin=mm ? (TimerPeriod)GetProcAddress(mm,"timeBeginPeriod") : NULL;
+    TimerPeriod end=mm ? (TimerPeriod)GetProcAddress(mm,"timeEndPeriod") : NULL;
+    if (begin && end && !begin(1)) end_period=end;
+    plog("perf_timer requested_ms=1 applied=%d",end_period!=NULL);
+  }
+  if (!schedule_background) return;
+  if (secondary_count && select_worker_sets)
+    select_worker_sets(GetCurrentThread(),secondary_ids,secondary_count);
+  SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+  typedef LONG (NTAPI *ThreadInfo)(HANDLE,ULONG,PVOID,ULONG,PULONG);
+  ThreadInfo query=(ThreadInfo)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryInformationThread");
+  if (!query) return;
+  HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+  if (snapshot==INVALID_HANDLE_VALUE) return;
+  THREADENTRY32 e={.dwSize=sizeof(e)};
+  unsigned workers=0;
+  if (Thread32First(snapshot,&e)) do {
+    if (e.th32OwnerProcessID!=GetCurrentProcessId()) continue;
+    HANDLE t=OpenThread(THREAD_QUERY_INFORMATION|THREAD_SET_INFORMATION,FALSE,e.th32ThreadID);
+    if (!t) continue;
+    Addr start=0;
+    if (GetProcessIdOfThread(t)==GetCurrentProcessId() && !query(t,9,&start,sizeof(start),NULL) &&
+        background_entry(start,(Addr)mod)) {
+      bool selected=secondary_count && select_worker_sets && select_worker_sets(t,secondary_ids,secondary_count);
+      bool lowered=GetThreadPriority(t)==THREAD_PRIORITY_NORMAL && SetThreadPriority(t,THREAD_PRIORITY_BELOW_NORMAL);
+      workers+=selected || lowered;
+    }
+    CloseHandle(t);
+  } while (Thread32Next(snapshot,&e));
+  CloseHandle(snapshot);
+  plog("perf_background writers_adjusted=%u secondary_sets=%lu",workers,secondary_count);
 }
 
 static void apply_topology(void) {
@@ -3311,6 +3504,7 @@ static void apply_topology(void) {
   WCHAR pref[32];
   GetPrivateProfileStringW(L"performance", L"prefer_vcache_or_pcores", L"auto", pref, 32, g_tweakpath);
   int mode = topology_mode(pref);
+  request_timer=GetPrivateProfileIntW(L"performance",L"high_precision_timer",1,g_tweakpath)==1;
   UINT boost = (UINT)GetPrivateProfileIntW(L"performance", L"boost_priority", 0, g_tweakpath);
   UINT throttle = (UINT)GetPrivateProfileIntW(L"performance", L"disable_power_throttling", 1, g_tweakpath);
 
@@ -3337,7 +3531,12 @@ static void apply_topology(void) {
   }
 
   int applied = 0;
-  if (d.applied) {
+  if ((mode==TOPO_AUTO || mode==TOPO_SOFT) && d.reason &&
+      (!strcmp(d.reason,"uniform") || !strcmp(d.reason,"symmetric_l3")))
+    schedule_background=true; /* priority only; keep existing CPU selections */
+  if (d.applied && (mode==TOPO_AUTO || mode==TOPO_SOFT)) {
+    applied=apply_soft_sets(&d,&in);
+  } else if (d.applied) {
     applied = SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)d.mask) ? 1 : 0;
     if (!applied) d.reason = "set_failed";
     else {
@@ -3353,7 +3552,7 @@ static void apply_topology(void) {
   char masks[80]="";
   if (in.sys_mask) snprintf(masks,sizeof(masks)," proc_mask=0x%llX sys_mask=0x%llX",in.proc_mask,in.sys_mask);
   plog("perf_topology requested=%s mode=%s l3=%uMB/%uMB eff_tiers=%u pick=0x%llX phys=%u lps=%u applied=%d%s%s",
-       mode==TOPO_ALL ? "all" : mode==TOPO_FORCE ? "force" : mode==TOPO_AUTO ? "auto" : "off", d.mode, d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
+       mode==TOPO_ALL ? "all" : mode==TOPO_FORCE ? "force" : mode==TOPO_AUTO ? "auto" : mode==TOPO_SOFT ? "soft" : "off", d.mode, d.l3_top_mb, d.l3_second_mb, d.eff_tiers,
        (unsigned long long)d.mask, d.phys, d.lps, applied, extra, masks);
 }
 
@@ -3368,6 +3567,11 @@ static float tweak_float(const WCHAR *section, const WCHAR *key, float fallback,
   if (!(v >= (double)lo)) return lo;
   if (v > (double)hi) return hi;
   return (float)v;
+}
+
+static float damage_ratio(const WCHAR *key) {
+  unsigned n=profile_uint_setting(g_tweakpath,L"rules",key,100,300);
+  return n>=25 ? n/100.0f : 1.0f;
 }
 
 /* Runtime rewrite of the shipped patch repl bytes (bf1bot_patches.txt stays untouched). */
@@ -3387,8 +3591,18 @@ static void configure_runtime_tuning(void) {
     ticks=n<60 ? 60 : n>127 ? 127 : (int)n;
   }
   int tuned_retry = 0, tuned_aa = 0;
+  float radius=tweak_float(L"support",L"radius_m",0,6,30);
+  unsigned ammo=profile_uint_setting(g_tweakpath,L"support",L"ammo_threshold",0,100);
+  bool set_radius=false,set_ammo=false;
   for (int i = 0; i < g_npatch; ++i) {
     PATCH *p = g_patches + i;
+    if (radius && p->rva==0x227804 && p->len==4 && !memcmp(p->expect,"\0\0\0\0",4)) {
+      memcpy(p->repl,&radius,4); set_radius=true;
+    }
+    if (ammo>=5 && p->rva==0x11f00b && p->len==3 &&
+        !memcmp(p->expect,"\x83\xf8\x0f",3) && !memcmp(p->repl,"\x83\xf8",2)) {
+      p->repl[2]=(BYTE)ammo; set_ammo=true;
+    }
     if ((p->rva==0x11dc02 && p->len==5 && p->repl[0]==0xb9) ||
         (p->rva==0x11e25a && p->len==5 && p->repl[0]==0xbb) ||
         (p->rva==0x11e262 && p->len==3 && !memcmp(p->repl,"\x83\xf8",2))) {
@@ -3413,6 +3627,9 @@ static void configure_runtime_tuning(void) {
       tuned_aa = 1;
     }
   }
+  if (set_radius || set_ammo)
+    plog("support_tuning radius_m=%.2f override_radius=%d ammo_threshold=%u override_ammo=%d",
+         radius,set_radius,ammo,set_ammo);
   plog("mortar_tuning enabled=%d team_limit=%d post_shot_ticks=%d",enabled,cap,interval);
   plog("perf_tuning driver_retry_ticks=%u applied=%d aa_acquisition_m=%u applied=%d",
        retry, tuned_retry, aa, tuned_aa);
@@ -3435,6 +3652,10 @@ static void configure_grenade_timing(void) {
 }
 
 static bool apply_configured_patches(HMODULE m, DWORD image_size) {
+  if (GetPrivateProfileIntW(L"rules",L"upstream_only",0,g_tweakpath)==1) {
+    plog("upstream_only enabled=1; native gameplay and Windows scheduling unchanged");
+    return false; /* no patch watchdog to start */
+  }
   bool elite_ai_enabled=elite_switch_enabled(L"enabled");
   bool elite_player_enabled=elite_switch_enabled(L"player_enabled");
   bool data_path_arg=elite_data_path_arg(GetCommandLineW());
@@ -3500,26 +3721,31 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
   if (features && gameplay_install((Addr)m,features,repair_hooks,R2_NHOOK,"v35_hooks")) repair_mask=features;
   else if (features) plog("v35_hooks disabled: EXPECT or relay failed");
   unsigned loadout=loadout_rules_config() | elite_config(elite_ai_enabled);
+  p1_mod=(Addr)m;
   unsigned damage_percent=soldier_damage_percent(g_tweakpath);
-  if (damage_percent!=100) {
+  damage_dealt=damage_ratio(L"player_damage_dealt_percent");
+  damage_taken=damage_ratio(L"player_damage_taken_percent");
+  damage_bots=damage_ratio(L"ai_damage_percent");
+  if (damage_percent!=100 || damage_dealt!=1 || damage_taken!=1 || damage_bots!=1) {
     soldier_damage_scale=(float)damage_percent/100.0f;
     soldier_damage_active=gameplay_install((Addr)m,1,&soldier_damage_hook,1,"soldier_damage");
+    plog("damage_rules global_pct=%u local_dealt=%.0f local_taken=%.0f bot_vs_bot=%.0f installed=%d",
+         damage_percent,100*damage_dealt,100*damage_taken,100*damage_bots,soldier_damage_active);
   }
   if (loadout && gameplay_install((Addr)m,loadout,loadout_hooks,LOADOUT_NHOOK,"bot_loadout")) loadout_mask=loadout;
   if (elite_player_enabled || data_path_arg) {
     player_menu_active=gameplay_install((Addr)m,1,player_menu_hooks,2,"player_elite_menu");
     if (!player_menu_active) plog("player_elite_menu unavailable");
   }
-  if (GetPrivateProfileIntW(L"rules",L"prefer_ammo_crate",0,g_tweakpath)==1) {
-    crate_active = gameplay_install((Addr)m,1,crate_hooks,CRATE_NHOOK,"ammo_crate");
-    if (!crate_active) plog("ammo_crate disabled: EXPECT or relay failed");
+  if (loadout_mask && (prefer_crate || prefer_at || smoke_chance || faction_mode==1)) {
+    crate_active = gameplay_install((Addr)m,1,crate_hooks,CRATE_NHOOK,"loadout_preference");
   }
   if (GetPrivateProfileIntW(L"rules",L"random_bot_names",0,g_tweakpath)==1) {
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
-    unsigned seed = counter.LowPart ^ GetCurrentProcessId();
-    name_offset = seed & 255u;
-    name_step = ((seed >> 8) & 255u) | 1u;
+    name_seed=counter.LowPart ^ GetCurrentProcessId();
+    load_bot_names(g_namespath);
+    plog("bot_names custom=%u",name_count);
     names_active = gameplay_install((Addr)m,1,name_hooks,2,"bot_names");
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");
   } else plog("bot_names enabled=0");
@@ -3556,7 +3782,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
          fixed_seat_policy==FIXED_BLOCK_ALL ? "block_all" : "block_heavy_mg",fixed_seat_active);
   }
 
-  p1_mod=(Addr)m;
+  QueryPerformanceFrequency(&tick_hz);
   configure_bot_respawn(g_tweakpath);
   sight_reaction_ms=GetPrivateProfileIntW(L"rules",L"shotgun_reaction_ms",0,g_tweakpath);
   if (sight_reaction_ms>800) sight_reaction_ms=0;
@@ -3583,7 +3809,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
     configure_seat_input();
     p1_features|=P1_SEAT;
   }
-  if (claim_active && !p1_features) p1_features=P1_CLAIMS;
+  if (!p1_features) p1_features=claim_active ? P1_CLAIMS : P1_METRICS;
   if (p1_features && !gameplay_install((Addr)m,p1_features,player_hooks,P1_NHOOK,"p1_hooks")) {
     p1_features=0;
     plog("p1_hooks disabled: EXPECT or relay failed");
@@ -3687,6 +3913,8 @@ static bool init_paths(void) {
   wcscpy(g_spotpath + len, L"bf1bot_spot.ini");
   memcpy(g_tweakpath, g_selfpath, len * sizeof(WCHAR));
   wcscpy(g_tweakpath + len, L"bf1bot_tweaks.ini");
+  memcpy(g_namespath,g_selfpath,len*sizeof(WCHAR));
+  wcscpy(g_namespath+len,L"bf1bot_names.txt");
   wcscpy(g_logpath + len, L"bf1bot_patch.log");
 
   DWORD exe_n = GetModuleFileNameW(NULL, g_exepath, PATH_CAP);
@@ -3836,7 +4064,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     DisableThreadLibraryCalls(hinst);
     g_self = (HMODULE)hinst;
     init_mod();
-  }
+  } else if (reason==DLL_PROCESS_DETACH && end_period) end_period(1);
   return TRUE;
 }
 

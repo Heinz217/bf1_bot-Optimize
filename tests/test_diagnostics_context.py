@@ -95,7 +95,7 @@ class DiagnosticContextTests(unittest.TestCase):
         with mock.patch.object(Path, "open", checked_open):
             report = context.collect_context(self.game, self.package)
         self.assertEqual(report["game"]["components"]["BF1OFFLINE.exe"]["bytes"], len("CanarySecret"))
-        self.assertNotIn("sha256", report["game"]["components"]["config.txt"])
+        self.assertNotIn("config.txt", report["game"]["components"])
         self.assertEqual(report["game"]["frosty"]["other_profile_directories"], 1)
         self.assertEqual(report["game"]["frosty"]["profiles_with_layout"], 1)
         self.assertEqual(report["game"]["crash_dumps"]["reports"]["latest"][0]["bytes"], len("CanarySecret"))

@@ -49,11 +49,42 @@ class ConfigSourceTests(unittest.TestCase):
                 self.assertEqual(response.status, 200, data)
                 return data
 
+    def test_gameplay_and_names_through_loopback_keep_private_bytes_local(self):
+        httpd = self.serve(game_dir=str(self.game))
+        path = self.game / engine.MOD_FILE
+        original = ("; 注释\r\n[Player]\r\nName=PRIVATE-HANDLE\r\nEA_email=PRIVATE-MAIL\r\n"
+                    "[Bots]\r\n Count = \"61\"  ; 数量\r\nEA_password=PRIVATE-PASS\r\nModProbe=PRIVATE-KEY\r\n")
+        path.write_bytes(original.encode("utf-16"))
+        names = self.request(httpd, "/api/names")["names"]
+        self.assertGreaterEqual(len(names), 60)
+        target = {"game_dir": str(self.game)}
+        config = {"bot_names": ["蓝杉", "Lark", "lark"], "mod_config": {
+            "AimErrorPercent": 375, "UnlockAll": True, "MaxVehicleCrewPerTeam": 5, "bots": 64,
+            "bots_switches": {"Combat": True, "Mortars": False}}, "operations": {"InitialTickets": 620}}
+        deploy = lambda c: self.request(httpd, "/api/game-dir/deploy",
+                                       target | {"config": c, "write_mod_config": True})
+        result = deploy(config)
+        self.assertEqual((self.game/f"config.txt.{result['backup_id']}.bak").read_bytes(), original.encode("utf-16"))
+        loaded = self.request(httpd, "/api/game-dir/load", target)
+        self.assertEqual(loaded["config"]["bot_names"], ["蓝杉", "Lark"])
+        self.assertEqual(loaded["config"]["mod_config"]["MaxVehicleCrewPerTeam"], 5)
+        self.assertEqual(loaded["config"]["operations"]["InitialTickets"], 620)
+        self.assertTrue(loaded["config"]["mod_config"]["UnlockAll"])
+        updated = path.read_bytes().decode("utf-16")
+        self.assertIn(' Count = "64"  ; 数量\r\n', updated)
+        path.write_bytes(updated.replace("PRIVATE-PASS","PRIVATE-NEW").encode("utf-16"))
+        self.assertNotIn("PRIVATE-", json.dumps([result,loaded,self.request(httpd,"/api/state"),
+                                                self.request(httpd,"/api/game-dir/inspect",target)]))
+        deploy(next(p["config"] for p in engine.list_presets() if p["id"]=="stock_gameplay"))
+        self.assertEqual(path.read_bytes(),original.replace("PRIVATE-PASS","PRIVATE-NEW").encode("utf-16"))
+        logs = b"".join(p.read_bytes() for p in (self.root/"logs").rglob("*") if p.is_file())
+        self.assertNotIn(b"PRIVATE-", logs)
+
     def test_legacy_state_reads_installed_configuration_without_writing_it(self):
         # Earlier releases stored only game_dir, even after deploying both elite switches.
         self.state_path.write_text(json.dumps({"game_dir": str(self.game)}), encoding="utf-8")
         engine.deploy_to_game_dir({"elite_kits": {"enabled": True, "player_enabled": True}}, self.game)
-        (self.game / engine.MOD_FILE).write_bytes(b"\xef\xbb\xbf; original\r\nbots=73\r\nunknown=\xff\r\n")
+        (self.game / engine.MOD_FILE).write_bytes(b"\xef\xbb\xbf; original\r\n[Bots]\r\nCount=73\r\nunknown=\xff\r\n")
         before = {p: p.read_bytes() for p in self.game.rglob("*") if p.is_file()}
         httpd = self.serve()
         state = self.request(httpd, "/api/state")

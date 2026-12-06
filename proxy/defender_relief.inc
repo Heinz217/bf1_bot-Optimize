@@ -23,6 +23,29 @@ typedef struct {
 } ReliefOrder;
 
 static SRWLOCK relief_lock=SRWLOCK_INIT;
+typedef struct { unsigned bot,dest; int home,gap; ULONGLONG ms; bool lend; } ReliefEvent;
+static ReliefEvent relief_events[128];
+static unsigned relief_pending,relief_dropped;
+
+/* The decision already holds relief_lock. Only the watchdog opens a log file. */
+static void relief_record(ReliefOrder *order,bool lend,int gap) {
+  if (relief_pending==128) { ++relief_dropped; return; }
+  relief_events[relief_pending++]=(ReliefEvent){order->bot,order->destination,order->home,gap,GetTickCount64(),lend};
+}
+static void relief_flush(void) {
+  ReliefEvent events[128];
+  AcquireSRWLockExclusive(&relief_lock);
+  unsigned n=relief_pending,dropped=relief_dropped;
+  memcpy(events,relief_events,n*sizeof(*events));
+  relief_pending=relief_dropped=0;
+  ReleaseSRWLockExclusive(&relief_lock);
+  for (unsigned i=0;i<n;i++) {
+    ReliefEvent e=events[i];
+    plog("defender_relief bot=%u action=%s home=%d target=%u gap=%d at_ms=%llu",
+         e.bot,e.lend?"lend":"release",e.home,e.dest,e.gap,e.ms);
+  }
+  if (dropped) plog("defender_relief dropped_events=%u",dropped);
+}
 static struct {
   Addr world;
   unsigned generation, sector, count;
@@ -41,7 +64,7 @@ static unsigned relief_counter(unsigned rva) {
 }
 
 static void relief_release(ReliefOrder *loan) {
-  plog("defender_relief bot=%u action=release home=%d target=%u",loan->bot,loan->home,loan->destination);
+  relief_record(loan,false,0);
   *loan=(ReliefOrder){0};
 }
 
@@ -213,7 +236,7 @@ static int relief_choose(int home, unsigned bot, unsigned life, Addr body,
     if (!commit) return RELIEF_NEEDS_WRITE;
     *empty=(ReliefOrder){.body=body,.bot=bot,.life=life,.destination=(unsigned)best,
                          .home=home,.leaving=at_home,.incoming=!best_near};
-    plog("defender_relief bot=%u action=lend home=%d target=%d gap=%d",bot,home,best,best_gap);
+    relief_record(empty,true,best_gap);
   }
   return best;
 }

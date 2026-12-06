@@ -22,12 +22,18 @@ static Addr observer_damage_player(int victim,Addr body) {
     player=spot_ptr(p1_mod+0xbb1c00+8*(unsigned)victim);
     if (owned_bot(player,spot_int(player+0x1c34))!=victim) return 0;
   } else if (victim==-1) {
+    static _Thread_local unsigned last_slot;
     Addr local=spot_ptr(p1_mod+MOD_LOCAL_ID),manager=observer_manager(),roster[255];
     unsigned count=spot_int(manager+0x10);
-    if (!local || !count || count>255 || !spot_read(spot_ptr(manager+0x2c0),roster,count*sizeof(Addr))) return 0;
+    Addr slots=spot_ptr(manager+0x2c0);
+    if (!local || !count || count>255) return 0;
+    Addr cached=last_slot<count ? spot_ptr(slots+last_slot*sizeof(Addr)) : 0;
+    if (cached && spot_ptr(cached+0x38)==local)
+      return spot_ptr(cached+0x1d18)==body ? cached : 0;
+    if (!spot_read(slots,roster,count*sizeof(Addr))) return 0;
     for (unsigned i=0;i<count;i++) {
       if (roster[i] && spot_ptr(roster[i]+0x38)==local && spot_ptr(roster[i]+0x1d18)==body) {
-        player=roster[i]; break;
+        last_slot=i; player=roster[i]; break;
       }
     }
   }

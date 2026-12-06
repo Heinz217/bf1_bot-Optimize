@@ -160,6 +160,26 @@ int main(int argc,char **argv) {
   check(21,10.5f,8,true,true,true,true,false);
   soldier_damage_scale=1.25f;
   check(20,25,8,true,true,true,true,false);
+  p1_mod=image; spot_game=game;
+  static BYTE context[0x70],manager[0x2c8];
+  Addr roster[]={0,(Addr)victim};
+  assert(VirtualAlloc((void *)((game+GAME_CONTEXT)&~(Addr)4095),4096,MEM_COMMIT,PAGE_READWRITE));
+  FIELD(Addr,game,GAME_CONTEXT)=(Addr)context;
+  FIELD(Addr,context,0x68)=(Addr)manager;
+  FIELD(unsigned,manager,0x10)=2;
+  FIELD(Addr,manager,0x2c0)=(Addr)roster;
+  FIELD(Addr,giver,0)=FIELD(Addr,victim,0)=game+PLAYER_VT;
+  FIELD(Addr,giver,0x38)=42; FIELD(Addr,victim,0x38)=43;
+  damage_dealt=2; damage_taken=.5f; damage_bots=.25f;
+  FIELD(Addr,image,MOD_LOCAL_ID)=42;
+  check(16,40,8,true,true,false,true,false);
+  check(16,5,8,true,true,true,true,false);
+  FIELD(Addr,image,MOD_LOCAL_ID)=43;
+  check(16,10,8,true,true,true,false,false);
+  check(16,10,8,true,true,false,false,false); /* another non-bot is not the local attacker */
+  FIELD(Addr,image,MOD_LOCAL_ID)=44;
+  check(16,20,8,true,true,false,false,false);
+  puts("PASS native local dealt/taken, bot vs bot, unknown identities and legacy multiplication");
   puts("PASS native soldier damage wrapper: 50/100/125/200%, ownership, type, protection, attribution, one call per hit");
   return 0;
 }
