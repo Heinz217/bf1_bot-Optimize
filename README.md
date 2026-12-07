@@ -51,6 +51,10 @@
 
 ## 致谢与许可
 
-离线对局的基础来自 **Misaka_Mikoto_01** 制作的 MSK 原版模组。感谢 [Faolanation](https://github.com/Faolanation) 提供重生时间实测，[battlefield-director](https://github.com/siilm/battlefield-director) 提供战斗观测思路与装备参考，[BF1.ServerAdminTools](https://github.com/bili-22/BF1.ServerAdminTools) 和 [Battlefield 1 Wiki](https://battlefield1-archive.fandom.com/wiki/Weapons) 提供装备资料。可选资源工具基于 Frosty Toolsuite。也谢谢把地图名、复现步骤和日志带回来的玩家。
+离线对局的基础来自 **Misaka_Mikoto_01** 制作的 MSK 原版模组。
+
+特别感谢 [siilm](https://github.com/siilm)，[Battlefield-Director v0.1.0](https://github.com/siilm/battlefield-director/releases/tag/v0.1.0) 的作者。人机发现目标后多久开第一枪、烟雾怎样遮挡人机视线，以及如何优化参数控制台，这三方面的设计都借鉴了他的思路。项目里的装备资料也为本补丁提供了参考。
+
+感谢 [Faolanation](https://github.com/Faolanation) 提供重生时间实测，[BF1.ServerAdminTools](https://github.com/bili-22/BF1.ServerAdminTools) 和 [Battlefield 1 Wiki](https://battlefield1-archive.fandom.com/wiki/Weapons) 提供装备资料。可选资源工具基于 Frosty Toolsuite。也谢谢把地图名、复现步骤和日志带回来的玩家。
 
 本补丁使用 AI 辅助开发，源码采用 [MIT 许可证](LICENSE)。安装包不含游戏或闭源 MSK 模组，也不授予分发这些资源的权利。补丁仅用于离线游玩，不适用于官方联机。
