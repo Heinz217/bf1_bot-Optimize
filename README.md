@@ -2,15 +2,16 @@
 
 《战地 1》离线人机模组（**BF1BOT_3779779 Pre-Alpha v0.3**）的运行期 AI 行为热补丁、开源 `dinput8.dll` 代理加载器与本地 Web 参数控制台。
 
-[![源码渠道 Public Beta](https://img.shields.io/badge/Channel-Public_Beta-orange)](VERSION)
+[![正式版](https://img.shields.io/badge/Channel-Stable-blue)](VERSION)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-yellow)
 ![AI-Assisted](https://img.shields.io/badge/developed%20with-AI%20assistance-purple)
 
-> **重要说明**
-> - 当前源码 `VERSION` 为 `0.5.2-beta.1` 公开测试版。0.x 阶段功能与配置仍可能调整，升级前请先做好备份。
-> - **不含游戏本体与闭源模组**：本仓库与发行包**不包含**《战地 1》任何游戏文件、原版闭源模组（`BF1BOT_3779779 Pre-Alpha v0.3`，作者 `Misaka_Mikoto_01`）或预编译二进制。
-> - **AI 辅助编写声明**：本项目由维护者负责需求规划、架构决策与实机验证，代码实现、逆向整理、自动化脚本及文档均在 **AI 辅助下编写与迭代**。
+**v0.5.21 正式版采用 v0.5.2-beta.1 的 AI 玩法，不含 0.5.3 测试改动。** 适合已安装原版 MSK、能正常进入离线地图的 Windows 64 位玩家。先完整解压 ZIP，双击 `一键安装.bat`，以后用同文件夹的 `启动离线游戏.bat`。第一次使用请看[新手指南](release/新手请先看.txt)。
+
+装过 0.5.3？先备份改过的 INI，再用 **旧包** 的 `一键卸载还原.bat`，然后装本版。普通 AI 不需要 Frosty；精英兵需要另外准备资源。本版不是法乌克斯要塞卡载入或 10/10 重开的修复版。
+
+本项目是社区制作的非官方离线补丁，使用 AI 辅助开发。发行包不含游戏和原版模组；原版模组作者为 Misaka_Mikoto_01。请勿用于官方联机。
 
 ---
 
@@ -55,13 +56,8 @@
 
 ### 方式一：一键安装与启动（推荐）
 
-| 渠道 | 发布页 | Windows x64 安装包 |
-| --- | --- | --- |
-| 默认稳定版（GitHub Latest） | [v0.4.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.4.1) | `BF1BOT-AI-Patch-v0.4.1-win-x64.zip` |
-| 可选公测版（Pre-release） | [v0.5.1-beta.1](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/tag/v0.5.1-beta.1) | `BF1BOT-AI-Patch-v0.5.1-beta.1-win-x64.zip` |
-
-1. 完全退出游戏（含 `BF1OFFLINE.exe` 及控制台窗口）。
-2. 从上表选择一个渠道，下载完整 ZIP 和同页的 `SHA256SUMS.txt`，核对整包 SHA-256 后完整解压到本地文件夹。请勿直接从压缩包预览窗口启动。
+1. 完全退出游戏和它带出的命令行窗口。
+2. 打开 [GitHub 正式版下载页](https://github.com/moom1zzziii-glitch/bf1_bot-Optimize/releases/latest)。在 **Assets（附件）** 下选择文件名以 `win-x64.zip` 结尾的安装包，不要选 `Source code`。用同页的 `SHA256SUMS.txt` 核对下载后，右键选择「全部解压」。
 3. 双击 `一键安装.bat`：自动定位游戏目录、将原版 `dinput8.dll` 安全改名为 `bf1bot.dll`、备份旧配置、复制核心文件并执行 SHA-256 复核（升级时保留自定义补丁表与 INI）。
 4. 双击解压目录中的 `启动离线游戏.bat`，使用配置台保存的方案启动游戏。
 
@@ -72,7 +68,6 @@
 ### 更新与历史版本迁移
 > 从旧版迁移时，`v0.4.0` 和规范版 `v0.4.0-beta.1`（包内含 `一键检查更新.bat` 和 `一键更新-本地包.bat`）均支持在线更新和本地包更新。稳定渠道只选稳定版，beta 渠道也可选版本更高的稳定版。规范版 `v0.4.0-alpha.9` 至 `v0.4.0-alpha.14` 支持在线更新，`v0.4.0-alpha.15` 和 `v0.4.0-alpha.16` 另支持本地包更新。`v0.3.0-beta.1` 或使用历史 3.x/12.x 旧编号的用户，推荐手动下载规范完整 ZIP 与同页 `SHA256SUMS.txt`，核对后完成首次迁移，之后即可一键更新。
 
-- 已安装 v0.4.1 的用户默认留在稳定渠道。如需自愿试用 v0.5.1-beta.1，请按[切换步骤](docs/版本管理与发行.md#稳定渠道试用测试版)选择 `beta`。
 - **在线检查更新（新包）**：双击 `一键检查更新.bat`。优先直连 GitHub，失败时可按 `scripts/update_mirrors.txt` 的 `[api]` / `[download]` 回退至 HTTPS 镜像；镜像仅用于发现或传输，安装前强制核对官方 GitHub API 哈希或官方 `SHA256SUMS.txt`。支持 `-NoMirror`（仅直连）与 `-CheckOnly`（仅检查）。
 - **更新成功后的入口**：更新器把校验通过的新包解压到旧补丁包旁边；该位置不可写时改存到 `%LOCALAPPDATA%\BF1BOT-AI-Patch\packages\`，并保留原有预设与启动方案。安装成功后按提示使用新版「参数控制台.bat」「启动离线游戏.bat」「一键检查更新.bat」。
 - **本地包离线更新（新包）**：将官方完整 ZIP 与同页 `SHA256SUMS.txt` 放入同一目录，双击 `一键更新-本地包.bat`（或直接将 ZIP 拖到脚本上），校验通过后自动备份并安装。
@@ -227,7 +222,7 @@ bf1_bot-Optimize/
 ## 安全与免责声明
 
 - **离线限定与免责**：本项目仅面向《战地 1》离线人机模式（`BF1OFFLINE.exe`）研究与单机体验，不支持也不应用于任何官方联机对局或商业分发；使用前请备份配置与存档，相关风险由使用者自行承担。
-- **AI 辅助与质量边界**：本项目大量借助 AI 辅助编程与文档整理，关键改动均结合单元测试与实机日志复核，但处于 Public Beta 阶段**不承诺无缺陷**，欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 反馈问题。
+- **AI 辅助与质量边界**：本项目大量借助 AI 辅助编程与文档整理，关键改动均结合单元测试与实机日志复核，目前仍处于 0.x 阶段，欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 反馈问题。
 
 ---
 
