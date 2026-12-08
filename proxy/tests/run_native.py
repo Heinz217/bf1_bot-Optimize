@@ -8,7 +8,7 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[1]
 FRAME = {"bot_names", "bot_respawn", "bot_weapon_preferences", "gameplay_frames", "operations_spawn",
          "respawn_observer", "vehicle_claims", "vehicle_side_routes"}
-NO_INPUT = {"core_scheduling", "defender_relief_load", "player_priority", "repair_scenarios", "vehicle_routes"}
+NO_INPUT = {"bot_country_names", "core_scheduling", "defender_relief_load", "player_priority", "repair_scenarios", "vehicle_routes"}
 
 
 def main(image, offline_pe):

@@ -189,8 +189,16 @@
             <input class="aim-scale" id="homeAim" type="range" min="0" max="400" step="1" value="100">
             <div class="aim-ticks"><span>0 稳准</span><span>100 原版</span><span>400 描边</span></div>
           </div>
-          <details class="fold"><summary>人机名字</summary>
+          <details class="fold" id="botNameSettings"><summary>人机名字</summary>
             <label class="check-label"><input id="homeNamesEnabled" type="checkbox"> 使用随机人机名</label>
+            <p id="nameModeInfo" class="muted" role="status"></p>
+            <div class="name-actions" id="countryNames">
+              <button id="autoNameCountries" type="button" class="btn btn-primary btn-sm">一键按真实阵营命名</button>
+              <label for="homeNameCountry1">队伍 1 姓名国家 <select id="homeNameCountry1"></select></label>
+              <label for="homeNameCountry2">队伍 2 姓名国家 <select id="homeNameCountry2"></select></label>
+              <button id="swapNameCountries" type="button" class="btn btn-secondary btn-sm">交换两队国家</button>
+            </div>
+            <p class="muted">自动模式读取游戏实际阵营，随换图更新；也可分别指定国家。八国共 2,048 种拉丁字母姓名，支持增减人数与混合自定义名单，自动去重，不改变真人昵称。转队保留已有身份。未知阵营使用下方名单或组合呼号，并在日志注明。</p>
             <label for="homeNames">每行一个名字，最多 23 个 UTF-8 字节</label>
             <textarea id="homeNames" rows="7" spellcheck="false" placeholder="粘贴名字，或选用内置名单"></textarea>
             <div class="name-actions"><button id="useBuiltinNames" type="button" class="btn btn-secondary btn-sm">使用内置名单</button>

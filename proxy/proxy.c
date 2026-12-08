@@ -12,6 +12,7 @@
 #include <math.h>
 #include <wchar.h>
 #include <errno.h>
+#include "bot_country_names.h"
 
 typedef HRESULT (WINAPI *PFN_DirectInput8Create)(HINSTANCE, DWORD, const IID *, LPVOID *, LPUNKNOWN);
 typedef void *(WINAPI *PFN_GetdfDIJoystick)(void);
@@ -2549,7 +2550,56 @@ static const BYTE *scale_soldier_hit(const BYTE *hit, BYTE *local, const BYTE *f
 
 static char bot_names[255][24];
 static unsigned name_count, name_seed;
+static unsigned name_team_country[2];
+static volatile LONG name_unknown_teams;
+static struct { bool valid; char name[24]; } name_assignments[255];
+static unsigned name_assignment_generation;
+static bool name_assignment_generation_valid;
+static SRWLOCK name_assignment_lock=SRWLOCK_INIT;
+typedef struct {
+  Addr context, settings, teams, entry, kits, rows, ordinary[4];
+  unsigned generation, count;
+} BotNameFactionSource;
+static struct { bool valid; BotNameFactionSource source; unsigned country; } name_auto_cache[2];
+static unsigned name_auto_generation;
+static bool name_auto_generation_valid;
+static volatile LONG name_auto_failures[2];
+static SRWLOCK name_auto_lock=SRWLOCK_INIT;
 static bool names_active, crate_active;
+
+static void reset_bot_name_assignments(void) {
+  AcquireSRWLockExclusive(&name_assignment_lock);
+  memset(name_assignments,0,sizeof(name_assignments));
+  name_assignment_generation_valid=false;
+  ReleaseSRWLockExclusive(&name_assignment_lock);
+  AcquireSRWLockExclusive(&name_auto_lock);
+  memset(name_auto_cache,0,sizeof(name_auto_cache));
+  name_auto_generation_valid=false;
+  ReleaseSRWLockExclusive(&name_auto_lock);
+}
+
+static void load_bot_name_countries(const WCHAR *ini) {
+  static const WCHAR *const keys[]={L"bot_name_team1_country",L"bot_name_team2_country"};
+  for (unsigned team=0;team<2;++team) {
+    WCHAR value[32];
+    GetPrivateProfileStringW(L"rules",keys[team],L"off",value,32,ini);
+    unsigned country=0;
+    while (country<BOT_NAME_COUNTRY_COUNT && _wcsicmp(value,bot_country_names[country].key)) ++country;
+    if (!_wcsicmp(value,L"auto")) country=BOT_NAME_AUTO;
+    else if (country==BOT_NAME_COUNTRY_COUNT) {
+      plog("bot_names team=%u invalid_country using=off",team+1);
+      country=BOT_NAME_OFF;
+    }
+    name_team_country[team]=country;
+  }
+  reset_bot_name_assignments();
+  InterlockedExchange(&name_unknown_teams,0);
+  InterlockedExchange(&name_auto_failures[0],0);
+  InterlockedExchange(&name_auto_failures[1],0);
+  plog("bot_names countries team1=%ls team2=%ls",
+       name_team_country[0]==BOT_NAME_AUTO ? L"auto" : bot_country_names[name_team_country[0]].key,
+       name_team_country[1]==BOT_NAME_AUTO ? L"auto" : bot_country_names[name_team_country[1]].key);
+}
 
 static int is_ammo_crate(const char *asset_path) {
   return strstr(asset_path,"AmmoCrate") != NULL;
@@ -2614,12 +2664,162 @@ static unsigned name_slot(unsigned i,unsigned count,unsigned generation) {
   return (name_seed%count+generation%count+i*step)%count;
 }
 
+static unsigned bot_kit_name_country(const char *path,const char *class_name) {
+  static const struct { const char *prefix; unsigned country; } aliases[]={
+    {"AHU",BOT_NAME_AUSTRIA_HUNGARY},{"GER",BOT_NAME_GERMANY},{"USA",BOT_NAME_USA},
+    {"UKG",BOT_NAME_BRITAIN},{"UKM",BOT_NAME_BRITAIN},{"UK",BOT_NAME_BRITAIN},
+    {"OTM",BOT_NAME_OTTOMAN},{"OTT",BOT_NAME_OTTOMAN},{"ITA",BOT_NAME_ITALY},
+    {"FRA",BOT_NAME_FRANCE},{"RUS",BOT_NAME_RUSSIA},{"BOL",BOT_NAME_RUSSIA}
+  };
+  if (_strnicmp(path,"Gameplay/Kits/",14)) return BOT_NAME_OFF;
+  for (unsigned i=0;i<sizeof(aliases)/sizeof(*aliases);++i) {
+    size_t length=strlen(aliases[i].prefix);
+    if (!_strnicmp(path+14,aliases[i].prefix,length) &&
+        !_stricmp(path+14+length,class_name)) return aliases[i].country;
+  }
+  return BOT_NAME_OFF;
+}
+
+static bool bot_name_faction_source(unsigned team,BotNameFactionSource *source,const char **failure) {
+  *source=(BotNameFactionSource){0};
+  *failure="unavailable_source";
+  if (team!=1 && team!=2) return false;
+  if (!spot_game || !repair_mod ||
+      !spot_read(repair_mod+MOD_GENERATION,&source->generation,sizeof(source->generation))) return false;
+  /* The native creator validates this team-indexed kit chain at 149152..14921c,
+     before 149a18 formats the callsign. Team IDs must not be inferred from maps. */
+  source->context=spot_ptr(spot_game+GAME_CONTEXT);
+  source->settings=source->context ? spot_ptr(source->context+0x30) : 0;
+  source->teams=source->settings ? spot_ptr(source->settings+0x20) : 0;
+  source->entry=source->teams ? spot_ptr(source->teams+8*team) : 0;
+  source->kits=source->entry ? spot_ptr(source->entry+0x18) : 0;
+  source->rows=source->kits ? spot_ptr(source->kits+0x28) : 0;
+  if (source->rows<0x10004) return false;
+  source->count=spot_int(source->rows-4);
+  *failure="invalid_class_count";
+  if (source->count<4 || source->count>32) return false;
+  *failure="unreadable_class_rows";
+  return spot_read(source->rows,source->ordinary,sizeof(source->ordinary));
+}
+
+static unsigned bot_auto_name_country(unsigned team) {
+  if (team!=1 && team!=2) return BOT_NAME_OFF;
+  static const char *const classes[]={"Assault","Medic","Support","Scout"};
+  BotNameFactionSource source;
+  const char *failure;
+  unsigned country=BOT_NAME_OFF;
+  if (!bot_name_faction_source(team,&source,&failure)) goto failed;
+  AcquireSRWLockExclusive(&name_auto_lock);
+  if (!name_auto_generation_valid || name_auto_generation!=source.generation) {
+    memset(name_auto_cache,0,sizeof(name_auto_cache));
+    name_auto_generation=source.generation;
+    name_auto_generation_valid=true;
+  }
+  if (name_auto_cache[team-1].valid &&
+      !memcmp(&name_auto_cache[team-1].source,&source,sizeof source))
+    country=name_auto_cache[team-1].country;
+  ReleaseSRWLockExclusive(&name_auto_lock);
+  bool cached=country!=BOT_NAME_OFF;
+  if (!cached) {
+    for (unsigned i=0;i<4;++i) {
+      char path[128];
+      Addr kit=source.ordinary[i],name=kit ? spot_ptr(kit+0x10) : 0;
+      failure="unreadable_class_name";
+      if (!read_game_string(name,path,sizeof path)) goto failed;
+      unsigned detected=bot_kit_name_country(path,classes[i]);
+      failure="unknown_class_country";
+      if (!detected) goto failed;
+      failure="mixed_class_countries";
+      if (country && country!=detected) goto failed;
+      country=detected;
+    }
+  }
+  BotNameFactionSource after;
+  const char *after_failure;
+  failure="source_changed";
+  if (!bot_name_faction_source(team,&after,&after_failure) || memcmp(&source,&after,sizeof source)) goto failed;
+  if (!cached) {
+    AcquireSRWLockExclusive(&name_auto_lock);
+    name_auto_cache[team-1].source=source;
+    name_auto_cache[team-1].country=country;
+    name_auto_cache[team-1].valid=true;
+    ReleaseSRWLockExclusive(&name_auto_lock);
+    plog("bot_names auto team=%u generation=%u country=%ls source=ordinary_kits",
+         team,source.generation,bot_country_names[country].key);
+  }
+  return country;
+failed:
+  if (InterlockedIncrement(&name_auto_failures[team-1])<=3)
+    plog("bot_names auto team=%u generation=%u reason=%s fallback=global",team,source.generation,failure);
+  return BOT_NAME_OFF;
+}
+
+static unsigned bot_effective_name_country(unsigned team) {
+  if (team!=1 && team!=2) return BOT_NAME_OFF;
+  unsigned country=name_team_country[team-1];
+  return country==BOT_NAME_AUTO ? bot_auto_name_country(team) : country;
+}
+
+static bool bot_name_in_use(unsigned index,const char *name) {
+  for (unsigned i=0;i<255;++i)
+    if (i!=index && name_assignments[i].valid && !_stricmp(name,name_assignments[i].name)) return true;
+  return false;
+}
+
 static int bot_display_name(char *out, size_t size, const char *format, unsigned number) {
   if (!number || number>255) return snprintf(out,size,format,number);
   unsigned g=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
-  unsigned slot=number<=name_count ? name_slot(number-1,name_count,g) :
+  unsigned country=BOT_NAME_OFF;
+  if (name_team_country[0] || name_team_country[1]) {
+    /* Native 149a10 writes BB23F0[number-1] before this 149a18 formatter;
+       the player object's actual team is not set until 149aed. This is a
+       creation-only choice: later transfers do not rename existing bots. */
+    unsigned team=__atomic_load_n((unsigned *)(repair_mod+0xbb23f0+4*(number-1)),__ATOMIC_RELAXED);
+    if (team==1 || team==2) {
+      country=bot_effective_name_country(team);
+    } else if (InterlockedIncrement(&name_unknown_teams)<=3) {
+      plog("bot_names slot=%u unknown_team=%u fallback=global",number,team);
+    }
+  }
+  bool national=country>BOT_NAME_OFF && country<BOT_NAME_COUNTRY_COUNT;
+  /* Both teams share global bot slots, keeping an unconflicted country pool
+     unique. Probe only at creation if a user-supplied name overlaps a pool. */
+  unsigned slot=national ? name_slot(number-1,256,g) :
+    number<=name_count ? name_slot(number-1,name_count,g) :
     name_count+name_slot(number-1-name_count,255-name_count,g);
-  return snprintf(out,size,"%s",bot_names[slot]);
+  unsigned count=national ? 256 : 255;
+  char chosen[24];
+  AcquireSRWLockExclusive(&name_assignment_lock);
+  if (!name_assignment_generation_valid || name_assignment_generation!=g) {
+    memset(name_assignments,0,sizeof(name_assignments));
+    name_assignment_generation=g;
+    name_assignment_generation_valid=true;
+  }
+  for (unsigned probe=0;probe<count;++probe) {
+    unsigned pick=(slot+probe)%count;
+    if (national)
+      snprintf(chosen,sizeof chosen,"%s.%s",bot_country_names[country].first[pick>>4],
+               bot_country_names[country].last[pick&15]);
+    else strcpy(chosen,bot_names[pick]);
+    if (!bot_name_in_use(number-1,chosen)) break;
+  }
+  /* At most 254 other slots reserve names; each pool has at least 255 unique
+     entries. Recreating a slot replaces its old reservation, not its peers. */
+  strcpy(name_assignments[number-1].name,chosen);
+  name_assignments[number-1].valid=true;
+  ReleaseSRWLockExclusive(&name_assignment_lock);
+  return snprintf(out,size,"%s",chosen);
+}
+
+static bool bot_assigned_name(unsigned number,char out[24]) {
+  if (!number || number>255) return false;
+  unsigned g=__atomic_load_n((unsigned *)(repair_mod+MOD_GENERATION),__ATOMIC_RELAXED);
+  AcquireSRWLockShared(&name_assignment_lock);
+  bool valid=name_assignment_generation_valid && name_assignment_generation==g &&
+    name_assignments[number-1].valid;
+  if (valid) memcpy(out,name_assignments[number-1].name,24);
+  ReleaseSRWLockShared(&name_assignment_lock);
+  return valid;
 }
 
 /* The stock creator reads the server identity back after registration. Preserve
@@ -2632,8 +2832,8 @@ static BotIdentity *bot_name_readback(BotIdentity *dest, const BotIdentity *play
   uint64_t number=seen->id-UINT64_C(0x4246314400000000);
   if (number>=1 && number<=255) {
     char expected[24];
-    bot_display_name(expected,sizeof(expected),"BF1Bot_%02u",(unsigned)number);
-    bool ok=strncmp(seen->name,expected,sizeof(seen->name))==0;
+    bool ok=bot_assigned_name((unsigned)number,expected) &&
+      strncmp(seen->name,expected,sizeof(seen->name))==0;
     if (InterlockedIncrement(ok ? &name_matches : &name_misses)<=3)
       plog("bot_name_readback slot=%u matched=%u",(unsigned)number,(unsigned)ok);
   }
@@ -3745,6 +3945,7 @@ static bool apply_configured_patches(HMODULE m, DWORD image_size) {
     QueryPerformanceCounter(&counter);
     name_seed=counter.LowPart ^ GetCurrentProcessId();
     load_bot_names(g_namespath);
+    load_bot_name_countries(g_tweakpath);
     plog("bot_names custom=%u",name_count);
     names_active = gameplay_install((Addr)m,1,name_hooks,2,"bot_names");
     if (!names_active) plog("bot_names disabled: EXPECT or relay failed");

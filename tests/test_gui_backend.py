@@ -840,6 +840,26 @@ class CompilerTests(unittest.TestCase):
         disabled = engine.update_tweaks(existing, engine.default_config())
         self.assertIn(existing.replace("= 1", "= 0"), disabled)
 
+    def test_country_bot_names_round_trip_and_disable(self):
+        config = {"rules": {"random_bot_names": True, "bot_name_team1_country": "britain",
+                            "bot_name_team2_country": "germany"}, "bot_names": ["KeepCustom"],
+                  "mod_config": {"bots": 56}}
+        result = self.round_trip(config)
+        text = result["files"][engine.TWEAK_FILE]
+        self.assertIn("bot_name_team1_country=britain", text)
+        self.assertIn("bot_name_team2_country=germany", text)
+        self.assertEqual(result["config"]["bot_names"], ["KeepCustom"])
+        self.assertEqual(result["config"]["mod_config"]["bots"], 56)
+        disabled = engine.update_tweaks(text, engine.default_config())
+        self.assertIn("random_bot_names=0", disabled)
+        self.assertIn("bot_name_team1_country=off", disabled)
+        self.assertIn("bot_name_team2_country=off", disabled)
+        for country in engine.RULE_PARAMETERS["bot_name_team1_country"]["choices"]:
+            self.round_trip({"rules": {"bot_name_team1_country": country,
+                                       "bot_name_team2_country": country}})
+        with self.assertRaises(engine.ConfigError):
+            engine.normalize_config({"rules": {"bot_name_team1_country": "invalid-country"}})
+
     def test_shipped_sources_stay_python_310_compatible(self):
         # The release bundles 3.14, but running from sources on 3.10 must work too:
         # the launcher prints a single readable line instead of an ImportError.

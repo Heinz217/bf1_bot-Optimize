@@ -6,14 +6,16 @@
    native mod code. Only the game registration and identity setters are simulated. */
 #include "proxy.c"
 #include <assert.h>
+#include "bot_country_fixture.h"
 
 #define AT(type,base,offset) (*(type *)((BYTE *)(base)+(offset)))
 enum { SI=7, BP=9, R14=12, BOT_SLOTS=254 };
 enum { GAME_REGISTER=0x62ee180, GAME_SET_ID=0x6364ad0, NICKNAME_FILTER=0x1105b0 };
-enum IdentityChange { KEEP_IDENTITY, CHANGE_NAME, CHANGE_ID };
+enum IdentityChange { KEEP_IDENTITY, CHANGE_NAME, CHANGE_ID, CHANGE_TEAM };
 static enum IdentityChange change;
 static BYTE bots[BOT_SLOTS][0x60], human[0x60], locals[0x400];
 static char registered_name[24];
+static unsigned creating_slot, creating_team;
 
 Addr frame_gpr[15],frame_entry,frame_roster,frame_manager;
 float frame_xmm[16];
@@ -29,6 +31,12 @@ static void redirect(Addr at,Addr target) {
 
 static void register_player(Addr manager,Addr player,const char *name) {
   assert(manager==frame_manager && player && name && strlen(name)<sizeof(registered_name));
+  if (player!=(Addr)human) {
+    assert(player==(Addr)bots[creating_slot]);
+    /* The native creator must publish its selected team before formatting
+       and game registration, while the player-object setter is still later. */
+    assert(AT(unsigned,repair_mod,0xbb23f0+4*creating_slot)==creating_team);
+  }
   strcpy(registered_name,name);
 }
 
@@ -38,6 +46,7 @@ static void set_identity(Addr player,const BotIdentity *identity) {
   *stored=*identity;
   if (change==CHANGE_NAME) stored->name[0]^=1;
   if (change==CHANGE_ID) stored->id=0;
+  if (change==CHANGE_TEAM) AT(unsigned,repair_mod,0xbb23f0+4*creating_slot)=3-creating_team;
 }
 
 static void game_service(unsigned rva,Addr target) {
@@ -61,6 +70,7 @@ static Addr prepare_image(const char *path) {
 static void bind_game(Addr mod) {
   spot_game=(Addr)VirtualAlloc(NULL,0x6500000,MEM_RESERVE,PAGE_NOACCESS);
   assert(spot_game);
+  name_fixture_bind(spot_game);
   frame_manager=(Addr)human;
   AT(Addr,mod,0xeca360)=spot_game;
   game_service(GAME_REGISTER,mod+NICKNAME_FILTER);
@@ -90,15 +100,16 @@ static void assert_file_bytes(const WCHAR *path,const char *expected,size_t leng
   fclose(file);
 }
 
-static void configure(Addr mod,unsigned enabled) {
+static void configure(Addr mod,unsigned enabled,const WCHAR *left,const WCHAR *right) {
   static const char settings[]=
       "\xef\xbb\xbf[rules]\r\nrandom_bot_names=%u\r\n"
+      "bot_name_team1_country=%ls\r\nbot_name_team2_country=%ls\r\n"
       "; UTF-8 comment: \xe7\x8e\xa9\xe5\xae\xb6\r\n"
       "[performance]\r\nprefer_vcache_or_pcores=off\r\ndisable_power_throttling=0\r\n";
   WCHAR dir[MAX_PATH],source[MAX_PATH],snapshot[MAX_PATH];
   assert(GetTempPathW(MAX_PATH,dir) && GetTempFileNameW(dir,L"b1n",0,source));
   char bytes[512];
-  int length=snprintf(bytes,sizeof(bytes),settings,enabled);
+  int length=snprintf(bytes,sizeof(bytes),settings,enabled,left,right);
   assert(length>3 && (size_t)length<sizeof(bytes));
   FILE *file=_wfopen(source,L"wb");
   assert(file && fwrite(bytes,1,(size_t)length,file)==(size_t)length);
@@ -129,6 +140,10 @@ static void configure(Addr mod,unsigned enabled) {
 }
 
 static bool create_bot(Addr mod,unsigned slot) {
+  creating_slot=slot;
+  creating_team=(slot*7+slot/3)%5<2 ? 1 : 2;
+  AT(unsigned,locals,0x144)=creating_team==2 ? 2 : 0; /* rbp-3c: team 1 census */
+  AT(unsigned,locals,0x148)=1;                       /* rbp-38: team 2 census */
   memset(frame_gpr,0,sizeof(frame_gpr));
   frame_gpr[BP]=(Addr)locals+0x180;
   frame_gpr[SI]=(Addr)bots[slot];
@@ -166,10 +181,13 @@ static void check_roster(Addr mod,bool enabled) {
   AT(unsigned,mod,0xbadc18)=0;
   assert(create_bot(mod,0) && !strcmp(registered_name,previous[0]));
   assert(name_matches==BOT_SLOTS+1 && !name_misses);
+  change=CHANGE_TEAM;
+  assert(create_bot(mod,0) && !strcmp(registered_name,previous[0]));
+  assert(name_matches==BOT_SLOTS+2 && !name_misses);
   change=CHANGE_NAME;
-  assert(!create_bot(mod,1) && name_matches==BOT_SLOTS+1 && name_misses==1);
+  assert(!create_bot(mod,1) && name_matches==BOT_SLOTS+2 && name_misses==1);
   change=CHANGE_ID;
-  assert(!create_bot(mod,2) && name_matches==BOT_SLOTS+1 && name_misses==1);
+  assert(!create_bot(mod,2) && name_matches==BOT_SLOTS+2 && name_misses==1);
 }
 
 int main(int argc,char **argv) {
@@ -181,26 +199,40 @@ int main(int argc,char **argv) {
   fputs("\xef\xbb\xbfNorthRelay\r\nnorthrelay\nSlateFinch\n\n"
         "\xe6\x98\x9f\xe5\x87\xa1\n012345678901234567890123\n",pool);
   fclose(pool);
-  for (unsigned enabled=0;enabled<=1;++enabled) {
+  static const struct { unsigned enabled; const WCHAR *left,*right; } modes[]={
+    {0,L"germany",L"france"}, /* The master switch must leave both hooks stock. */
+    {1,L"off",L"off"},
+    {1,L"britain",L"germany"},
+    {1,L"france",L"france"},
+    {1,L"off",L"usa"},
+    {1,L"auto",L"auto"}
+  };
+  for (unsigned mode=0;mode<sizeof(modes)/sizeof(*modes);++mode) {
+    unsigned enabled=modes[mode].enabled;
+    change=KEEP_IDENTITY;
+    name_matches=name_misses=0;
+    names_active=false;
     Addr mod=prepare_image(argv[1]);
-    configure(mod,enabled);
+    configure(mod,enabled,modes[mode].left,modes[mode].right);
     bind_game(mod);
     check_roster(mod,enabled!=0);
     if (enabled) {
       assert(name_count==3);
       char first[24],next[24];
       bot_display_name(first,sizeof first,"BF1Bot_%02u",1);
-      assert(!strcmp(first,"NorthRelay") || !strcmp(first,"SlateFinch") || !strcmp(first,"\xe6\x98\x9f\xe5\x87\xa1"));
+      if (mode==1)
+        assert(!strcmp(first,"NorthRelay") || !strcmp(first,"SlateFinch") || !strcmp(first,"\xe6\x98\x9f\xe5\x87\xa1"));
       ++AT(unsigned,mod,MOD_GENERATION);
       bot_display_name(next,sizeof next,"BF1Bot_%02u",1);
       assert(strcmp(first,next));
-      assert(DeleteFileW(g_namespath)); load_bot_names(g_namespath);
-      assert(!name_count && bot_names[254][0]);
     }
     assert(VirtualFree((void *)spot_game,0,MEM_RELEASE));
     assert(VirtualFree((void *)mod,0,MEM_RELEASE));
   }
+  assert(DeleteFileW(g_namespath)); load_bot_names(g_namespath);
+  assert(!name_count && bot_names[254][0]);
   puts("PASS UTF-8 BOM first section, both startup settings, original bytes and write time");
-  puts("PASS 254 native registrations per mode, names, human nickname, readback counts and failure branches");
+  puts("PASS 254 native registrations per mode: stock/global/two countries/same country/one off/auto");
+  puts("PASS native team choice before registration, human nickname, readback counts and failure branches");
   return 0;
 }

@@ -200,7 +200,11 @@ RULE_PARAMETERS = {
     "shotgun_reaction_ms": integer(0, 0, 800, "8 米内，手持霰弹枪的人机刚发现你时，至少等这段时间才开第一枪。0 恢复原版。"),
     "smoke_sight": boolean(False, "视线穿过手雷烟雾时，人机近处会间歇盲射，超过 6 米会停火。"),
     "prefer_ammo_crate": boolean(False, "支援兵在可用装备中优先选弹药箱，并沿用原生缺弹检测及投放冷却。"),
-    "random_bot_names": boolean(False, "为新建人机分配随机呼号。同一次游戏中，每个名册位置的名字固定。"),
+    "random_bot_names": boolean(False, "为新建人机分配随机姓名或呼号。同一回合、同一队伍的名册位置保持名字。"),
+    **{f"bot_name_team{team}_country": field("enum", "off",
+        "auto 从游戏当前队伍的兵种资源识别国家，也可手动指定；随现有人数分配。off 沿用自定义名单。",
+        choices=("off", "auto", "britain", "germany", "france", "usa", "italy", "austria_hungary", "ottoman", "russia"))
+       for team in (1, 2)},
     **{f"ban_{key}": boolean(False, f"普通 AI 步兵重新部署时禁用{label}，至少保留一个兵种。")
        for key, label in (("assault", "突击兵"), ("medic", "医疗兵"), ("support", "支援兵"), ("scout", "侦察兵"))},
     "banned_weapons": field("weapon_ids", "", "输入主、副武器的型号目录名或变体资源名，用英文逗号分隔。例如 RemingtonM10, ColtM1911。最多 256 项。"),

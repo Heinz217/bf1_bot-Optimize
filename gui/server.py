@@ -875,6 +875,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--names", action="store_true", help="直接打开人机姓名挂件")
     parser.add_argument("--app", action="store_true",
                         help="open the console in a standalone desktop window (Edge/Chrome --app)")
     parser.add_argument("--game-dir")
@@ -900,7 +901,7 @@ def main(argv=None):
         if detected is None:
             server.game_dir = None
             server.config_source = None
-        url = f"http://{server.authority}/"
+        url = f"http://{server.authority}/" + ("#bot-names" if args.names else "")
         print(f"BF1BOT GUI: {url}", flush=True)
         print(f"BF1BOT 配置台 {engine.RELEASE_VERSION} · 修订 {engine.BUILD_INFO['revision']}", flush=True)
         if args.port and args.port != server.server_address[1]:

@@ -43,6 +43,7 @@ PROXY = "files/dinput8.dll"
 ELITE_PREPARE_SCRIPTS = ("准备精英兵资源.bat", "scripts/prepare_elite.ps1")
 GAME_LAUNCHER = "启动离线游戏.bat"
 GUI_LAUNCHER = "参数控制台.bat"
+NAMES_LAUNCHER = "人机姓名挂件.bat"
 LOCAL_UPDATE = "一键更新-本地包.bat"
 ONLINE_UPDATE = "一键检查更新.bat"
 LOG_COLLECTOR_FILES = (
@@ -50,7 +51,7 @@ LOG_COLLECTOR_FILES = (
     "scripts/diagnostics_context.py", "scripts/operation_log.ps1",
 )
 RELEASE_FILES = (
-    "一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, LOCAL_UPDATE, ONLINE_UPDATE,
+    "一键安装.bat", "一键卸载还原.bat", GAME_LAUNCHER, GUI_LAUNCHER, NAMES_LAUNCHER, LOCAL_UPDATE, ONLINE_UPDATE,
     "安装与回退说明.txt", "新手请先看.txt", "scripts/install.ps1", "scripts/uninstall.ps1",
     "scripts/check_update.ps1", "scripts/update_local.ps1", "scripts/update_release.py", "scripts/update_mirrors.txt",
 )

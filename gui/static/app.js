@@ -66,6 +66,7 @@ const PARAM_LABELS = {
   shotgun_reaction_ms: "霰弹枪首枪反应窗",
   smoke_sight: "烟雾遮挡人机视线",
   random_bot_names: "随机人机名",
+  bot_name_team1_country: "队伍 1 姓名国家", bot_name_team2_country: "队伍 2 姓名国家",
   ban_assault: "禁用 AI 突击兵",
   ban_medic: "禁用 AI 医疗兵",
   ban_support: "禁用 AI 支援兵",
@@ -1850,14 +1851,46 @@ function renderHome() {
     app.config.rules.upstream_only=false; stageGameplay(); schedulePreview(); };
   const enabled=document.getElementById("homeNamesEnabled");
   enabled.checked=app.config.rules.random_bot_names;
-  enabled.onchange=()=>{app.config.rules.random_bot_names=enabled.checked; renderAllControls(); schedulePreview();};
+  document.getElementById("nameModeInfo").textContent=enabled.checked ?
+    "已启用：随实际人数分配，最多 255 名；同局身份保持稳定，新增 BOT 自动补名。部署并重启后生效。" :
+    "当前未启用。勾选开关或选择国家，即可替换 BOT 编号名。";
+  enabled.onchange=()=>{app.config.rules.random_bot_names=enabled.checked;
+    if (enabled.checked) app.config.rules.upstream_only=false;
+    renderAllControls(); schedulePreview();};
+  const countries={off:"自定义名单 / 组合呼号", auto:"自动识别实际阵营", britain:"英国", germany:"德国", france:"法国", usa:"美国",
+    italy:"意大利", austria_hungary:"奥匈帝国", ottoman:"奥斯曼帝国", russia:"俄国"};
+  for (const team of [1,2]) {
+    const select=document.getElementById(`homeNameCountry${team}`), key=`bot_name_team${team}_country`;
+    select.replaceChildren();
+    for (const country of app.schema.rules[key].choices) {
+      const option=document.createElement("option"); option.value=country; option.textContent=countries[country];
+      select.append(option);
+    }
+    select.value=app.config.rules[key];
+    select.onchange=()=>{app.config.rules[key]=select.value;
+      app.config.rules.random_bot_names=true; app.config.rules.upstream_only=false;
+      renderAllControls(); schedulePreview();};
+  }
+  document.getElementById("swapNameCountries").onclick=()=>{
+    const r=app.config.rules;
+    [r.bot_name_team1_country,r.bot_name_team2_country]=[r.bot_name_team2_country,r.bot_name_team1_country];
+    renderAllControls(); schedulePreview();
+  };
+  document.getElementById("autoNameCountries").onclick=()=>{
+    const r=app.config.rules;
+    r.random_bot_names=true; r.upstream_only=false;
+    r.bot_name_team1_country=r.bot_name_team2_country="auto";
+    renderAllControls(); schedulePreview();
+  };
   const box=document.getElementById("homeNames");
   box.value=(app.config.bot_names || []).join("\n");
   box.oninput=()=>editNames(box.value);
   box.onblur=()=>{box.value=(app.config.bot_names || []).join("\n");};
   document.getElementById("nameCount").textContent=app.config.bot_names?.length ?
     `${app.config.bot_names.length} 个名字` : "未指定名单时使用自动组合呼号";
-  const use=text=>{app.config.rules.random_bot_names=true; editNames(text); renderAllControls();};
+  const use=text=>{app.config.rules.random_bot_names=true; app.config.rules.upstream_only=false;
+    app.config.rules.bot_name_team1_country=app.config.rules.bot_name_team2_country="off";
+    editNames(text); renderAllControls();};
   document.getElementById("useBuiltinNames").onclick=async()=>{
     try { use((await api("GET","/api/names")).names.join("\n")); } catch(err) { toast(err.message,"danger"); }
   };
@@ -2985,6 +3018,11 @@ async function init() {
     app.disconnected = false;
     app.initialized = true;
     bindEvents();
+    if (window.location.hash==="#bot-names") {
+      const names=document.getElementById("botNameSettings");
+      names.open=true;
+      names.scrollIntoView({block:"start"});
+    }
     refreshAppLogs().catch(() => {});
     if (state.game_dir) {
       inspectGameDir(state.game_dir, { notify: false });
